@@ -1,0 +1,42 @@
+# Build toolchains & local caches
+.toolchains/
+.venv/
+venv/
+__pycache__/
+*.egg-info/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node & Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Rust & Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Packaging, models & release artifacts
+dist/
+packaging/staging/
+# Restored by scripts/stage_ffmpeg.ps1 and scripts/stage_llama_cpp.py
+/packaging/runtime/ffmpeg/
+/packaging/runtime/llama/
+# Keep the manifest and generated CLIP vocabulary in source control.
+/models_bundled/*/*.onnx
+models_cache/
+*.part
+*.fkenc
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log

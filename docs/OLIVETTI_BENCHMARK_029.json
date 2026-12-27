@@ -1,0 +1,48 @@
+{
+  "measured_at": "2026-12-24 03:24:53",
+  "version": "0.29.2",
+  "stack": {
+    "detector": "SCRFD-10GF + YuNet fallback",
+    "scrfd_ready": true,
+    "w600k_ready": true,
+    "adaface_ready": false,
+    "occluder_ready": true,
+    "role_filter_ready": true,
+    "backbones": [
+      "ArcFace WebFace600K R50 (512-D)",
+      "SFace (128-D)"
+    ],
+    "providers": [
+      "DmlExecutionProvider",
+      "CPUExecutionProvider"
+    ],
+    "active_provider": "DmlExecutionProvider"
+  },
+  "detected_of_400": 400,
+  "scrfd_detected_of_400": 400,
+  "embed_seconds": 23.07,
+  "olivetti_400": {
+    "total_true_pairs": 1800,
+    "sface_only": {
+      "recovered": 1775,
+      "false_pairs": 0
+    },
+    "v029_ensemble": {
+      "recovered": 1800,
+      "false_pairs": 0,
+      "asnorm_rescued": 0,
+      "asnorm_suppressed": 0
+    }
+  },
+  "olivetti_160_real_sheets": {
+    "total_true_pairs": 240,
+    "without_sheets": {
+      "recovered": 236,
+      "false_pairs": 0
+    },
+    "with_sheets": {
+      "recovered": 240,
+      "false_pairs": 0
+    }
+  }
+}

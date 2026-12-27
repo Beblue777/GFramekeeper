@@ -1,0 +1,31 @@
+{
+  "measured_at": "2026-12-22 20:02:31",
+  "engine": "OpenCV YuNet (2023mar) + SFace (2021dec) + Framekeep 0.15.3",
+  "yunet_detected_of_400": 400,
+  "olivetti_400_real_faces": {
+    "total_true_pairs": 1800,
+    "baseline_single_pass": {
+      "recovered": 1690,
+      "false_pairs": 0
+    },
+    "v0153_default_thresholds": {
+      "recovered": 1766,
+      "false_pairs": 0
+    },
+    "v0153_multipass": {
+      "recovered": 1766,
+      "false_pairs": 0
+    }
+  },
+  "olivetti_160_videos_real_sheets": {
+    "total_true_pairs": 240,
+    "without_sheets": {
+      "recovered": 230,
+      "false_pairs": 0
+    },
+    "with_0153_fullres_sheets": {
+      "recovered": 240,
+      "false_pairs": 0
+    }
+  }
+}

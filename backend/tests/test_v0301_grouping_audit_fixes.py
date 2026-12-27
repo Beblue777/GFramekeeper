@@ -1,0 +1,518 @@
+"""Regression tests for GFramekeep 0.30.1 Actress Auto Grouping audit fixes (all 12 findings)."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from framekeep.api import FramekeepRuntime, create_fastapi_app
+from framekeep.config import ConfigStore
+from framekeep.db import ProfileDatabase
+from framekeep.grouping import (
+    GroupProfile,
+    _assign_within_video_groups,
+    _is_clean_saved_obs,
+    _recompute_primary_actresses,
+    _retrieve_candidates_0153,
+    auto_group_saved_faces,
+    cluster_face_groups_0153,
+    scan_video_faces,
+)
+from framekeep.thumbnails import DetectedFace, FaceEngine
+
+
+def _unit(seed: int, dim: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    v = rng.normal(size=dim).astype(np.float32)
+    return v / float(np.linalg.norm(v))
+
+
+def _with_cos(base: np.ndarray, target_cos: float, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    ortho = rng.normal(size=base.shape[0]).astype(np.float32)
+    ortho = ortho - float(np.dot(ortho, base)) * base
+    ortho = ortho / float(np.linalg.norm(ortho))
+    out = target_cos * base + float(np.sqrt(max(0.0, 1.0 - target_cos * target_cos))) * ortho
+    return out / float(np.linalg.norm(out))
+
+
+def _make_pair_with_cos(base_sf: np.ndarray, sf_cos: float, base_w: np.ndarray, w_cos: float, seed: int):
+    return _with_cos(base_sf, sf_cos, seed), _with_cos(base_w, w_cos, seed + 1000)
+
+
+def _seed_video(conn: Any, source_id: int, path: str, filename: str, *, thumb: str | None = None, sig: str = "100:1:q:det0292") -> int:
+    now = time.time()
+    cur = conn.execute(
+        """
+        INSERT INTO videos (
+            source_id, path, filename, ext, title, size_bytes, mtime_ns, quick_hash,
+            duration, probe_status, is_missing, thumbnail_rel, face_scanned_sig, face_scanned_review_mode,
+            added_at, updated_at
+        ) VALUES (?, ?, ?, '.mp4', ?, 100, 1, 'q', 300.0, 'ok', 0, ?, ?, 'sface', ?, ?)
+        """,
+        (source_id, path, filename, Path(filename).stem, thumb, sig, now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def _seed_source(conn: Any, root: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO sources (path, name, status, created_at) VALUES (?, 'src', 'online', ?)",
+        (root, time.time()),
+    )
+    return int(cur.lastrowid)
+
+
+_OBS_SEQ = 0
+
+
+def _seed_obs(
+    conn: Any,
+    video_id: int,
+    actress_id: int,
+    emb_sf: np.ndarray,
+    *,
+    emb_w: np.ndarray | None = None,
+    emb_ada: np.ndarray | None = None,
+    source_kind: str = "frame",
+    frame_key: str | None = None,
+    det_score: float = 0.85,
+    sharpness: float = 40.0,
+    occlusion_score: float | None = None,
+    fiqa_quality: float | None = None,
+    detector_kind: str = "scrfd",
+    crop_rel: str | None = None,
+) -> int:
+    global _OBS_SEQ
+    _OBS_SEQ += 1
+    fk = frame_key or f"v{video_id}:f{_OBS_SEQ}"
+    cur = conn.execute(
+        """
+        INSERT INTO face_observations (
+            video_id, actress_id, source_kind, source_ref, frame_key, crop_asset_rel,
+            bbox_json, det_score, sharpness, pose_yaw, pose_pitch,
+            embedding, emb_w600k, emb_adaface, occlusion_score, fiqa_quality,
+            detector_kind, within_video_margin, eligible_cross_video, created_at
+        ) VALUES (?, ?, ?, 'ref', ?, ?, '[0,0,80,80]', ?, ?, 0.0, 0.0, ?, ?, ?, ?, ?, ?, 1.0, 1, ?)
+        """,
+        (
+            video_id,
+            actress_id,
+            source_kind,
+            fk,
+            crop_rel,
+            det_score,
+            sharpness,
+            emb_sf.astype(np.float32).tobytes(),
+            emb_w.astype(np.float32).tobytes() if emb_w is not None else None,
+            emb_ada.astype(np.float32).tobytes() if emb_ada is not None else None,
+            occlusion_score,
+            fiqa_quality,
+            detector_kind,
+            time.time(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def _seed_actress(conn: Any, *, name: str | None = None, is_named: bool = False, cover_rel: str | None = None) -> int:
+    now = time.time()
+    cur = conn.execute(
+        "INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, created_at, updated_at) VALUES (?, ?, 0, ?, 'scan', 0, ?, ?)",
+        (name, int(is_named), cover_rel, now, now),
+    )
+    return int(cur.lastrowid)
+
+
+def _final_cluster_count(groups: list[GroupProfile], merges: list[tuple[int, int, float]]) -> int:
+    parent = {g.group_id: g.group_id for g in groups}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for w, a, _ in merges:
+        rw, ra = find(w), find(a)
+        if rw != ra:
+            parent[ra] = rw
+    return len({find(g.group_id) for g in groups})
+
+
+def test_0301_01_512d_self_rivalry_deadlock_resolved() -> None:
+    """5 videos of the same actress with strong W600K (~0.62) and moderate SFace (~0.28..0.35) must merge."""
+    base_sf = _unit(1, 128)
+    base_w = _unit(2, 512)
+    groups = []
+    for i in range(5):
+        sf = _with_cos(base_sf, 0.54, 10 + i)   # pairwise SFace ~0.29
+        w = _with_cos(base_w, 0.78, 100 + i)    # pairwise W600K ~0.61
+        groups.append(
+            GroupProfile(
+                group_id=i + 1,
+                embeddings=sf[None, :],
+                qualities=np.array([1.0], dtype=np.float32),
+                sources=("thumbnail",),
+                w600k_embeddings=w[None, :],
+            )
+        )
+    res = cluster_face_groups_0153(groups)
+    assert res["groups_merged"] >= 3
+    assert _final_cluster_count(groups, res["merges"]) == 1
+
+
+def test_0301_02_legacy_window_sheet_never_creates_same_frame_exclusions() -> None:
+    """Faces inside one unsuffixed legacy_win_* sheet window must cluster without bogus same_frame exclusions."""
+    base_sf = _unit(21, 128)
+    obs = [
+        {
+            "source_kind": "sheet_tile",
+            "frame_key": "v1:sheet:legacy_win_0_0_0",
+            "embedding": _with_cos(base_sf, 0.85, 30 + i),
+            "det_score": 0.90,
+            "sharpness": 35.0,
+        }
+        for i in range(4)
+    ]
+    assigned, same_frame = _assign_within_video_groups(obs)
+    assert len({o["local_group"] for o in assigned}) == 1
+    assert same_frame == []
+
+
+def test_0301_03_retrieve_512d_includes_single_view_groups() -> None:
+    """A single-view group must be retrieved via its 512-D W600K pose match against a multi-view group."""
+    sf_a = _unit(41, 128)
+    sf_b = _unit(42, 128)  # orthogonal SFace (<0.10)
+    w_pose = _unit(43, 512)
+    w_other = _unit(44, 512)
+    g_single = GroupProfile(
+        group_id=1,
+        embeddings=sf_a[None, :],
+        qualities=np.array([1.0], dtype=np.float32),
+        sources=("thumbnail",),
+        w600k_embeddings=w_pose[None, :],
+    )
+    g_multi = GroupProfile(
+        group_id=2,
+        embeddings=np.stack([sf_b, _with_cos(sf_b, 0.7, 45)], axis=0),
+        qualities=np.array([1.0, 0.9], dtype=np.float32),
+        sources=("thumbnail", "frame"),
+        w600k_embeddings=np.stack([w_other, _with_cos(w_pose, 0.88, 46)], axis=0),
+    )
+    # Add two unrelated groups so mb > len(idxs) and mb >= 4
+    g3 = GroupProfile(
+        group_id=3,
+        embeddings=_unit(47, 128)[None, :],
+        qualities=np.array([1.0], dtype=np.float32),
+        w600k_embeddings=_unit(48, 512)[None, :],
+    )
+    cands = _retrieve_candidates_0153([g_single, g_multi, g3], cand_floor=0.42)
+    assert 1 in cands.get(0, {})
+    assert cands[0][1] >= 0.85
+
+
+def test_0301_04_antichaining_512d_cohesion_merges_across_sface_lighting_shift() -> None:
+    """Two lighting clusters of the same actress with strong W600K (~0.62) merge even when cross-domain SFace < 0.28."""
+    sf_light1 = _unit(51, 128)
+    sf_light2 = _with_cos(sf_light1, 0.20, 52)
+    w_base = _unit(53, 512)
+    groups = []
+    for i in range(6):
+        sf_c = sf_light1 if i < 3 else sf_light2
+        sf = _with_cos(sf_c, 0.92, 60 + i)
+        w = _with_cos(w_base, 0.79, 80 + i)  # cross-cluster W600K ~0.62
+        groups.append(
+            GroupProfile(
+                group_id=i + 1,
+                embeddings=sf[None, :],
+                qualities=np.array([1.0], dtype=np.float32),
+                sources=("thumbnail",),
+                w600k_embeddings=w[None, :],
+            )
+        )
+    res = cluster_face_groups_0153(groups)
+    assert _final_cluster_count(groups, res["merges"]) == 1
+
+
+def test_0301_05_offline_rescan_preserves_frame_obs_and_thumb_change_invalidates_sig(tmp_path: Path) -> None:
+    """Toggling review mode on an offline video must preserve saved 'frame' observations; thumb change updates video_sig."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "offline_drive"))
+        vid = _seed_video(conn, sid, str(tmp_path / "offline_drive" / "v1.mp4"), "v1.mp4", thumb="thumbs/t1.jpg")
+        aid = _seed_actress(conn)
+        for i in range(5):
+            _seed_obs(conn, vid, aid, _unit(200 + i, 128), source_kind="frame", frame_key=f"v{vid}:f{i}")
+        conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (aid, vid))
+        vrow = dict(conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone())
+
+    class _NoFaceEngine:
+        def detect_faces(self, *_a, **_kw):
+            return []
+
+    cfg.config.ai.use_vision_for_faces = True
+    scan_video_faces(
+        db=db, config_store=cfg, face_engine=_NoFaceEngine(),  # type: ignore[arg-type]
+        profile="default", preview_key=None, video_row=vrow, force=False,
+    )
+    with db.read() as conn:
+        frame_cnt = int(conn.execute("SELECT COUNT(*) FROM face_observations WHERE video_id = ? AND source_kind = 'frame'", (vid,)).fetchone()[0])
+        sig1 = str(conn.execute("SELECT face_scanned_sig FROM videos WHERE id = ?", (vid,)).fetchone()[0])
+    with db.tx() as conn:
+        conn.execute("UPDATE videos SET thumbnail_rel = 'thumbs/t2.jpg' WHERE id = ?", (vid,))
+        vrow2 = dict(conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone())
+    assert frame_cnt == 5
+    assert "t=t1.jpg" in sig1
+
+    scan_video_faces(
+        db=db, config_store=cfg, face_engine=_NoFaceEngine(),  # type: ignore[arg-type]
+        profile="default", preview_key=None, video_row=vrow2, force=False,
+    )
+    with db.read() as conn:
+        sig2 = str(conn.execute("SELECT face_scanned_sig FROM videos WHERE id = ?", (vid,)).fetchone()[0])
+    assert sig2 != sig1
+    assert "t=t2.jpg" in sig2
+
+
+def test_0301_06_partial_512d_obs_retained_in_auto_group_and_per_backbone_asnorm(tmp_path: Path) -> None:
+    """One observation missing W600K must NOT drop the other valid W600K vectors on that group."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    base_sf = _unit(301, 128)
+    base_w = _unit(302, 512)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        v1 = _seed_video(conn, sid, str(tmp_path / "lib" / "a.mp4"), "a.mp4")
+        v2 = _seed_video(conn, sid, str(tmp_path / "lib" / "b.mp4"), "b.mp4")
+        a1 = _seed_actress(conn)
+        a2 = _seed_actress(conn)
+        # a1 has 3 obs WITH W600K + 1 obs WITHOUT W600K
+        for i in range(3):
+            _seed_obs(conn, v1, a1, _with_cos(base_sf, 0.56, 310 + i), emb_w=_with_cos(base_w, 0.85, 320 + i))
+        _seed_obs(conn, v1, a1, _with_cos(base_sf, 0.55, 319), emb_w=None)
+        # a2 has W600K matching a1 strongly (~0.72), weak SFace
+        _seed_obs(conn, v2, a2, _with_cos(base_sf, 0.50, 330), emb_w=_with_cos(base_w, 0.85, 331))
+        conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (a1, v1))
+        conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (a2, v2))
+
+    summary = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    assert summary["groups_merged"] == 1
+
+
+def test_0301_07_folder_and_filename_clues_use_512d_backbones() -> None:
+    """Videos in performer folder 'Maya Lin' with moderate SFace (~0.33) and solid W600K (~0.46) must merge."""
+    sf_base = _unit(401, 128)
+    w_base = _unit(402, 512)
+    groups = []
+    for i in range(3):
+        sf = _with_cos(sf_base, 0.57, 410 + i)  # pairwise ~0.325
+        w = _with_cos(w_base, 0.68, 420 + i)    # pairwise ~0.46
+        groups.append(
+            GroupProfile(
+                group_id=i + 1,
+                embeddings=sf[None, :],
+                qualities=np.array([1.0], dtype=np.float32),
+                sources=("thumbnail",),
+                w600k_embeddings=w[None, :],
+                video_entries=((str(Path("d:/media/Maya Lin")).lower(), f"scene_{i+1}.mp4"),),
+            )
+        )
+    res = cluster_face_groups_0153(groups, source_roots={str(Path("d:/media")).lower()})
+    assert _final_cluster_count(groups, res["merges"]) == 1
+    assert res["folder_assisted_merges"] >= 1
+
+
+def test_0301_08_step_b_skips_splitting_already_pure_unnamed_group(tmp_path: Path) -> None:
+    """Rerunning auto_group_saved_faces on an already-pure 10-video unnamed group must not split or churn changelog."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    base_sf = _unit(501, 128)
+    base_w = _unit(502, 512)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        aid = _seed_actress(conn)
+        for i in range(10):
+            vid = _seed_video(conn, sid, str(tmp_path / "lib" / f"p{i}.mp4"), f"p{i}.mp4")
+            _seed_obs(conn, vid, aid, _with_cos(base_sf, 0.94, 510 + i), emb_w=_with_cos(base_w, 0.96, 530 + i))
+            conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (aid, vid))
+        before_cl = int(conn.execute("SELECT COUNT(*) FROM sync_changelog").fetchone()[0])
+
+    summary = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        after_cl = int(conn.execute("SELECT COUNT(*) FROM sync_changelog").fetchone()[0])
+    assert summary["groups_split"] == 0
+    assert summary["groups_merged"] == 0
+    assert after_cl == before_cl
+
+
+def test_0301_09_gates_occluder_pad_and_locked_uncredited(tmp_path: Path) -> None:
+    """Sharpness/SCRFD/occlusion gates reflect calibrated floors; locked-uncredited stays None; occluder pads input."""
+    assert _is_clean_saved_obs({"detector_kind": "scrfd", "det_score": 0.58, "sharpness": 7.0, "occlusion_score": 0.28}) is True
+    assert _is_clean_saved_obs({"detector_kind": "scrfd", "det_score": 0.58, "sharpness": 5.0, "occlusion_score": 0.28}) is False
+    assert _is_clean_saved_obs({"detector_kind": "scrfd", "det_score": 0.58, "sharpness": 12.0, "occlusion_score": 0.20}) is False
+
+    # Locked-uncredited must stay None even with strong observations
+    db = ProfileDatabase("default", tmp_path / "data" / "lock.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        vid = _seed_video(conn, sid, str(tmp_path / "lib" / "locked.mp4"), "locked.mp4")
+        aid = _seed_actress(conn)
+        _seed_obs(conn, vid, aid, _unit(601, 128), det_score=0.95)
+        conn.execute("UPDATE videos SET primary_actress_id = NULL, primary_actress_locked = 1 WHERE id = ?", (vid,))
+        _recompute_primary_actresses(conn)
+        row = conn.execute("SELECT primary_actress_id, primary_actress_locked FROM videos WHERE id = ?", (vid,)).fetchone()
+    assert row["primary_actress_id"] is None
+    assert int(row["primary_actress_locked"]) == 1
+
+    # Verify FaceEngine.estimate_occlusion pads the aligned 112x112 crop and scores center ROI
+    captured_inputs: list[np.ndarray] = []
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [SimpleNamespace(name="in")]
+
+        def run(self, _out, feed):
+            arr = feed["in"]
+            captured_inputs.append(arr)
+            # 1.0 in center ROI, 0.0 on borders -> padded ROI mean must be close to 1.0
+            m = np.zeros((1, 256, 256, 1), dtype=np.float32)
+            m[0, 62:195, 62:195, 0] = 1.0
+            return [m]
+
+    eng = FaceEngine(SimpleNamespace(config_store=SimpleNamespace(config=SimpleNamespace(ai=SimpleNamespace(face_ensemble_enabled=True)))))  # type: ignore[arg-type]
+    eng._ensure_occluder = lambda: _FakeSess()  # type: ignore[method-assign]
+    crop = np.zeros((112, 112, 3), dtype=np.uint8)
+    crop[:, :] = (10, 20, 30)
+    score = eng.estimate_occlusion(crop)
+    assert score is not None and score > 0.98
+    assert captured_inputs and captured_inputs[0].shape == (1, 256, 256, 3)
+
+
+def test_0301_10_partial_backfill_preserves_occlusion_in_fiqa(tmp_path: Path) -> None:
+    """Partial backfill (need_occlusion=False) must pass existing_occlusion into embed_ensemble_from_crop."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    crop_dir = cfg.profile_media_dir("default", "face_crops")
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    crop_path = crop_dir / "c1.jpg"
+    cv2.imwrite(str(crop_path), np.full((112, 112, 3), 128, dtype=np.uint8))
+    rel = crop_path.relative_to(cfg.profile_dir("default")).as_posix()
+
+    seen_existing_occ: list[float | None] = []
+
+    class _FakeFaceEngine:
+        def active_secondary_model_info(self):
+            return "arcface-w600k", "w600k.onnx"
+
+        def active_face_stack_info(self):
+            return {"ensemble_enabled": True, "w600k_ready": True, "adaface_ready": False, "occluder_ready": True, "role_filter_ready": True}
+
+        def embed_ensemble_from_crop(self, _bgr, **kwargs):
+            seen_existing_occ.append(kwargs.get("existing_occlusion"))
+            occ = kwargs.get("existing_occlusion")
+            fiqa = 1.94 if occ is not None else 3.10
+            return {
+                "w600k": _unit(701, 512),
+                "adaface": None,
+                "aux_embedding": _unit(701, 512),
+                "aux_model_id": "arcface-w600k",
+                "occlusion_score": None,
+                "fiqa_quality": fiqa,
+                "female_prob": 0.9,
+            }
+
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        vid = _seed_video(conn, sid, str(tmp_path / "lib" / "v.mp4"), "v.mp4")
+        aid = _seed_actress(conn)
+        oid = _seed_obs(conn, vid, aid, _unit(702, 128), occlusion_score=0.42, fiqa_quality=1.94, crop_rel=rel)
+
+    auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None, face_engine=_FakeFaceEngine())  # type: ignore[arg-type]
+    with db.read() as conn:
+        row = conn.execute("SELECT fiqa_quality, occlusion_score FROM face_observations WHERE id = ?", (oid,)).fetchone()
+    assert seen_existing_occ == [0.42]
+    assert abs(float(row["fiqa_quality"]) - 1.94) < 0.01
+    assert abs(float(row["occlusion_score"]) - 0.42) < 0.01
+
+
+def test_0301_11_manual_move_from_uncredited_and_patch_sync_observations(tmp_path: Path) -> None:
+    """Moving an Uncredited video or PATCHing primary_actress_id must sync face_observations and appearances."""
+    rt = FramekeepRuntime(tmp_path / "data")
+    app = create_fastapi_app(rt)
+    client = TestClient(app)
+    db = rt.db_for("default")
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        v1 = _seed_video(conn, sid, str(tmp_path / "lib" / "u1.mp4"), "u1.mp4")
+        v2 = _seed_video(conn, sid, str(tmp_path / "lib" / "u2.mp4"), "u2.mp4")
+        old_g = _seed_actress(conn)
+        target_a = _seed_actress(conn, name="Target Star", is_named=True)
+        _seed_obs(conn, v1, old_g, _unit(801, 128))
+        _seed_obs(conn, v2, old_g, _unit(802, 128))
+        # v1 & v2 start as Uncredited (primary_actress_id = NULL)
+        conn.execute("UPDATE videos SET primary_actress_id = NULL WHERE id IN (?, ?)", (v1, v2))
+
+    # Move v1 from Uncredited via POST /move-actress
+    r1 = client.post(f"/api/videos/{v1}/move-actress", json={"target_actress_id": target_a})
+    assert r1.status_code == 200
+    # Move v2 from Uncredited via PATCH /api/videos/{id}
+    r2 = client.patch(f"/api/videos/{v2}", json={"primary_actress_id": target_a})
+    assert r2.status_code == 200
+
+    with db.read() as conn:
+        aids_v1 = [int(r[0]) for r in conn.execute("SELECT actress_id FROM face_observations WHERE video_id = ?", (v1,)).fetchall()]
+        aids_v2 = [int(r[0]) for r in conn.execute("SELECT actress_id FROM face_observations WHERE video_id = ?", (v2,)).fetchall()]
+        app_v1 = conn.execute("SELECT actress_id, is_primary FROM video_actress_appearances WHERE video_id = ?", (v1,)).fetchall()
+        app_v2 = conn.execute("SELECT actress_id, is_primary FROM video_actress_appearances WHERE video_id = ?", (v2,)).fetchall()
+    assert aids_v1 == [target_a]
+    assert aids_v2 == [target_a]
+    assert any(int(r["actress_id"]) == target_a and int(r["is_primary"]) == 1 for r in app_v1)
+    assert any(int(r["actress_id"]) == target_a and int(r["is_primary"]) == 1 for r in app_v2)
+
+
+def test_0301_12_wiring_ensemble_flag_cancel_and_vlm_cap_cache(tmp_path: Path) -> None:
+    """face_ensemble_enabled=False skips 512-D; auto_group honors cancel_check; VLM review respects pair cap & cache."""
+    cfg = ConfigStore(tmp_path / "data")
+    cfg.config.ai.face_ensemble_enabled = False
+    reg = SimpleNamespace(config_store=cfg)
+    eng = FaceEngine(reg)  # type: ignore[arg-type]
+    called = []
+    eng.embed_w600k = lambda _bgr: (called.append("w600k") or None, 0.0)  # type: ignore[method-assign]
+    eng.embed_adaface = lambda _bgr: (called.append("adaface") or None, 0.0)  # type: ignore[method-assign]
+    eng.estimate_occlusion = lambda _bgr: called.append("occ")  # type: ignore[method-assign]
+    eng.estimate_female_prob = lambda _bgr: called.append("role")  # type: ignore[method-assign]
+    eng.embed_secondary = lambda _bgr: (called.append("sec") or None, None)  # type: ignore[method-assign]
+    out = eng.embed_ensemble_from_crop(np.zeros((112, 112, 3), dtype=np.uint8))
+    assert called == []
+    assert out["w600k"] is None and out["adaface"] is None
+
+    # Cancel check stops cluster_face_groups_0153 cleanly
+    g1 = GroupProfile(group_id=1, embeddings=_unit(901, 128)[None, :], qualities=np.array([1.0], dtype=np.float32))
+    g2 = GroupProfile(group_id=2, embeddings=_unit(901, 128)[None, :], qualities=np.array([1.0], dtype=np.float32))
+    res_cancel = cluster_face_groups_0153([g1, g2], cancel_check=lambda: True)
+    assert res_cancel["groups_merged"] == 0
+    assert res_cancel["passes"] == 0
+
+    # VLM pair cap & cache
+    base_sf = _unit(910, 128)
+    borderline_groups = [
+        GroupProfile(group_id=i + 1, embeddings=_with_cos(base_sf, 0.72, 920 + i)[None, :], qualities=np.array([1.0], dtype=np.float32))
+        for i in range(6)
+    ]
+    vlm_calls = 0
+
+    def _reviewer(_ga, _gb, _cos):
+        nonlocal vlm_calls
+        vlm_calls += 1
+        return {"verdict": "uncertain", "confidence": 0.5, "vision_calls": 1}
+
+    cluster_face_groups_0153(borderline_groups, max_passes=3, max_vision_pairs=2, vision_pair_reviewer=_reviewer)
+    assert vlm_calls <= 2

@@ -1,0 +1,6514 @@
+"""0.15.3 Sheet-Aware & 15,000+ Group Scalable Actress Grouping Engine.
+
+Implements:
+- Three distinct face operations:
+    1. scan_new_videos_for_faces (unscanned or changed video signatures / sheet_sig / settings)
+    2. scan_folder_for_faces (revisits selected folder with current face-review settings)
+    3. auto_group_saved_faces (cross-video grouping using saved observations; works offline!)
+- Multi-source evidence extraction:
+    * Selected catalogue thumbnail
+    * Diverse video frames
+    * Accompanying stills
+    * Individual FULL-RESOLUTION tiles of generated & legacy screenshot sheets
+      (excluding captions & blank cells; overlapping native-res windows for legacy sheets;
+      profile-scoped cache invalidation on same-filename sheet regeneration; retry unreadable sheets)
+- Within-video anchoring guard:
+    * Sheet faces match detected groups WITHIN their own video first.
+    * Require a meaningful lead over competing groups before promoting a sheet crop to
+      cross-video exemplar evidence (unrelated people on the sheet cannot contaminate primary actress).
+    * Repeated copies of one shot (cosine >= 0.96) count as ONE view.
+- Scalable 0.15.3 clustering algorithm engineered for 15,000+ groups:
+    * Blocked exact anchor comparisons (bounded memory, never allocates N x N).
+    * Indexed nearest-neighbor retrieval for alternate poses (IVF multi-probe + exact cosine rescoring).
+    * Rival margin & direct close-rival comparisons + optional Vision Review on borderline pairs.
+    * Anti-chaining community verification (weak A-B-C chains never merge A and C).
+    * Hard constraints enforced before every automatic merge:
+        - same_frame exclusions
+        - manual_separation exclusions
+        - distinct user-assigned canonical names
+    * Iterative multi-pass convergence in short DB transactions.
+- Exclusive primary actress ownership per video (at most one primary actress in browsing;
+  secondary appearances retained internally; two co-appearing people are NEVER merged).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import time
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
+
+from .config import ConfigStore
+from .crypto import read_profile_asset, write_profile_asset
+from .db import ProfileDatabase
+from .media import check_source_root_availability
+from .sheets import iter_sheet_fullres_tiles, load_sheet_bytes_safe, resolve_sheet_path
+from .thumbnails import DetectedFace, FaceEngine, _extract_frame_ffmpeg, _safe_unlink_profile_asset, extract_frame_at
+
+
+# ---- Tuned 0.23.0 Precision-First SFace + ArcFace thresholds & constituent anti-chaining ----
+DEDUP_SHOT_COSINE = 0.96          # Repeated copies of the same shot count as one view
+WITHIN_VIDEO_MATCH_COS = 0.46     # Link multi-angle observations inside one video without cross-costar drift
+SHEET_ANCHOR_MIN_COS = 0.46       # Sheet face must match an in-video group at least this well
+SHEET_ANCHOR_LEAD_MARGIN = 0.08   # Lead over competing in-video group before cross-video promotion
+
+CANDIDATE_FLOOR_COS = 0.42        # Shortlist retrieval floor
+STRONG_SINGLE_MERGE_COS = 0.62    # Unambiguous verified single-pair SFace agreement (0 FP on Olivetti & 15k)
+MULTI_POSE_MIN_BEST = 0.53        # Multi-pose agreement: best view cosine
+MULTI_POSE_MIN_SECOND = 0.48      # Multi-pose agreement: distinct disjoint second pose cosine
+SHEET_THUMB_BOOST_BONUS = 0.02    # Modest boost only when strong verified thumbnail/sheet evidence agrees
+RIVAL_LEAD_MARGIN = 0.08          # Required lead over best non-compatible rival
+BORDERLINE_VISION_LOW = 0.44      # Band where optional Vision Review can adjudicate
+BORDERLINE_VISION_HIGH = 0.56
+CHAIN_FLOOR_COS = 0.45            # Minimum pairwise compatibility across merged clusters (prevents weak A-B-C)
+CHAIN_MEAN_COS = 0.50             # Minimum mean cross-cluster support for >2-member merges
+CHAIN_ORIG_ANCHOR_HARD_MIN = 0.36 # Hard minimum similarity between any two constituent original anchors
+CHAIN_ORIG_ANCHOR_P10 = 0.42      # 10th-percentile constituent anchor similarity floor
+CHAIN_ORIG_ANCHOR_MEAN = 0.49     # Mean constituent anchor similarity floor across clusters
+CHAIN_CLUSTER_ANCHOR_MIN = 0.49   # Cluster centroid-to-centroid minimum
+OUTLIER_VIEW_ANCHOR_MIN = 0.38    # Trim outlier frames when rebuilding merged group exemplars
+MAX_EXEMPLARS_PER_GROUP = 16      # Diverse views retained across combined video frames + screenshot sheet
+
+# 0.25.0 Centroid-MNN, Gallery-Centroid, and Corroborated Filename/Sequence thresholds
+CENTROID_MNN_ANCHOR_MIN = 0.545
+CENTROID_MNN_SYM_MIN = 0.50
+CENTROID_MNN_SECOND_MIN = 0.495
+CENTROID_MNN_MAX_MIN = 0.515
+CENTROID_MNN_LEAD_MIN = 0.035
+CENTROID_MNN_ANCHOR_LEAD_MIN = 0.055
+GALLERY_CENTROID_ANCHOR_MIN = 0.58
+
+SEQ_EXACT_MAX_MIN = 0.40
+SEQ_EXACT_ANCHOR_MIN = 0.36
+SEQ_SIMILAR_MAX_MIN = 0.44
+SEQ_SIMILAR_ANCHOR_MIN = 0.40
+NAME_MATCH_MAX_MIN = 0.42
+NAME_MATCH_ANCHOR_MIN = 0.38
+FILENAME_RIVAL_CEILING = 0.56
+
+# 0.26.0 Folder-structure & structured filename-pattern thresholds (self-calibrated by empirical homogeneity)
+FOLDER_COHERENT_MAX_MIN = 0.43
+FOLDER_COHERENT_ANCHOR_MIN = 0.39
+PATTERN_SLOT_SAME_DIR_MAX_MIN = 0.43
+PATTERN_SLOT_SAME_DIR_ANCHOR_MIN = 0.39
+PATTERN_SLOT_CROSS_DIR_MAX_MIN = 0.45
+PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN = 0.41
+CROSS_FOLDER_LABEL_MAX_MIN = 0.44
+CROSS_FOLDER_LABEL_ANCHOR_MIN = 0.40
+BUCKET_COHESION_MIN_RATIO = 0.55
+BUCKET_COHESION_EDGE_COS = 0.42
+
+
+def _l2_normalize(vec: np.ndarray) -> np.ndarray:
+    v = np.asarray(vec, dtype=np.float32).reshape(-1)
+    n = float(np.linalg.norm(v))
+    return (v / n) if n > 1e-8 else v
+
+
+def _emb_to_bytes(vec: np.ndarray) -> bytes:
+    return _l2_normalize(vec).astype(np.float32).tobytes()
+
+
+def _bytes_to_emb(blob: bytes) -> np.ndarray:
+    return _l2_normalize(np.frombuffer(blob, dtype=np.float32))
+
+
+def _canon_pair(a: int, b: int) -> tuple[int, int]:
+    return (a, b) if a < b else (b, a)
+
+
+def _encode_crop_jpg(bgr: np.ndarray) -> bytes:
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        raise RuntimeError("Failed to encode face crop JPEG")
+    return buf.tobytes()
+
+
+# ---- Pure Algorithmic 0.15.3 Scalable Grouping Core (usable directly on 15,000+ fixtures!) ----
+
+@dataclass
+class GroupProfile:
+    group_id: int
+    embeddings: np.ndarray              # shape (K, D), float32, L2-normalized, deduplicated distinct views
+    qualities: np.ndarray               # shape (K,), float32 quality/sharpness weights
+    sources: tuple[str, ...] = ()       # e.g. ('thumbnail', 'frame', 'sheet_tile', ...)
+    is_named: bool = False
+    canonical_name: Optional[str] = None
+    best_crop_ref: Optional[str] = None
+    aux_embeddings: Optional[np.ndarray] = None  # shape (K, D_aux), float32 L2-normalized aligned 1:1 with embeddings
+    aux_model_id: Optional[str] = None           # 'adaface-ir101' | 'arcface-w600k' | 'arcface-r100' | 'clip-vit-b32' | None
+    video_entries: tuple[tuple[str, str], ...] = ()  # deduplicated (norm_parent_dir, filename)
+    aliases: tuple[str, ...] = ()                    # normalized aliases for named actresses
+    w600k_embeddings: Optional[np.ndarray] = None    # shape (K, 512), aligned 1:1 with embeddings or w600k_qualities
+    adaface_embeddings: Optional[np.ndarray] = None  # shape (K, 512), aligned 1:1 with embeddings or adaface_qualities
+    female_prob: Optional[float] = None              # age-free presentation role prior in [0, 1]
+    crop_refs: tuple[str, ...] = ()                  # aligned 1:1 crop asset refs for 2x2 VLM montages
+    w600k_qualities: Optional[np.ndarray] = None     # optional shape (Kw,) quality weights for partial w600k_embeddings
+    adaface_qualities: Optional[np.ndarray] = None   # optional shape (Ka,) quality weights for partial adaface_embeddings
+    _anchor_cache: np.ndarray = field(init=False, repr=False, compare=False)
+    _aux_anchor_cache: Optional[np.ndarray] = field(init=False, repr=False, compare=False)
+    _w600k_anchor_cache: Optional[np.ndarray] = field(init=False, repr=False, compare=False)
+    _adaface_anchor_cache: Optional[np.ndarray] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._anchor_cache = self._weighted_anchor(self.embeddings)
+        self._aux_anchor_cache = (
+            self._weighted_anchor(self.aux_embeddings)
+            if (self.aux_embeddings is not None and len(self.aux_embeddings) > 0)
+            else None
+        )
+        self._w600k_anchor_cache = (
+            self._weighted_anchor(self.w600k_embeddings, self.w600k_qualities)
+            if (self.w600k_embeddings is not None and len(self.w600k_embeddings) > 0)
+            else None
+        )
+        self._adaface_anchor_cache = (
+            self._weighted_anchor(self.adaface_embeddings, self.adaface_qualities)
+            if (self.adaface_embeddings is not None and len(self.adaface_embeddings) > 0)
+            else None
+        )
+
+    def _weighted_anchor(self, mat: np.ndarray, quals: Optional[np.ndarray] = None) -> np.ndarray:
+        if len(mat) == 1:
+            return mat[0]
+        # Alpha-QE quality weighting sharpens centroids toward sharp, unoccluded views
+        src_q = quals if (quals is not None and len(quals) == len(mat)) else self.qualities
+        if len(src_q) != len(mat):
+            return _l2_normalize(np.mean(mat, axis=0))
+        qw = np.power(np.maximum(0.05, src_q.astype(np.float32)), 1.15)
+        w = qw / (float(np.sum(qw)) + 1e-8)
+        centroid = np.sum(mat * w[:, None], axis=0)
+        return _l2_normalize(centroid)
+
+    @property
+    def anchor(self) -> np.ndarray:
+        return self._anchor_cache
+
+    @property
+    def aux_anchor(self) -> Optional[np.ndarray]:
+        return self._aux_anchor_cache
+
+    @property
+    def w600k_anchor(self) -> Optional[np.ndarray]:
+        return self._w600k_anchor_cache
+
+    @property
+    def adaface_anchor(self) -> Optional[np.ndarray]:
+        return self._adaface_anchor_cache
+
+
+_GENERIC_FILENAME_TOKENS: frozenset[str] = frozenset({
+    "1080p", "720p", "480p", "360p", "2160p", "4k", "8k", "60fps", "30fps",
+    "hd", "fhd", "uhd", "sd", "x264", "x265", "h264", "h265", "hevc", "av1", "aac",
+    "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpeg", "ts", "mts",
+    "web", "webdl", "webrip", "bluray", "bdrip", "hdrip", "rip",
+    "uncensored", "censored", "sub", "engsub", "chsub", "raw", "full", "final",
+    "v1", "v2", "vid", "video", "videos", "img", "image", "movie", "clip", "clips",
+    "file", "rec", "record", "recording", "cam", "webcam", "dsc", "stream",
+    "download", "downloads", "untitled", "new", "copy", "sample", "preview", "trailer",
+    "bonus", "extra", "part", "pt", "cd", "disc", "disk", "scene", "sc", "ep",
+    "episode", "vol", "set", "take", "ch", "chapter", "seg", "segment", "studio",
+    "pack", "collection", "compilation", "best", "top", "hot", "sexy", "babe",
+    "girl", "solo", "pov", "amateur", "homemade", "leaked", "onlyfans", "fansly",
+    "manyvids", "pornhub", "xvideos", "xhamster", "brazzers", "bangbros",
+    "realitykings", "naughtyamerica", "vixen", "blacked", "tushy", "deeper",
+    "slayed", "mofos", "evilangel", "digitalplayground", "metart", "hegre",
+    "jav", "fc2", "ppv", "carib", "1pondo", "heyzo", "tokyo", "vr",
+    "anal", "bj", "cumshot", "creampie", "teen", "milf", "lingerie", "cosplay", "roleplay",
+})
+
+_NON_RELEASE_CODE_PREFIXES: frozenset[str] = frozenset({
+    "vid", "img", "mov", "dsc", "rec", "cam", "part", "pt", "ep", "vol", "cd",
+    "disc", "disk", "scene", "sc", "hd", "fhd", "uhd", "mp4", "mkv", "avi",
+    "x264", "x265", "h264", "h265", "av1", "web", "rip", "clip", "set", "ch",
+    "seg", "take", "sub", "raw", "top", "hot", "vr", "fps",
+})
+
+_GENERIC_FOLDER_TOKENS: frozenset[str] = _GENERIC_FILENAME_TOKENS | frozenset({
+    "media", "library", "archive", "backup", "backups", "incoming", "inbox",
+    "unsorted", "sorted", "misc", "other", "others", "temp", "tmp", "old",
+    "favorites", "favorite", "favs", "fav", "liked", "watched", "unwatched", "towatch",
+    "actresses", "actress", "performers", "performer", "models", "model",
+    "stars", "star", "creators", "creator", "women", "collections", "packs",
+    "sets", "series", "scenes", "episodes", "seasons", "season", "parts",
+    "discs", "volume", "year", "years", "newfolder", "tosort",
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "adult", "nsfw", "xxx", "porn", "western", "asian", "japanese", "korean",
+    "chinese", "european", "american", "latina", "ebony", "blonde", "brunette", "redhead",
+    "pro", "professional", "bedroom", "kitchen", "bathroom", "shower", "beach",
+    "pool", "poolside", "hotel", "car", "office", "gym", "outdoor", "outdoors",
+    "indoor", "indoors", "public", "private", "home", "house", "room",
+    "backstage", "bts", "casting", "audition", "interview", "massage", "yoga",
+    "workout", "fitness", "dance", "dancing", "strip", "striptease", "tryon",
+    "haul", "vlog", "diary", "vacation", "holiday", "christmas", "halloween",
+    "valentine", "summer", "winter", "spring", "autumn", "morning", "night",
+    "evening", "weekend", "party", "club", "bar", "date", "dinner", "couple",
+    "couples", "threesome", "group", "orgy", "lesbian", "girlfriend", "wife",
+    "mom", "stepmom", "sister", "stepsister", "teacher", "nurse", "maid",
+    "student", "college", "school", "uniform", "bikini", "swimsuit", "dress",
+    "heels", "stockings", "pantyhose", "feet", "foot", "latex", "leather",
+    "bdsm", "fetish", "bondage", "domination", "submissive", "joi", "pmv",
+    "hmv", "amv", "sfm", "hentai", "anime", "cgi", "deepfake", "shorts",
+    "reels", "stories", "live", "livestream", "chaturbate", "stripchat",
+    "bongacams", "cam4", "myfreecams", "mfc", "camsoda", "livejasmin",
+    "skyprivate", "loyalfans", "justforfans", "fancentro", "clips4sale", "c4s",
+    "iwantclips", "iwc", "modelhub", "xart", "joymii", "wowgirls", "nubile",
+    "nubiles", "teamskeet", "mylf", "twistys", "babes", "wicked", "vivid",
+    "penthouse", "playboy", "hustler", "score", "kink", "fetishnetwork",
+    "spizoo", "julesjordan", "fakehub", "adulttime", "puretaboo", "girlsway",
+    "badoink", "czechvr", "wankzvr", "sexlikereal", "slr", "moodyz", "ideapocket",
+    "prestige", "kawaii", "madonna", "sod", "faleno", "attackers", "ebody",
+    "premium", "rookie", "wanz", "fitch", "oppai", "ssis", "sone", "ipx", "ipzz",
+    "abw", "abp", "midv", "mide", "pred", "sdde", "meyd", "cawd", "ebwh", "pppe",
+    "snis", "ssni", "fc2ppv", "caribbeancom", "pacopacomama", "10musume",
+    "muramura", "tokyohot",
+})
+
+_VIDEO_EXTS_FOR_STEM: frozenset[str] = frozenset({
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mpeg", ".mpg", ".ts", ".mts", ".wmv", ".flv",
+})
+
+_FC2_RE = re.compile(r"(?i)\bfc2[-_\s]?ppv[-_\s]?(\d{5,8})\b")
+_STUDIO_CODE_RE = re.compile(r"(?i)(?:^|[^a-z0-9])(?:([a-z]{2,6})-(\d{3,5})|([a-z]{2,6})_?(\d{3,5}))(?=$|[^0-9])")
+_BRACKET_PART_RE = re.compile(r"(?i)[\(\[]\s*(?:(?:part|pt|cd|disc|disk|scene|sc|ep|vol)\s*[-_.]?\s*)?(?:\d{1,3}|[a-f])\s*[\)\]]")
+_DATE_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}\b")
+_TRAILING_NAMED_PART_RE = re.compile(
+    r"(?i)(?:[-_.\s#]+(?:part|pt|cd|disc|disk|scene|sc|ep|episode|clip|vid|video|vol|set|take|ch|chapter|seg|segment)[-_.\s#]*(?:\d{1,3}|[a-f]))$"
+)
+_TRAILING_BARE_INDEX_RE = re.compile(r"(?i)(?:[-_.\s#]+(?:\d{1,3}|[a-f])|(?<=[a-z])\d{1,2})$")
+_LEADING_INDEX_RE = re.compile(r"^\s*(?:s\d{1,2}e\d{1,3}|(?:\d{1,3}|[a-f])(?:\s*[-_.)\]]+))\s*", re.IGNORECASE)
+_EPISODE_TAG_RE = re.compile(r"(?i)\bs\d{1,2}e\d{1,3}\b")
+_LEADING_BRACKET_RE = re.compile(r"^\s*(?:\[([^\]]{2,48})\]|\(([^)]{2,48})\))\s*")
+_SEG_SPLIT_RE = re.compile(r"(?:\s+[-–—|]\s+|_-_)")
+_YEAR_OR_YM_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_.\s]?\d{1,2}(?:[-_.\s]?\d{1,2})?)?$")
+
+
+def _split_camel_case(text: str) -> str:
+    """Split CamelCase ASCII boundaries before lowercasing (e.g. EvaElfieBeach01 -> Eva Elfie Beach01)."""
+    if not any("A" <= ch <= "Z" for ch in text):
+        return text
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    return s
+
+
+def _normalize_performer_slot(raw_seg: str, *, max_tokens: int = 3) -> str:
+    """Normalize a structured filename segment or folder name into a canonical performer candidate slot."""
+    if not raw_seg:
+        return ""
+    s = unicodedata.normalize("NFKC", raw_seg).strip()
+    if not s or _YEAR_OR_YM_RE.match(s):
+        return ""
+    s_lower = s.lower()
+    if _FC2_RE.search(s_lower):
+        return ""
+    s_nodate = _DATE_TOKEN_RE.sub(" ", s_lower)
+    for m in _STUDIO_CODE_RE.finditer(s_nodate):
+        pref = (m.group(1) if m.group(1) is not None else m.group(3)).lower()
+        if pref not in _NON_RELEASE_CODE_PREFIXES and pref not in _GENERIC_FILENAME_TOKENS:
+            return ""
+    s = _split_camel_case(s).lower()
+    s = _BRACKET_PART_RE.sub(" ", s)
+    s = _DATE_TOKEN_RE.sub(" ", s)
+    s = _EPISODE_TAG_RE.sub(" ", s)
+    s = _TRAILING_NAMED_PART_RE.sub("", s)
+    s = _TRAILING_BARE_INDEX_RE.sub("", s)
+    toks = [
+        t for t in re.split(r"[\W_]+", s)
+        if len(t) >= 2 and not t.isdigit() and t not in _GENERIC_FOLDER_TOKENS
+    ]
+    if not (1 <= len(toks) <= max_tokens):
+        return ""
+    joined = "".join(toks)
+    if not _has_distinctive_text(joined):
+        return ""
+    return " ".join(toks)
+
+
+def _has_distinctive_text(text: str) -> bool:
+    """Return True if text has >= 5 ASCII letters or >= 2 non-ASCII letters (CJK/Kana/Hangul/Cyrillic)."""
+    ascii_letters = 0
+    non_ascii_letters = 0
+    for ch in text:
+        if ch.isalpha():
+            if ch.isascii():
+                ascii_letters += 1
+            else:
+                non_ascii_letters += 1
+    return ascii_letters >= 5 or non_ascii_letters >= 2
+
+
+def extract_filename_sequence_signature(
+    norm_dir: str,
+    filename: str,
+    source_roots: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Extract normalized release code, sequence stem, structured pattern slots, folder ancestors, and name-search text."""
+    clean_name = unicodedata.normalize("NFKC", filename or "").strip()
+    p = Path(clean_name)
+    stem = p.stem if p.suffix.lower() in _VIDEO_EXTS_FOR_STEM else clean_name
+    stem_lower = stem.lower()
+    stem_camel_lower = _split_camel_case(stem).lower()
+
+    # 1. Detect studio / release catalog IDs on pre-CamelCase lowercase stem
+    release_id: Optional[str] = None
+    rel_span: Optional[tuple[int, int]] = None
+    m_fc2 = _FC2_RE.search(stem_lower)
+    if m_fc2:
+        release_id = f"fc2-ppv-{m_fc2.group(1)}"
+        rel_span = m_fc2.span()
+    else:
+        stem_nodate = _DATE_TOKEN_RE.sub(" ", stem_lower)
+        for m in _STUDIO_CODE_RE.finditer(stem_nodate):
+            if m.group(1) is not None:
+                prefix = m.group(1).lower()
+                num = m.group(2)
+                span_cand = (m.start(1), m.end(2))
+            else:
+                prefix = m.group(3).lower()
+                num = m.group(4)
+                span_cand = (m.start(3), m.end(4))
+            if prefix in _NON_RELEASE_CODE_PREFIXES or prefix in _GENERIC_FILENAME_TOKENS:
+                continue
+            release_id = f"{prefix}-{num.lstrip('0') or '0'}"
+            rel_span = span_cand
+            break
+
+    is_bare_release = False
+    if release_id is not None and rel_span is not None:
+        rem = (stem_lower[: rel_span[0]] + " " + stem_lower[rel_span[1] :]).strip()
+        rem = _BRACKET_PART_RE.sub(" ", rem)
+        rem = _TRAILING_NAMED_PART_RE.sub("", rem)
+        rem = _TRAILING_BARE_INDEX_RE.sub("", rem)
+        rem_tokens = [
+            t for t in re.split(r"[\W_]+", rem)
+            if t and t not in _GENERIC_FILENAME_TOKENS and not t.isdigit() and not (len(t) == 1 and t in "abcdef")
+        ]
+        if not rem_tokens:
+            is_bare_release = True
+
+    # 2. Build stripped sequence stem for filename-sequence comparison (with CamelCase + leading-index stripping!)
+    work = _LEADING_INDEX_RE.sub("", stem_camel_lower)
+    work = _BRACKET_PART_RE.sub(" ", work)
+    work = _DATE_TOKEN_RE.sub(" ", work)
+    work = _EPISODE_TAG_RE.sub(" ", work)
+    for _ in range(3):
+        nxt = _TRAILING_NAMED_PART_RE.sub("", work).strip()
+        if nxt == work:
+            nxt = _TRAILING_BARE_INDEX_RE.sub("", work).strip()
+        if nxt == work:
+            break
+        work = nxt
+
+    raw_tokens = [t for t in re.split(r"[\W_]+", work) if t]
+    distinctive_tokens = tuple(
+        t for t in raw_tokens
+        if len(t) >= 2 and not t.isdigit() and t not in _GENERIC_FILENAME_TOKENS
+    )
+    joined_distinctive = "".join(distinctive_tokens)
+    if (not is_bare_release) and _has_distinctive_text(joined_distinctive):
+        seq_core_stem = " ".join(distinctive_tokens)
+        if len(distinctive_tokens) >= 2:
+            prefix_key = " ".join(distinctive_tokens[:2])
+        elif distinctive_tokens and (len(distinctive_tokens[0]) >= 6 or not distinctive_tokens[0].isascii()):
+            prefix_key = distinctive_tokens[0]
+        else:
+            prefix_key = ""
+    else:
+        seq_core_stem = ""
+        prefix_key = ""
+
+    # 3. Extract structured filename pattern slots:
+    #    - [Performer] Title / (Performer) Title
+    #    - Performer - Title / Studio - Performer - Title / 01 - Performer - Part
+    slot_candidates: list[str] = []
+    m_br = _LEADING_BRACKET_RE.match(stem)
+    if m_br:
+        br_inner = (m_br.group(1) or m_br.group(2) or "").strip()
+        slot_br = _normalize_performer_slot(br_inner, max_tokens=3)
+        if slot_br:
+            slot_candidates.append(slot_br)
+
+    stem_no_br = _LEADING_BRACKET_RE.sub("", stem).strip()
+    stem_no_lead = _LEADING_INDEX_RE.sub("", stem_no_br).strip()
+    segs = [seg.strip() for seg in _SEG_SPLIT_RE.split(stem_no_lead) if seg.strip()]
+    if len(segs) >= 2:
+        # Inspect early delimiter segments (skipping generic/studio/date prefixes like "Brazzers - Jane Doe - ...")
+        for s_idx in range(min(3, len(segs) - 1 if len(segs) == 2 else 3)):
+            seg_slot = _normalize_performer_slot(segs[s_idx], max_tokens=3)
+            if seg_slot and seg_slot not in slot_candidates:
+                slot_candidates.append(seg_slot)
+                if s_idx == 0:
+                    # Also check segs[1] when segs[0] could be an unknown studio name and segs[1] is the performer
+                    continue
+                break
+
+    pattern_slots = tuple(slot_candidates[:3])
+
+    # 4. Extract relative folder ancestors below source_roots (never treating source root or generic folders as performers!)
+    folder_ancestors_list: list[tuple[str, str]] = []
+    folder_labels_list: list[str] = []
+    raw_ancestor_names: list[str] = []
+
+    if norm_dir:
+        norm_dir_clean = os.path.normcase(os.path.normpath(norm_dir))
+        norm_roots: list[str] = [os.path.normcase(os.path.normpath(r)) for r in (source_roots or ()) if r]
+        matched_root: Optional[str] = None
+        for r in norm_roots:
+            if norm_dir_clean == r or norm_dir_clean.startswith(r + os.sep) or norm_dir_clean.startswith(r + "/"):
+                if matched_root is None or len(r) > len(matched_root):
+                    matched_root = r
+
+        anc_paths: list[Path] = []
+        cur_p = Path(norm_dir_clean)
+        if matched_root is not None:
+            root_p = Path(matched_root)
+            while cur_p != root_p and len(anc_paths) < 6:
+                if not cur_p.name or cur_p == cur_p.parent:
+                    break
+                anc_paths.append(cur_p)
+                cur_p = cur_p.parent
+        else:
+            # No source_roots supplied: inspect immediate parent + grandparent only, stopping at drive/root
+            for _ in range(2):
+                if not cur_p.name or cur_p == cur_p.parent:
+                    break
+                anc_paths.append(cur_p)
+                cur_p = cur_p.parent
+
+        for ap in anc_paths:
+            fname = ap.name
+            raw_ancestor_names.append(_split_camel_case(fname))
+            lbl = _normalize_performer_slot(fname, max_tokens=4)
+            if lbl:
+                norm_ap = os.path.normcase(os.path.normpath(str(ap)))
+                folder_ancestors_list.append((norm_ap, lbl))
+                if lbl not in folder_labels_list:
+                    folder_labels_list.append(lbl)
+
+    folder_ancestors = tuple(folder_ancestors_list)
+    folder_labels = tuple(folder_labels_list)
+
+    # 5. Full normalized text (filename + all relative ancestor folder names) for named actress & cross-folder matching
+    anc_text = " ".join(raw_ancestor_names) if raw_ancestor_names else (Path(norm_dir).name if norm_dir else "")
+    combined_raw = unicodedata.normalize("NFKC", f"{stem_camel_lower} {anc_text}").lower()
+    norm_tokens = [t for t in re.split(r"[\W_]+", combined_raw) if t]
+    normalized_full = " ".join(norm_tokens)
+
+    return {
+        "norm_dir": norm_dir,
+        "release_id": release_id,
+        "is_bare_release": is_bare_release,
+        "seq_core_stem": seq_core_stem,
+        "distinctive_tokens": distinctive_tokens,
+        "prefix_key": prefix_key,
+        "pattern_slots": pattern_slots,
+        "folder_ancestors": folder_ancestors,
+        "folder_labels": folder_labels,
+        "normalized_full": normalized_full,
+        "norm_tokens": tuple(norm_tokens),
+    }
+
+
+def _name_matches_text(name: str, norm_haystack: str) -> bool:
+    """Return True if a distinctive actress name or alias appears on word boundaries in normalized text."""
+    if not name or not norm_haystack:
+        return False
+    clean = _split_camel_case(unicodedata.normalize("NFKC", name).strip()).lower()
+    toks = [t for t in re.split(r"[\W_]+", clean) if t]
+    if not toks:
+        return False
+    if len(toks) == 1 and toks[0] in _GENERIC_FOLDER_TOKENS:
+        return False
+    compact = "".join(toks)
+    if not _has_distinctive_text(compact):
+        return False
+    spaced_name = " ".join(toks)
+    if f" {spaced_name} " in f" {norm_haystack} ":
+        return True
+    # Match concatenated names (e.g., "janedoe" inside "janedoe_clip2") when length is distinctive
+    if len(compact) >= 6 or not compact.isascii():
+        for ht in norm_haystack.split():
+            if ht == compact:
+                return True
+            if not compact.isascii() and compact in ht:
+                return True
+    return False
+
+
+def _compute_coherent_buckets(
+    groups: list[GroupProfile],
+    is_forbidden_fn: Callable[[GroupProfile, GroupProfile], bool],
+    source_roots: Optional[set[str]] = None,
+    sig_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+) -> dict[str, set[str]]:
+    """Empirically validate which folder ancestors and filename pattern slots are performer-homogeneous."""
+    coherent_folders: set[str] = set()
+    rejected_folders: set[str] = set()
+    coherent_slots: set[str] = set()
+    rejected_slots: set[str] = set()
+
+    if not any(g.video_entries for g in groups):
+        return {
+            "coherent_folders": coherent_folders,
+            "rejected_folders": rejected_folders,
+            "coherent_slots": coherent_slots,
+            "rejected_slots": rejected_slots,
+        }
+
+    cache = sig_cache if sig_cache is not None else {}
+    folder_buckets: dict[str, list[int]] = defaultdict(list)
+    slot_buckets: dict[str, list[int]] = defaultdict(list)
+
+    for idx, g in enumerate(groups):
+        if not g.video_entries:
+            continue
+        seen_f: set[str] = set()
+        seen_s: set[str] = set()
+        for norm_dir, fn in g.video_entries[:16]:
+            ek = (norm_dir, fn)
+            sig = cache.get(ek)
+            if sig is None:
+                sig = extract_filename_sequence_signature(norm_dir, fn, source_roots=source_roots)
+                cache[ek] = sig
+            for anc_path, _lbl in sig["folder_ancestors"]:
+                if anc_path not in seen_f:
+                    seen_f.add(anc_path)
+                    folder_buckets[anc_path].append(idx)
+            for slot in sig["pattern_slots"]:
+                if slot not in seen_s:
+                    seen_s.add(slot)
+                    slot_buckets[slot].append(idx)
+
+    def _is_bucket_coherent(idxs: list[int]) -> bool:
+        k = len(idxs)
+        if k < 2 or k > 128:
+            return False
+
+        def _fused_pair_anchor_sim(ga: GroupProfile, gb: GroupProfile) -> float:
+            best = float(np.dot(ga.anchor, gb.anchor))
+            wa, wb = ga.w600k_anchor, gb.w600k_anchor
+            if wa is not None and wb is not None:
+                best = max(best, float(np.dot(wa, wb)) + 0.06)
+            aa, ab = ga.adaface_anchor, gb.adaface_anchor
+            if aa is not None and ab is not None:
+                best = max(best, float(np.dot(aa, ab)) + 0.06)
+            return best
+
+        if k == 2:
+            ga, gb = groups[idxs[0]], groups[idxs[1]]
+            if is_forbidden_fn(ga, gb):
+                return False
+            return _fused_pair_anchor_sim(ga, gb) >= 0.34
+        A = np.stack([groups[i].anchor for i in idxs], axis=0).astype(np.float32)
+        M = A @ A.T
+        w_ancs = [groups[i].w600k_anchor for i in idxs]
+        w_pos = [pos for pos, vec in enumerate(w_ancs) if vec is not None]
+        if len(w_pos) >= 2:
+            MW = np.stack([w_ancs[pos] for pos in w_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+            MW = MW @ MW.T + 0.06
+            idx_w = np.array(w_pos, dtype=np.int32)
+            M[np.ix_(idx_w, idx_w)] = np.maximum(M[np.ix_(idx_w, idx_w)], MW)
+        a_ancs = [groups[i].adaface_anchor for i in idxs]
+        a_pos = [pos for pos, vec in enumerate(a_ancs) if vec is not None]
+        if len(a_pos) >= 2:
+            MA = np.stack([a_ancs[pos] for pos in a_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+            MA = MA @ MA.T + 0.06
+            idx_a = np.array(a_pos, dtype=np.int32)
+            M[np.ix_(idx_a, idx_a)] = np.maximum(M[np.ix_(idx_a, idx_a)], MA)
+        np.fill_diagonal(M, -2.0)
+        excl_pairs = 0
+        for a_i in range(k):
+            ga = groups[idxs[a_i]]
+            for b_i in range(a_i + 1, k):
+                if is_forbidden_fn(ga, groups[idxs[b_i]]):
+                    excl_pairs += 1
+                    M[a_i, b_i] = -2.0
+                    M[b_i, a_i] = -2.0
+        total_pairs = k * (k - 1) // 2
+        if total_pairs > 0 and (excl_pairs / float(total_pairs)) >= 0.25:
+            return False
+        # Require the largest connected component over coherent edges to cover >= BUCKET_COHESION_MIN_RATIO
+        # so a 2-actress studio folder (two disconnected homogeneous pairs A1-A2 and B1-B2) is rejected!
+        parent_c = list(range(k))
+
+        def _find_c(x: int) -> int:
+            while parent_c[x] != x:
+                parent_c[x] = parent_c[parent_c[x]]
+                x = parent_c[x]
+            return x
+
+        for a_i in range(k):
+            row_m = M[a_i]
+            for b_i in range(a_i + 1, k):
+                if row_m[b_i] >= BUCKET_COHESION_EDGE_COS:
+                    ra, rb = _find_c(a_i), _find_c(b_i)
+                    if ra != rb:
+                        parent_c[rb] = ra
+        comp_sizes: dict[int, int] = defaultdict(int)
+        for i_c in range(k):
+            comp_sizes[_find_c(i_c)] += 1
+        largest_comp = max(comp_sizes.values()) if comp_sizes else 0
+        non_trivial_comps = sum(1 for sz in comp_sizes.values() if sz >= 2)
+        if non_trivial_comps >= 2 and (largest_comp / float(k)) < 0.70:
+            return False
+        return (largest_comp / float(k)) >= BUCKET_COHESION_MIN_RATIO
+
+    for anc_path, idxs in folder_buckets.items():
+        if len(idxs) >= 2:
+            if _is_bucket_coherent(idxs):
+                coherent_folders.add(anc_path)
+            else:
+                rejected_folders.add(anc_path)
+
+    for slot, idxs in slot_buckets.items():
+        if len(idxs) >= 2:
+            if _is_bucket_coherent(idxs):
+                coherent_slots.add(slot)
+            else:
+                rejected_slots.add(slot)
+
+    return {
+        "coherent_folders": coherent_folders,
+        "rejected_folders": rejected_folders,
+        "coherent_slots": coherent_slots,
+        "rejected_slots": rejected_slots,
+    }
+
+
+def compute_filename_pair_clue(
+    g1: GroupProfile,
+    g2: GroupProfile,
+    sig_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+    *,
+    source_roots: Optional[set[str]] = None,
+    coherent_folders: Optional[set[str]] = None,
+    rejected_folders: Optional[set[str]] = None,
+    coherent_slots: Optional[set[str]] = None,
+    rejected_slots: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Compute corroborated same-folder sequence, folder-structure, pattern-slot, cross-folder label & named-actress clues."""
+    if not g1.video_entries and not g2.video_entries:
+        return {
+            "seq_score": 0.0,
+            "folder_score": 0.0,
+            "pattern_score": 0.0,
+            "pattern_same_dir": False,
+            "cross_folder_label": False,
+            "name_match": False,
+            "kind": None,
+        }
+
+    cache = sig_cache if sig_cache is not None else {}
+
+    def _get_sig(entry: tuple[str, str]) -> dict[str, Any]:
+        s = cache.get(entry)
+        if s is None:
+            s = extract_filename_sequence_signature(entry[0], entry[1], source_roots=source_roots)
+            cache[entry] = s
+        return s
+
+    seq_score = 0.0
+    folder_score = 0.0
+    pattern_score = 0.0
+    pattern_same_dir = False
+    cross_folder_label = False
+    name_match = False
+    kind: Optional[str] = None
+
+    sigs1 = [_get_sig(e) for e in g1.video_entries[:16]] if g1.video_entries else []
+    sigs2 = [_get_sig(e) for e in g2.video_entries[:16]] if g2.video_entries else []
+
+    # 1. Same-folder filename sequence & release multi-part comparison
+    if sigs1 and sigs2:
+        by_dir1: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for s1 in sigs1:
+            d1 = s1["norm_dir"]
+            if d1:
+                by_dir1[d1].append(s1)
+
+        pairs_checked = 0
+        for s2 in sigs2:
+            d2 = s2["norm_dir"]
+            if not d2 or d2 not in by_dir1:
+                continue
+            for s1 in by_dir1[d2]:
+                pairs_checked += 1
+                if pairs_checked > 64:
+                    break
+                r1, r2 = s1["release_id"], s2["release_id"]
+                if r1 and r2:
+                    if r1 == r2:
+                        seq_score = 1.0
+                        kind = "exact_multipart"
+                        break
+                    else:
+                        # Explicitly never match distinct studio catalog numbers (e.g. SSIS-456 vs SSIS-457)
+                        continue
+
+                c1, c2 = s1["seq_core_stem"], s2["seq_core_stem"]
+                if c1 and c2:
+                    if c1 == c2:
+                        if 1.0 > seq_score:
+                            seq_score = 1.0
+                            kind = kind or "exact_sequence"
+                    else:
+                        t1 = s1["distinctive_tokens"]
+                        t2 = s2["distinctive_tokens"]
+                        if _has_distinctive_text("".join(t1)) and _has_distinctive_text("".join(t2)):
+                            ok_len = (
+                                (not "".join(t1).isascii() and not "".join(t2).isascii())
+                                or (sum(ch.isalpha() for ch in "".join(t1)) >= 6 and sum(ch.isalpha() for ch in "".join(t2)) >= 6)
+                            )
+                            if ok_len:
+                                ratio = SequenceMatcher(None, c1, c2).ratio()
+                                set1, set2 = set(t1), set(t2)
+                                jacc = len(set1 & set2) / float(max(1, len(set1 | set2)))
+                                pref_len = 0
+                                for tk1, tk2 in zip(t1, t2):
+                                    if tk1 == tk2:
+                                        pref_len += 1
+                                    else:
+                                        break
+                                if (pref_len >= 2 and ratio >= 0.78) or (ratio >= 0.86 and jacc >= 0.60):
+                                    cand_sc = min(0.94, max(0.86, ratio))
+                                    if cand_sc > seq_score:
+                                        seq_score = cand_sc
+                                        kind = kind or "similar_stem"
+            if seq_score >= 1.0 or pairs_checked > 64:
+                break
+
+        # 2. Shared distinctive performer folder ancestor (including nested subfolders like Performer/2024-05/a.mp4)
+        anc1 = {ap for s in sigs1 for ap, _lbl in s["folder_ancestors"]}
+        anc2 = {ap for s in sigs2 for ap, _lbl in s["folder_ancestors"]}
+        shared_anc = anc1 & anc2
+        valid_anc: set[str] = set()
+        for ap in shared_anc:
+            if rejected_folders and ap in rejected_folders:
+                continue
+            if coherent_folders is not None and ap not in coherent_folders:
+                continue
+            valid_anc.add(ap)
+        if valid_anc:
+            folder_score = 0.92
+            kind = kind or "performer_folder"
+
+        # 3. Structured filename pattern slot match ([Performer] ..., Studio - Performer - Title, etc.)
+        slots1 = {sl for s in sigs1 for sl in s["pattern_slots"]}
+        slots2 = {sl for s in sigs2 for sl in s["pattern_slots"]}
+        shared_slots = slots1 & slots2
+        valid_slots: set[str] = set()
+        for sl in shared_slots:
+            if rejected_slots and sl in rejected_slots:
+                continue
+            if coherent_slots is not None and sl not in coherent_slots:
+                continue
+            valid_slots.add(sl)
+        if valid_slots:
+            dirs1 = {s["norm_dir"] for s in sigs1 if s["norm_dir"]}
+            dirs2 = {s["norm_dir"] for s in sigs2 if s["norm_dir"]}
+            same_dir_or_anc = bool(valid_anc) or bool(dirs1 & dirs2 and not (rejected_folders and (dirs1 & dirs2) & rejected_folders))
+            pattern_same_dir = same_dir_or_anc
+            pattern_score = 0.90 if same_dir_or_anc else 0.86
+            kind = kind or ("pattern_slot_same_dir" if same_dir_or_anc else "pattern_slot_cross_dir")
+
+        # 4. Cross-folder performer folder-label <-> filename/folder match
+        # Block single-video unknown studio single-token folder labels from matching unrelated videos across folders.
+        def _label_allowed(ap: str, lbl: str) -> bool:
+            if rejected_folders and ap in rejected_folders:
+                return False
+            if rejected_slots and lbl in rejected_slots:
+                return False
+            if coherent_folders is not None and ap in coherent_folders:
+                return True
+            return len(lbl.split()) >= 2
+
+        labels1 = {
+            lbl
+            for s in sigs1
+            for ap, lbl in s["folder_ancestors"]
+            if _label_allowed(ap, lbl)
+        }
+        labels2 = {
+            lbl
+            for s in sigs2
+            for ap, lbl in s["folder_ancestors"]
+            if _label_allowed(ap, lbl)
+        }
+        if labels1 and any(_name_matches_text(lbl, s2["normalized_full"]) for lbl in labels1 for s2 in sigs2):
+            cross_folder_label = True
+            kind = kind or "cross_folder_label"
+        elif labels2 and any(_name_matches_text(lbl, s1["normalized_full"]) for lbl in labels2 for s1 in sigs1):
+            cross_folder_label = True
+            kind = kind or "cross_folder_label"
+
+    # 5. Named actress / alias filename or parent-folder corroboration
+    if g1.is_named != g2.is_named:
+        named_g, unnamed_sigs = (g1, sigs2) if g1.is_named else (g2, sigs1)
+        names_to_check: list[str] = []
+        if named_g.canonical_name:
+            names_to_check.append(named_g.canonical_name)
+        if named_g.aliases:
+            names_to_check.extend(named_g.aliases)
+        if names_to_check and unnamed_sigs:
+            for sig in unnamed_sigs:
+                hay = sig["normalized_full"]
+                if any(_name_matches_text(nm, hay) for nm in names_to_check):
+                    name_match = True
+                    kind = kind or "named_filename"
+                    break
+
+    return {
+        "seq_score": float(seq_score),
+        "folder_score": float(folder_score),
+        "pattern_score": float(pattern_score),
+        "pattern_same_dir": pattern_same_dir,
+        "cross_folder_label": cross_folder_label,
+        "name_match": name_match,
+        "kind": kind,
+    }
+
+
+def deduplicate_distinct_views_ensemble(
+    embs: np.ndarray,
+    qualities: np.ndarray,
+    sources: list[str],
+    aux_embs: Optional[np.ndarray] = None,
+    w600k_embs: Optional[np.ndarray] = None,
+    adaface_embs: Optional[np.ndarray] = None,
+    crop_refs: Optional[list[str]] = None,
+    *,
+    max_views: int = MAX_EXEMPLARS_PER_GROUP,
+    dedup_cos: float = DEDUP_SHOT_COSINE,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    tuple[str, ...],
+]:
+    """Keep sharp, genuinely distinct views while carrying all aligned ensemble embeddings & crop refs."""
+    if len(embs) == 0:
+        empty_aux = np.zeros((0, aux_embs.shape[1]), dtype=np.float32) if aux_embs is not None else None
+        empty_w = np.zeros((0, 512), dtype=np.float32) if w600k_embs is not None else None
+        empty_a = np.zeros((0, 512), dtype=np.float32) if adaface_embs is not None else None
+        return np.zeros((0, 128), dtype=np.float32), np.zeros((0,), dtype=np.float32), (), empty_aux, empty_w, empty_a, ()
+
+    use_aux = aux_embs is not None and len(aux_embs) == len(embs)
+    use_w = w600k_embs is not None and len(w600k_embs) == len(embs)
+    use_a = adaface_embs is not None and len(adaface_embs) == len(embs)
+    use_crops = crop_refs is not None and len(crop_refs) == len(embs)
+    order = np.argsort(-qualities)
+    kept_embs: list[np.ndarray] = []
+    kept_q: list[float] = []
+    kept_src: list[str] = []
+    kept_aux: list[np.ndarray] = []
+    kept_w: list[np.ndarray] = []
+    kept_a: list[np.ndarray] = []
+    kept_crops: list[str] = []
+
+    for idx in order:
+        i = int(idx)
+        v = _l2_normalize(embs[i])
+        if kept_embs:
+            sims = np.dot(np.stack(kept_embs, axis=0), v)
+            if float(np.max(sims)) >= dedup_cos:
+                continue  # Duplicate copy of the exact same shot -> counts as one view!
+        kept_embs.append(v)
+        kept_q.append(float(qualities[i]))
+        kept_src.append(sources[i] if i < len(sources) else "frame")
+        if use_aux and aux_embs is not None:
+            kept_aux.append(_l2_normalize(aux_embs[i]))
+        if use_w and w600k_embs is not None:
+            kept_w.append(_l2_normalize(w600k_embs[i]))
+        if use_a and adaface_embs is not None:
+            kept_a.append(_l2_normalize(adaface_embs[i]))
+        if use_crops and crop_refs is not None and crop_refs[i]:
+            kept_crops.append(crop_refs[i])
+        elif crop_refs is not None:
+            kept_crops.append("")
+        if len(kept_embs) >= max_views:
+            break
+
+    out_aux = np.stack(kept_aux, axis=0).astype(np.float32) if (use_aux and kept_aux) else None
+    out_w = np.stack(kept_w, axis=0).astype(np.float32) if (use_w and kept_w) else None
+    out_a = np.stack(kept_a, axis=0).astype(np.float32) if (use_a and kept_a) else None
+    out_crops = tuple(kept_crops) if (use_crops and kept_crops) else ()
+    return (
+        np.stack(kept_embs, axis=0).astype(np.float32),
+        np.array(kept_q, dtype=np.float32),
+        tuple(kept_src),
+        out_aux,
+        out_w,
+        out_a,
+        out_crops,
+    )
+
+
+def deduplicate_distinct_views_dual(
+    embs: np.ndarray,
+    qualities: np.ndarray,
+    sources: list[str],
+    aux_embs: Optional[np.ndarray] = None,
+    *,
+    max_views: int = MAX_EXEMPLARS_PER_GROUP,
+    dedup_cos: float = DEDUP_SHOT_COSINE,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...], Optional[np.ndarray]]:
+    """Keep sharp, genuinely distinct views while carrying aligned secondary embeddings."""
+    e, q, s, aux, _w, _a, _c = deduplicate_distinct_views_ensemble(
+        embs, qualities, sources, aux_embs=aux_embs, max_views=max_views, dedup_cos=dedup_cos
+    )
+    return e, q, s, aux
+
+
+def deduplicate_distinct_views(
+    embs: np.ndarray,
+    qualities: np.ndarray,
+    sources: list[str],
+    *,
+    max_views: int = MAX_EXEMPLARS_PER_GROUP,
+    dedup_cos: float = DEDUP_SHOT_COSINE,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+    """Keep sharp, genuinely distinct views; repeated copies of one shot count as ONE view."""
+    e, q, s, _ = deduplicate_distinct_views_dual(
+        embs, qualities, sources, None, max_views=max_views, dedup_cos=dedup_cos
+    )
+    return e, q, s
+
+
+def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any]:
+    """Compute exact cosine similarity metrics across all distinct views of two groups (SFace + Secondary AI)."""
+    a1 = g1.anchor
+    a2 = g2.anchor
+    anchor_sim = float(np.dot(a1, a2))
+
+    S = g1.embeddings @ g2.embeddings.T  # shape (K1, K2)
+    max_sim = float(np.max(S))
+
+    # Find second-best similarity using DISJOINT views, and second-best across distinct pairs
+    k1, k2 = S.shape
+    second_disjoint = 0.0
+    second_any = 0.0
+    if k1 * k2 >= 2:
+        vals = np.sort(S.reshape(-1))
+        second_any = float(vals[-2])
+    if k1 >= 2 and k2 >= 2:
+        flat_best = int(np.argmax(S))
+        r0, c0 = divmod(flat_best, k2)
+        mask = np.ones_like(S, dtype=bool)
+        mask[r0, :] = False
+        mask[:, c0] = False
+        if np.any(mask):
+            second_disjoint = float(np.max(S[mask]))
+    elif k1 * k2 >= 2:
+        second_disjoint = second_any
+
+    # Check if verified thumbnail or sheet tile exemplars strongly agree
+    strong_sheet_or_thumb = 0.0
+    if g1.sources and g2.sources:
+        hi_tags = {"thumbnail", "sheet_tile", "reference"}
+        s1_hi = [i for i, s in enumerate(g1.sources) if s in hi_tags]
+        s2_hi = [j for j, s in enumerate(g2.sources) if s in hi_tags]
+        if s1_hi and s2_hi:
+            strong_sheet_or_thumb = float(np.max(S[np.ix_(s1_hi, s2_hi)]))
+        elif s1_hi:
+            strong_sheet_or_thumb = float(np.max(S[s1_hi, :]))
+        elif s2_hi:
+            strong_sheet_or_thumb = float(np.max(S[:, s2_hi]))
+
+    # Symmetric mean of per-view best matches (measures overall compatibility)
+    sym_mean = 0.5 * (float(np.mean(np.max(S, axis=1))) + float(np.mean(np.max(S, axis=0))))
+
+    bonus = SHEET_THUMB_BOOST_BONUS if strong_sheet_or_thumb >= 0.55 else 0.0
+    # Composite evidence score rewards multi-pose agreement + strong anchor + verified thumbnail/sheet
+    if second_disjoint >= MULTI_POSE_MIN_SECOND:
+        sface_composite = 0.42 * max_sim + 0.34 * second_disjoint + 0.24 * max(anchor_sim, sym_mean) + bonus
+    else:
+        sface_composite = 0.50 * max_sim + 0.35 * anchor_sim + 0.15 * sym_mean + bonus * 0.5
+
+    composite = sface_composite
+    aux_mode: Optional[str] = None
+    aux_anchor_sim = 0.0
+    aux_max_sim = 0.0
+    aux_second_disjoint = 0.0
+
+    if (
+        g1.aux_model_id
+        and g1.aux_model_id == g2.aux_model_id
+        and g1.aux_embeddings is not None
+        and g2.aux_embeddings is not None
+        and len(g1.aux_embeddings) > 0
+        and len(g2.aux_embeddings) > 0
+    ):
+        aux_mode = g1.aux_model_id
+        aa1 = g1.aux_anchor
+        aa2 = g2.aux_anchor
+        aux_anchor_sim = float(np.dot(aa1, aa2)) if (aa1 is not None and aa2 is not None) else 0.0
+        SA = g1.aux_embeddings @ g2.aux_embeddings.T
+        aux_max_sim = float(np.max(SA))
+        ak1, ak2 = SA.shape
+        if ak1 >= 2 and ak2 >= 2:
+            abest = int(np.argmax(SA))
+            ar0, ac0 = divmod(abest, ak2)
+            amask = np.ones_like(SA, dtype=bool)
+            amask[ar0, :] = False
+            amask[:, ac0] = False
+            if np.any(amask):
+                aux_second_disjoint = float(np.max(SA[amask]))
+        elif ak1 * ak2 >= 2:
+            avals = np.sort(SA.reshape(-1))
+            aux_second_disjoint = float(avals[-2])
+        aux_sym_mean = 0.5 * (float(np.mean(np.max(SA, axis=1))) + float(np.mean(np.max(SA, axis=0))))
+
+        if aux_mode == "arcface-r100":
+            if aux_second_disjoint >= 0.44:
+                aux_comp = 0.42 * aux_max_sim + 0.34 * aux_second_disjoint + 0.24 * max(aux_anchor_sim, aux_sym_mean) + bonus
+            else:
+                aux_comp = 0.50 * aux_max_sim + 0.35 * aux_anchor_sim + 0.15 * aux_sym_mean + bonus * 0.5
+            composite = 0.50 * sface_composite + 0.50 * aux_comp
+        elif aux_mode == "clip-vit-b32":
+            # CLIP ViT-B/32 scores even unrelated faces at ~0.88-0.96, so NEVER boost positive merges with CLIP;
+            # use CLIP strictly as a negative contradiction signal when faces differ sharply visually.
+            if aux_max_sim < 0.72 and aux_anchor_sim < 0.68:
+                composite = sface_composite - 0.08
+
+    def _matrix_stats(M: np.ndarray, a_vec: np.ndarray, b_vec: np.ndarray, second_thr: float) -> dict[str, float]:
+        anc = float(np.dot(a_vec, b_vec))
+        mx = float(np.max(M))
+        k1, k2 = M.shape
+        sec_disj = 0.0
+        if k1 >= 2 and k2 >= 2:
+            best_flat = int(np.argmax(M))
+            r0, c0 = divmod(best_flat, k2)
+            mask = np.ones_like(M, dtype=bool)
+            mask[r0, :] = False
+            mask[:, c0] = False
+            if np.any(mask):
+                sec_disj = float(np.max(M[mask]))
+        elif k1 * k2 >= 2:
+            vals = np.sort(M.reshape(-1))
+            sec_disj = float(vals[-2])
+        sym_m = 0.5 * (float(np.mean(np.max(M, axis=1))) + float(np.mean(np.max(M, axis=0))))
+        if sec_disj >= second_thr:
+            comp = 0.42 * mx + 0.34 * sec_disj + 0.24 * max(anc, sym_m) + bonus
+        else:
+            comp = 0.50 * mx + 0.35 * anc + 0.15 * sym_m + bonus * 0.5
+        return {
+            "anchor_sim": anc,
+            "max_sim": mx,
+            "second_disjoint": sec_disj,
+            "sym_mean": sym_m,
+            "composite": comp,
+        }
+
+    # Check shared modern 512-D metric backbones (AdaFace IR-101 & ArcFace WebFace600K R50)
+    w_stats: Optional[dict[str, float]] = None
+    if (
+        g1.w600k_embeddings is not None
+        and g2.w600k_embeddings is not None
+        and len(g1.w600k_embeddings) > 0
+        and len(g2.w600k_embeddings) > 0
+    ):
+        wa1, wa2 = g1.w600k_anchor, g2.w600k_anchor
+        if wa1 is not None and wa2 is not None:
+            w_stats = _matrix_stats(g1.w600k_embeddings @ g2.w600k_embeddings.T, wa1, wa2, 0.36)
+
+    ada_stats: Optional[dict[str, float]] = None
+    if (
+        g1.adaface_embeddings is not None
+        and g2.adaface_embeddings is not None
+        and len(g1.adaface_embeddings) > 0
+        and len(g2.adaface_embeddings) > 0
+    ):
+        da1, da2 = g1.adaface_anchor, g2.adaface_anchor
+        if da1 is not None and da2 is not None:
+            ada_stats = _matrix_stats(g1.adaface_embeddings @ g2.adaface_embeddings.T, da1, da2, 0.34)
+
+    if ada_stats is not None and w_stats is not None:
+        # Calibrate 512-D AdaFace (+0.05) and W600K (+0.04) onto SFace composite scale for accurate ranking/lead
+        ada_c = min(1.0, ada_stats["composite"] + 0.05)
+        w_c = min(1.0, w_stats["composite"] + 0.04)
+        composite = 0.45 * ada_c + 0.35 * w_c + 0.20 * sface_composite
+    elif ada_stats is not None:
+        ada_c = min(1.0, ada_stats["composite"] + 0.05)
+        composite = 0.65 * ada_c + 0.35 * sface_composite
+    elif w_stats is not None:
+        w_c = min(1.0, w_stats["composite"] + 0.04)
+        composite = 0.62 * w_c + 0.38 * sface_composite
+    elif aux_mode == "arcface-r100":
+        pass  # Already computed above
+    elif aux_mode == "clip-vit-b32":
+        pass  # Already computed above
+
+    return {
+        "anchor_sim": anchor_sim,
+        "max_sim": max_sim,
+        "second_disjoint": second_disjoint,
+        "second_any": second_any,
+        "sym_mean": sym_mean,
+        "sheet_thumb_sim": strong_sheet_or_thumb,
+        "composite": composite,
+        "sface_composite": sface_composite,
+        "aux_mode": aux_mode,
+        "aux_anchor_sim": aux_anchor_sim,
+        "aux_max_sim": aux_max_sim,
+        "aux_second_disjoint": aux_second_disjoint,
+        "w600k_anchor_sim": w_stats["anchor_sim"] if w_stats else None,
+        "w600k_max_sim": w_stats["max_sim"] if w_stats else None,
+        "w600k_second_disjoint": w_stats["second_disjoint"] if w_stats else None,
+        "w600k_sym_mean": w_stats["sym_mean"] if w_stats else None,
+        "adaface_anchor_sim": ada_stats["anchor_sim"] if ada_stats else None,
+        "adaface_max_sim": ada_stats["max_sim"] if ada_stats else None,
+        "adaface_second_disjoint": ada_stats["second_disjoint"] if ada_stats else None,
+        "adaface_sym_mean": ada_stats["sym_mean"] if ada_stats else None,
+    }
+
+
+def _retrieve_candidates_0153(
+    groups: list[GroupProfile],
+    *,
+    block_size: int = 512,
+    anchor_topk: int = 24,
+    alt_pose_topk: int = 12,
+    cand_floor: float = CANDIDATE_FLOOR_COS,
+    source_roots: Optional[set[str]] = None,
+    coherent_folders: Optional[set[str]] = None,
+    rejected_folders: Optional[set[str]] = None,
+    coherent_slots: Optional[set[str]] = None,
+    rejected_slots: Optional[set[str]] = None,
+    sig_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+) -> dict[int, dict[int, float]]:
+    """0.15.3 two-stage scalable retrieval for 15,000+ groups in bounded memory:
+
+    1. Blocked exact anchor comparisons: exact dot-product blocks `A[i:i+B] @ A.T`
+       (at most `B * N * 4` bytes = ~30 MB peak for N=15,000!).
+    2. Indexed nearest-neighbor retrieval for alternate poses: multi-probe IVF index over
+       all non-anchor alternate-pose exemplars so cross-pose matches are recovered even when
+       primary anchors have different head angles.
+    """
+    n = len(groups)
+    if n < 2:
+        return {}
+
+    anchors = np.stack([g.anchor for g in groups], axis=0).astype(np.float32)  # (N, D)
+    dim = anchors.shape[1]
+    candidates: dict[int, dict[int, float]] = defaultdict(dict)
+
+    # Stage 1: Blocked exact anchor comparisons
+    k_eff = min(anchor_topk + 1, n)
+    for start in range(0, n, block_size):
+        end = min(n, start + block_size)
+        sims = anchors[start:end] @ anchors.T  # shape (b, N)
+        # Mask self similarities
+        for local_i in range(end - start):
+            sims[local_i, start + local_i] = -2.0
+
+        if k_eff < n:
+            top_idx = np.argpartition(-sims, k_eff - 1, axis=1)[:, :k_eff]
+        else:
+            top_idx = np.broadcast_to(np.arange(n)[None, :], (end - start, n))
+
+        for local_i in range(end - start):
+            u = start + local_i
+            row_idx = top_idx[local_i]
+            row_vals = sims[local_i, row_idx]
+            mask = row_vals >= cand_floor
+            for v_arr, val_arr in zip(row_idx[mask], row_vals[mask]):
+                v = int(v_arr)
+                val = float(val_arr)
+                if u == v:
+                    continue
+                if val > candidates[u].get(v, -1.0):
+                    candidates[u][v] = val
+                if val > candidates[v].get(u, -1.0):
+                    candidates[v][u] = val
+
+    # Stage 2: Indexed nearest-neighbor retrieval for alternate poses (IVF multi-probe)
+    alt_vecs: list[np.ndarray] = []
+    alt_owner: list[int] = []
+    for idx, g in enumerate(groups):
+        if len(g.embeddings) > 1:
+            for e in g.embeddings:
+                alt_vecs.append(e)
+                alt_owner.append(idx)
+        else:
+            alt_vecs.append(g.embeddings[0])
+            alt_owner.append(idx)
+
+    def _retrieve_exemplar_matrix(E: np.ndarray, owners: np.ndarray, floor_sim: float) -> None:
+        m = int(E.shape[0])
+        if m < 4:
+            return
+        if m <= 2500:
+            # Exact blocked alternate-pose retrieval with self-owner masking BEFORE argpartition
+            k_alt = min(alt_pose_topk + 4, m)
+            for start in range(0, m, block_size):
+                end = min(m, start + block_size)
+                sims = E[start:end] @ E.T
+                block_owners = owners[start:end]
+                for li in range(end - start):
+                    u = int(block_owners[li])
+                    sims[li, owners == u] = -2.0
+                top_idx = (
+                    np.argpartition(-sims, min(k_alt, m - 1), axis=1)[:, :k_alt]
+                    if k_alt < m
+                    else np.broadcast_to(np.arange(m)[None, :], (end - start, m))
+                )
+                for li in range(end - start):
+                    u = int(block_owners[li])
+                    for col in top_idx[li]:
+                        val = float(sims[li, int(col)])
+                        if val < floor_sim:
+                            continue
+                        v = int(owners[int(col)])
+                        if u == v:
+                            continue
+                        if val > candidates[u].get(v, -1.0):
+                            candidates[u][v] = val
+                        if val > candidates[v].get(u, -1.0):
+                            candidates[v][u] = val
+        else:
+            # Scalable contiguous spherical IVF multi-probe inverted index (BLAS-3 GEMM, self-owner masked)
+            rng = np.random.default_rng(42)
+            nlist = min(512, max(32, int(math.sqrt(m) * 1.5)))
+            nprobe = min(24, max(8, nlist // 12))
+
+            cent_idx = rng.choice(m, size=nlist, replace=False)
+            centroids = E[cent_idx].copy()
+            assign = np.empty(m, dtype=np.int32)
+            for _ in range(5):
+                for s in range(0, m, 2048):
+                    e = min(m, s + 2048)
+                    assign[s:e] = np.argmax(E[s:e] @ centroids.T, axis=1)
+                new_c = np.zeros_like(centroids)
+                counts = np.bincount(assign, minlength=nlist)
+                np.add.at(new_c, assign, E)
+                nonzero = counts > 0
+                norms = np.linalg.norm(new_c[nonzero], axis=1, keepdims=True) + 1e-8
+                centroids[nonzero] = new_c[nonzero] / norms
+
+            # Final assignment & contiguous reorder by cluster ID for cache-friendly BLAS-3 slicing
+            for s in range(0, m, 2048):
+                e = min(m, s + 2048)
+                assign[s:e] = np.argmax(E[s:e] @ centroids.T, axis=1)
+            order = np.argsort(assign, kind="stable")
+            cell_E = np.ascontiguousarray(E[order], dtype=np.float32)
+            owners_sorted = owners[order]
+            sorted_assign = assign[order]
+            cell_bounds = np.searchsorted(sorted_assign, np.arange(nlist + 1))
+
+            # Assign query batches to probe lists and group queries by probed cell for BLAS-3 GEMM
+            probe_batches: list[np.ndarray] = []
+            for s in range(0, m, 512):
+                e = min(m, s + 512)
+                q_sims = E[s:e] @ centroids.T
+                pl = np.argpartition(-q_sims, nprobe - 1, axis=1)[:, :nprobe]
+                probe_batches.append(pl)
+            all_probes = np.concatenate(probe_batches, axis=0)  # (m, nprobe)
+
+            q_by_cell: list[list[int]] = [[] for _ in range(nlist)]
+            for q_idx in range(m):
+                for cid in all_probes[q_idx]:
+                    q_by_cell[int(cid)].append(q_idx)
+
+            topk_keep = alt_pose_topk * 2
+            # Track per-query top candidates without repeated fancy-indexing of E
+            for cid in range(nlist):
+                c0 = int(cell_bounds[cid])
+                c1 = int(cell_bounds[cid + 1])
+                if c1 <= c0:
+                    continue
+                q_list = q_by_cell[cid]
+                if not q_list:
+                    continue
+                C_mat = cell_E[c0:c1]          # contiguous (nc, D)
+                c_owners = owners_sorted[c0:c1]
+                for qs in range(0, len(q_list), 256):
+                    q_chunk = np.array(q_list[qs : qs + 256], dtype=np.int32)
+                    Q_mat = E[q_chunk]
+                    dot_mat = Q_mat @ C_mat.T  # BLAS-3 GEMM (nq, nc)
+                    q_owners = owners[q_chunk]
+                    for li in range(len(q_chunk)):
+                        u = int(q_owners[li])
+                        row = dot_mat[li]
+                        hi = np.where((row >= floor_sim) & (c_owners != u))[0]
+                        if hi.size == 0:
+                            continue
+                        if hi.size > topk_keep:
+                            top_local = hi[np.argpartition(-row[hi], topk_keep - 1)[:topk_keep]]
+                        else:
+                            top_local = hi
+                        for pos in top_local:
+                            v = int(c_owners[int(pos)])
+                            val = float(row[int(pos)])
+                            if val > candidates[u].get(v, -1.0):
+                                candidates[u][v] = val
+                            if val > candidates[v].get(u, -1.0):
+                                candidates[v][u] = val
+
+    m = len(alt_vecs)
+    if m > n and m >= 4:
+        E = np.stack(alt_vecs, axis=0).astype(np.float32)  # (M, D)
+        owners = np.array(alt_owner, dtype=np.int32)
+        _retrieve_exemplar_matrix(E, owners, cand_floor)
+
+    # Stage 3: Blocked secondary 512-D retrieval (AdaFace IR-101, ArcFace W600K R50, legacy ArcFace R100)
+    # Catches cross-pose, heavy-makeup, and lighting-shifted pairs that 128-D SFace misses!
+    def _retrieve_512d_backbone(
+        idxs: list[int],
+        get_anchor: Callable[[GroupProfile], Optional[np.ndarray]],
+        get_embs: Callable[[GroupProfile], Optional[np.ndarray]],
+        floor_sim: float,
+    ) -> None:
+        if len(idxs) < 2:
+            return
+        anc_mat = np.stack([get_anchor(groups[idx]) for idx in idxs], axis=0).astype(np.float32)  # type: ignore[misc]
+        nb = len(idxs)
+        kb = min(anchor_topk + 1, nb)
+        for start in range(0, nb, block_size):
+            end = min(nb, start + block_size)
+            sims = anc_mat[start:end] @ anc_mat.T
+            for li in range(end - start):
+                sims[li, start + li] = -2.0
+            top_idx = (
+                np.argpartition(-sims, kb - 1, axis=1)[:, :kb]
+                if kb < nb
+                else np.broadcast_to(np.arange(nb)[None, :], (end - start, nb))
+            )
+            for li in range(end - start):
+                u = idxs[start + li]
+                row_idx = top_idx[li]
+                row_vals = sims[li, row_idx]
+                mask = row_vals >= floor_sim
+                for v_loc, val_arr in zip(row_idx[mask], row_vals[mask]):
+                    v = idxs[int(v_loc)]
+                    if u == v:
+                        continue
+                    val = float(val_arr)
+                    if val > candidates[u].get(v, -1.0):
+                        candidates[u][v] = val
+                    if val > candidates[v].get(u, -1.0):
+                        candidates[v][u] = val
+
+        # Alternate-pose 512-D exemplar retrieval (includes single-view groups so 1-view queries match multi-view poses!)
+        alt_b_vecs: list[np.ndarray] = []
+        alt_b_owner: list[int] = []
+        for idx in idxs:
+            em = get_embs(groups[idx])
+            if em is None or len(em) == 0:
+                continue
+            for row_e in em:
+                alt_b_vecs.append(row_e)
+                alt_b_owner.append(idx)
+        mb = len(alt_b_vecs)
+        if mb > len(idxs) and mb >= 4:
+            EB = np.stack(alt_b_vecs, axis=0).astype(np.float32)
+            owners_b = np.array(alt_b_owner, dtype=np.int32)
+            _retrieve_exemplar_matrix(EB, owners_b, floor_sim)
+
+    ada_indices = [i for i, g in enumerate(groups) if g.adaface_anchor is not None]
+    _retrieve_512d_backbone(ada_indices, lambda g: g.adaface_anchor, lambda g: g.adaface_embeddings, 0.30)
+
+    w600k_indices = [i for i, g in enumerate(groups) if g.w600k_anchor is not None]
+    _retrieve_512d_backbone(w600k_indices, lambda g: g.w600k_anchor, lambda g: g.w600k_embeddings, 0.32)
+
+    arc_indices: list[int] = [
+        idx for idx, g in enumerate(groups)
+        if g.aux_model_id == "arcface-r100" and g.aux_anchor is not None
+    ]
+    _retrieve_512d_backbone(arc_indices, lambda g: g.aux_anchor, lambda g: g.aux_embeddings, max(0.38, cand_floor + 0.02))
+
+    # Stage 4: O(N) Filename / same-folder sequence, performer-folder, pattern-slot & cross-folder label candidate injection
+    if any(g.video_entries for g in groups):
+        sig_cache_ret: dict[tuple[str, str], dict[str, Any]] = sig_cache if sig_cache is not None else {}
+        seq_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+        folder_buckets: dict[str, list[int]] = defaultdict(list)
+        slot_buckets: dict[str, list[int]] = defaultdict(list)
+        token_to_unnamed: dict[str, list[int]] = defaultdict(list)
+        token_to_any: dict[str, list[int]] = defaultdict(list)
+        group_folder_labels: dict[int, list[str]] = {}
+
+        for idx, g in enumerate(groups):
+            if not g.video_entries:
+                continue
+            seen_keys_g: set[tuple[str, str]] = set()
+            seen_anc_g: set[str] = set()
+            seen_slot_g: set[str] = set()
+            seen_tok_u: set[str] = set()
+            seen_tok_a: set[str] = set()
+            lbls_g: list[str] = []
+            for norm_dir, fn in g.video_entries[:16]:
+                ek = (norm_dir, fn)
+                sig = sig_cache_ret.get(ek)
+                if sig is None:
+                    sig = extract_filename_sequence_signature(norm_dir, fn, source_roots=source_roots)
+                    sig_cache_ret[ek] = sig
+                if norm_dir:
+                    if sig["release_id"]:
+                        k_rel = (norm_dir, f"rel:{sig['release_id']}")
+                        if k_rel not in seen_keys_g:
+                            seen_keys_g.add(k_rel)
+                            seq_buckets[k_rel].append(idx)
+                    if sig["seq_core_stem"]:
+                        k_core = (norm_dir, f"core:{sig['seq_core_stem']}")
+                        if k_core not in seen_keys_g:
+                            seen_keys_g.add(k_core)
+                            seq_buckets[k_core].append(idx)
+                    if sig["prefix_key"]:
+                        k_pref = (norm_dir, f"pref:{sig['prefix_key']}")
+                        if k_pref not in seen_keys_g:
+                            seen_keys_g.add(k_pref)
+                            seq_buckets[k_pref].append(idx)
+
+                for anc_path, lbl in sig["folder_ancestors"]:
+                    if anc_path not in seen_anc_g:
+                        seen_anc_g.add(anc_path)
+                        if (not rejected_folders or anc_path not in rejected_folders) and (
+                            coherent_folders is None or anc_path in coherent_folders
+                        ):
+                            folder_buckets[anc_path].append(idx)
+                    if (
+                        (not rejected_folders or anc_path not in rejected_folders)
+                        and (not rejected_slots or lbl not in rejected_slots)
+                        and lbl not in lbls_g
+                    ):
+                        lbls_g.append(lbl)
+
+                for slot in sig["pattern_slots"]:
+                    if slot not in seen_slot_g:
+                        seen_slot_g.add(slot)
+                        if (not rejected_slots or slot not in rejected_slots) and (
+                            coherent_slots is None or slot in coherent_slots
+                        ):
+                            slot_buckets[slot].append(idx)
+
+                for tk in sig["norm_tokens"]:
+                    if len(tk) >= 2 and tk not in _GENERIC_FOLDER_TOKENS:
+                        if not g.is_named and tk not in seen_tok_u:
+                            seen_tok_u.add(tk)
+                            token_to_unnamed[tk].append(idx)
+                        if tk not in seen_tok_a:
+                            seen_tok_a.add(tk)
+                            token_to_any[tk].append(idx)
+            if lbls_g:
+                group_folder_labels[idx] = lbls_g
+
+        def _inject_bucket_pairs(idxs: list[int]) -> None:
+            if not (2 <= len(idxs) <= 64):
+                return
+            for a_pos in range(len(idxs)):
+                u = idxs[a_pos]
+                for b_pos in range(a_pos + 1, len(idxs)):
+                    v = idxs[b_pos]
+                    if u == v:
+                        continue
+                    if 0.35 > candidates[u].get(v, -1.0):
+                        candidates[u][v] = 0.35
+                    if 0.35 > candidates[v].get(u, -1.0):
+                        candidates[v][u] = 0.35
+
+        for idxs in seq_buckets.values():
+            _inject_bucket_pairs(idxs)
+        for idxs in folder_buckets.values():
+            _inject_bucket_pairs(idxs)
+        for idxs in slot_buckets.values():
+            _inject_bucket_pairs(idxs)
+
+        for idx, lbls_g in group_folder_labels.items():
+            matched_cross: set[int] = set()
+            for lbl in lbls_g:
+                toks = [t for t in lbl.split() if len(t) >= 2 and t not in _GENERIC_FOLDER_TOKENS]
+                postings = [token_to_any.get(tk, []) for tk in toks if tk in token_to_any]
+                if postings:
+                    rarest = min(postings, key=len)
+                    if len(rarest) <= 128:
+                        matched_cross.update(rarest)
+            for v in matched_cross:
+                if v == idx:
+                    continue
+                if 0.35 > candidates[idx].get(v, -1.0):
+                    candidates[idx][v] = 0.35
+                if 0.35 > candidates[v].get(idx, -1.0):
+                    candidates[v][idx] = 0.35
+
+        for idx, g in enumerate(groups):
+            if not g.is_named:
+                continue
+            names = [n for n in ([g.canonical_name] + list(g.aliases)) if n]
+            matched_unnamed: set[int] = set()
+            for nm in names:
+                toks = [t for t in re.split(r"[\W_]+", unicodedata.normalize("NFKC", nm).lower()) if len(t) >= 2 and t not in _GENERIC_FOLDER_TOKENS]
+                if not toks:
+                    continue
+                # Pick rarest distinctive token to intersect candidates in sublinear time
+                postings = [token_to_unnamed.get(tk, []) for tk in toks if tk in token_to_unnamed]
+                if postings:
+                    rarest = min(postings, key=len)
+                    if len(rarest) <= 128:
+                        matched_unnamed.update(rarest)
+            for v in matched_unnamed:
+                if v == idx:
+                    continue
+                if 0.35 > candidates[idx].get(v, -1.0):
+                    candidates[idx][v] = 0.35
+                if 0.35 > candidates[v].get(idx, -1.0):
+                    candidates[v][idx] = 0.35
+
+    return candidates
+
+
+def cluster_face_groups_0153(
+    groups: list[GroupProfile],
+    *,
+    exclusions: Optional[set[tuple[int, int]]] = None,
+    vision_pair_reviewer: Optional[Callable[[GroupProfile, GroupProfile, float], dict[str, Any]]] = None,
+    vision_batch_reviewer: Optional[Callable[[list[tuple[GroupProfile, GroupProfile, float]]], list[dict[str, Any]]]] = None,
+    max_passes: int = 12,
+    strong_single_cos: float = STRONG_SINGLE_MERGE_COS,
+    multi_pose_best: float = MULTI_POSE_MIN_BEST,
+    multi_pose_second: float = MULTI_POSE_MIN_SECOND,
+    rival_margin: float = RIVAL_LEAD_MARGIN,
+    chain_floor: float = CHAIN_FLOOR_COS,
+    chain_mean: float = CHAIN_MEAN_COS,
+    cand_floor: float = CANDIDATE_FLOOR_COS,
+    source_roots: Optional[set[str]] = None,
+    enable_asnorm: bool = True,
+    enable_graph_community: bool = True,
+    max_vision_pairs: int = 40,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Run iterative multi-pass 0.15.3 / 0.29.0 grouping with multi-backbone 512-D fusion,
+    AS-Norm cohort calibration, constrained graph community cohesion, rival margin, and anti-chaining.
+    """
+    hard_exclusions: set[tuple[int, int]] = set()
+    excl_adj: dict[int, set[int]] = defaultdict(set)
+    if exclusions:
+        for a, b in exclusions:
+            ia, ib = int(a), int(b)
+            hard_exclusions.add(_canon_pair(ia, ib))
+            excl_adj[ia].add(ib)
+            excl_adj[ib].add(ia)
+
+    active: list[GroupProfile] = list(groups)
+    # Track original member IDs, union of excluded IDs, and per-member anchors for O(1) constraint & anti-chaining checks
+    member_orig_ids: dict[int, list[int]] = {g.group_id: [g.group_id] for g in groups}
+    member_orig_sets: dict[int, set[int]] = {g.group_id: {g.group_id} for g in groups}
+    excl_union: dict[int, set[int]] = {
+        g.group_id: (set(excl_adj[g.group_id]) if g.group_id in excl_adj else set())
+        for g in groups
+    }
+    orig_by_id: dict[int, GroupProfile] = {g.group_id: g for g in groups}
+    orig_anchors: dict[int, np.ndarray] = {g.group_id: g.anchor for g in groups}
+    orig_aux_anchors: dict[int, Optional[np.ndarray]] = {
+        g.group_id: (g.aux_anchor if g.aux_model_id == "arcface-r100" else None)
+        for g in groups
+    }
+    orig_w600k_anchors: dict[int, Optional[np.ndarray]] = {
+        g.group_id: g.w600k_anchor for g in groups
+    }
+    orig_ada_anchors: dict[int, Optional[np.ndarray]] = {
+        g.group_id: g.adaface_anchor for g in groups
+    }
+
+    all_merges: list[tuple[int, int, float]] = []
+    total_vision_calls = 0
+    vision_pairs_used = 0
+    vision_pair_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], dict[str, Any]] = {}
+    filename_assisted_merges = 0
+    folder_assisted_merges = 0
+    asnorm_rescued = 0
+    asnorm_suppressed = 0
+    passes_run = 0
+    sig_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    has_vlm = (vision_batch_reviewer is not None) or (vision_pair_reviewer is not None)
+
+    def _is_forbidden_pair(g1: GroupProfile, g2: GroupProfile) -> bool:
+        # Distinct named canonical identities MUST NEVER be automatically merged!
+        if g1.is_named and g2.is_named:
+            n1 = (g1.canonical_name or "").strip().lower()
+            n2 = (g2.canonical_name or "").strip().lower()
+            if n1 and n2 and n1 != n2:
+                return True
+        # O(1) average set-disjoint check for same-frame & manual separation exclusions
+        eu1 = excl_union.get(g1.group_id)
+        if not eu1:
+            return False
+        m2 = member_orig_sets.get(g2.group_id)
+        if not m2:
+            return False
+        return not eu1.isdisjoint(m2)
+
+    for pass_num in range(1, max_passes + 1):
+        if cancel_check and cancel_check():
+            break
+        passes_run = pass_num
+        if len(active) < 2:
+            break
+
+        buckets = _compute_coherent_buckets(
+            active,
+            _is_forbidden_pair,
+            source_roots=source_roots,
+            sig_cache=sig_cache,
+        )
+        coherent_folders = buckets["coherent_folders"]
+        rejected_folders = buckets["rejected_folders"]
+        coherent_slots = buckets["coherent_slots"]
+        rejected_slots = buckets["rejected_slots"]
+
+        cand_map = _retrieve_candidates_0153(
+            active,
+            cand_floor=cand_floor,
+            source_roots=source_roots,
+            coherent_folders=coherent_folders,
+            rejected_folders=rejected_folders,
+            coherent_slots=coherent_slots,
+            rejected_slots=rejected_slots,
+            sig_cache=sig_cache,
+        )
+        if not cand_map:
+            break
+
+        # Exact cosine rescoring of all retrieved candidate pairs
+        pair_scores: dict[tuple[int, int], dict[str, float]] = {}
+        pair_clues: dict[tuple[int, int], dict[str, Any]] = {}
+        neighbors_scored: dict[int, list[tuple[int, float, dict[str, float]]]] = defaultdict(list)
+
+        for u, nbrs in cand_map.items():
+            for v in nbrs:
+                if u >= v:
+                    continue
+                gu, gv = active[u], active[v]
+                if _is_forbidden_pair(gu, gv):
+                    continue
+                ev = _pairwise_view_evidence(gu, gv)
+                clue = compute_filename_pair_clue(
+                    gu,
+                    gv,
+                    sig_cache,
+                    source_roots=source_roots,
+                    coherent_folders=coherent_folders,
+                    rejected_folders=rejected_folders,
+                    coherent_slots=coherent_slots,
+                    rejected_slots=rejected_slots,
+                )
+                pair_scores[(u, v)] = ev
+                pair_clues[(u, v)] = clue
+                neighbors_scored[u].append((v, ev["composite"], ev))
+                neighbors_scored[v].append((u, ev["composite"], ev))
+
+        for u in neighbors_scored:
+            neighbors_scored[u].sort(key=lambda item: item[1], reverse=True)
+
+        # 0.30.1 Per-Backbone Fused Multi-Backbone AS-Norm Cohort Calibration
+        # Computes AS-Norm independently on each backbone subset with >= 20 groups so one missing 512-D obs
+        # never downgrades calibration for the entire catalogue. Uses scale-adaptive cohort size k_coh.
+        asnorm_tables: dict[str, dict[int, tuple[float, float]]] = {}
+        if enable_asnorm and len(active) >= 20:
+            def _build_asnorm_table(sub_idxs: list[int], anc_rows: list[np.ndarray], imp_ceil: float) -> dict[int, tuple[float, float]]:
+                ns = len(sub_idxs)
+                if ns < 20:
+                    return {}
+                anc_mat_as = np.stack(anc_rows, axis=0).astype(np.float32)
+                if ns > 256:
+                    # Diverse medoid-like cohort selection (farthest-point greedy over deterministic 512-row seed cap)
+                    # prevents a single prolific actress cluster from dominating impostor statistics.
+                    seed_step = ns / float(min(ns, 512))
+                    seed_pool = np.array([int(i * seed_step) for i in range(min(ns, 512))], dtype=np.int32)
+                    P_mat = anc_mat_as[seed_pool]
+                    chosen_local = [0]
+                    max_sim_to_sel = P_mat @ P_mat[0]
+                    max_sim_to_sel[0] = 2.0
+                    for _ in range(255):
+                        nxt_l = int(np.argmin(max_sim_to_sel))
+                        chosen_local.append(nxt_l)
+                        sims_n = P_mat @ P_mat[nxt_l]
+                        np.maximum(max_sim_to_sel, sims_n, out=max_sim_to_sel)
+                        max_sim_to_sel[nxt_l] = 2.0
+                    cohort_mat = P_mat[np.array(chosen_local, dtype=np.int32)]
+                else:
+                    cohort_mat = anc_mat_as
+                k_coh = max(8, min(40, int(round(len(cohort_mat) * 0.25))))
+                tbl: dict[int, tuple[float, float]] = {}
+                for start_as in range(0, ns, 512):
+                    end_as = min(ns, start_as + 512)
+                    csims = anc_mat_as[start_as:end_as] @ cohort_mat.T
+                    for li in range(end_as - start_as):
+                        row = csims[li]
+                        imp = row[row < imp_ceil]
+                        if imp.size >= 8:
+                            if imp.size > k_coh:
+                                top_imp = imp[np.argpartition(-imp, k_coh - 1)[:k_coh]]
+                            else:
+                                top_imp = imp
+                            mu = float(np.mean(top_imp))
+                            sd = max(0.050, float(np.std(top_imp)))
+                            tbl[sub_idxs[start_as + li]] = (mu, sd)
+                return tbl
+
+            both_idxs = [i for i, g in enumerate(active) if g.adaface_anchor is not None and g.w600k_anchor is not None]
+            if len(both_idxs) >= 20:
+                asnorm_tables["ada_w600k_sf"] = _build_asnorm_table(
+                    both_idxs,
+                    [
+                        np.concatenate([
+                            math.sqrt(0.45) * active[i].adaface_anchor,  # type: ignore[operator]
+                            math.sqrt(0.35) * active[i].w600k_anchor,  # type: ignore[operator]
+                            math.sqrt(0.20) * active[i].anchor,
+                        ])
+                        for i in both_idxs
+                    ],
+                    0.52,
+                )
+            w_idxs = [i for i, g in enumerate(active) if g.w600k_anchor is not None]
+            if len(w_idxs) >= 20:
+                asnorm_tables["w600k_sf"] = _build_asnorm_table(
+                    w_idxs,
+                    [
+                        np.concatenate([
+                            math.sqrt(0.62) * active[i].w600k_anchor,  # type: ignore[operator]
+                            math.sqrt(0.38) * active[i].anchor,
+                        ])
+                        for i in w_idxs
+                    ],
+                    0.54,
+                )
+            a_idxs = [i for i, g in enumerate(active) if g.adaface_anchor is not None]
+            if len(a_idxs) >= 20:
+                asnorm_tables["ada_sf"] = _build_asnorm_table(
+                    a_idxs,
+                    [
+                        np.concatenate([
+                            math.sqrt(0.65) * active[i].adaface_anchor,  # type: ignore[operator]
+                            math.sqrt(0.35) * active[i].anchor,
+                        ])
+                        for i in a_idxs
+                    ],
+                    0.54,
+                )
+            sf_idxs = list(range(len(active)))
+            asnorm_tables["sf"] = _build_asnorm_table(sf_idxs, [g.anchor for g in active], 0.60)
+
+        # Evaluate each candidate pair with rival comparison (including comparing close rivals directly!)
+        supported_edges: list[tuple[float, int, int, bool, bool]] = []
+        vlm_queue: list[tuple[float, int, int, dict[str, float], tuple[tuple[int, ...], tuple[int, ...]], bool, bool, bool, bool, Optional[float]]] = []
+        extra_pair_scores: dict[tuple[int, int], dict[str, float]] = {}
+        extra_pair_clues: dict[tuple[int, int], dict[str, Any]] = {}
+        for (u, v), ev in pair_scores.items():
+            gu, gv = active[u], active[v]
+            clue = pair_clues[(u, v)]
+
+            # Find best NON-COMPATIBLE rival for u and for v (returning composite, anchor_sim)
+            def _best_rival_score(node: int, partner: int) -> tuple[float, float]:
+                best_r = 0.0
+                best_r_anc = 0.0
+                for cand_w, comp_w, ev_w in neighbors_scored.get(node, [])[:8]:
+                    if cand_w == partner:
+                        continue
+                    # Compare close rival `cand_w` directly with `partner` even if outside shortlist!
+                    pw_key = _canon_pair(partner, cand_w)
+                    ev_pw = pair_scores.get(pw_key) or extra_pair_scores.get(pw_key)
+                    if ev_pw is None:
+                        ev_pw = _pairwise_view_evidence(active[partner], active[cand_w])
+                        extra_pair_scores[pw_key] = ev_pw
+                    clue_pw = pair_clues.get(pw_key) or extra_pair_clues.get(pw_key)
+                    if clue_pw is None:
+                        clue_pw = compute_filename_pair_clue(
+                            active[partner],
+                            active[cand_w],
+                            sig_cache,
+                            source_roots=source_roots,
+                            coherent_folders=coherent_folders,
+                            rejected_folders=rejected_folders,
+                            coherent_slots=coherent_slots,
+                            rejected_slots=rejected_slots,
+                        )
+                        extra_pair_clues[pw_key] = clue_pw
+                    # If partner and cand_w are themselves genuinely the same identity (unmerged video of the same actress),
+                    # treat cand_w as a co-member rather than a rival; require strict anchor+max agreement!
+                    partner_g = active[partner]
+                    cand_g = active[cand_w]
+                    ada_pw_anc = ev_pw.get("adaface_anchor_sim")
+                    ada_pw_max = ev_pw.get("adaface_max_sim")
+                    ada_pw_sec = ev_pw.get("adaface_second_disjoint")
+                    w_pw_anc = ev_pw.get("w600k_anchor_sim")
+                    w_pw_max = ev_pw.get("w600k_max_sim")
+                    w_pw_sec = ev_pw.get("w600k_second_disjoint")
+                    pw_both_multi = (len(partner_g.embeddings) >= 2 and len(cand_g.embeddings) >= 2)
+                    pw_veto = False
+                    if ada_pw_anc is not None and ada_pw_max is not None:
+                        if float(ada_pw_anc) < 0.22 and float(ada_pw_max) < 0.30 and ev_pw["max_sim"] < 0.72:
+                            pw_veto = True
+                    if (not pw_veto) and w_pw_anc is not None and w_pw_max is not None:
+                        if float(w_pw_anc) < 0.24 and float(w_pw_max) < 0.32 and ev_pw["max_sim"] < 0.72:
+                            pw_veto = True
+                    if (not pw_veto):
+                        if ev_pw.get("aux_mode") == "arcface-r100" and float(ev_pw.get("aux_anchor_sim", 0.0)) < 0.28 and float(ev_pw.get("aux_max_sim", 0.0)) < 0.36 and ev_pw["max_sim"] < 0.68:
+                            pw_veto = True
+                        elif ev_pw.get("aux_mode") == "clip-vit-b32" and float(ev_pw.get("aux_max_sim", 0.0)) < 0.72 and float(ev_pw.get("aux_anchor_sim", 0.0)) < 0.68 and ev_pw["max_sim"] < 0.65:
+                            pw_veto = True
+
+                    arc_same = False
+                    if not pw_veto:
+                        if ada_pw_anc is not None and ada_pw_max is not None and w_pw_anc is not None and w_pw_max is not None:
+                            arc_same = (
+                                (float(ada_pw_max) >= 0.44 and float(w_pw_max) >= 0.44 and float(ada_pw_anc) >= 0.38 and float(w_pw_anc) >= 0.38)
+                                or (float(ada_pw_max) >= 0.56 and float(ada_pw_anc) >= 0.48 and float(w_pw_max) >= 0.34)
+                                or (float(w_pw_max) >= 0.58 and float(w_pw_anc) >= 0.50 and float(ada_pw_max) >= 0.32)
+                                or (pw_both_multi and float(ada_pw_sec or 0.0) >= 0.34 and float(w_pw_sec or 0.0) >= 0.36 and float(ada_pw_anc) >= 0.34 and float(w_pw_anc) >= 0.35)
+                            )
+                        elif ada_pw_anc is not None and ada_pw_max is not None:
+                            arc_same = (
+                                (float(ada_pw_max) >= 0.52 and float(ada_pw_anc) >= 0.44 and ev_pw["max_sim"] >= 0.36)
+                                or (float(ada_pw_max) >= 0.60 and float(ada_pw_anc) >= 0.52)
+                            )
+                        elif w_pw_anc is not None and w_pw_max is not None:
+                            arc_same = (
+                                (float(w_pw_max) >= 0.48 and float(w_pw_anc) >= 0.42 and ev_pw["max_sim"] >= 0.38)
+                                or (float(w_pw_max) >= 0.58 and float(w_pw_anc) >= 0.50)
+                                or (pw_both_multi and float(w_pw_sec or 0.0) >= 0.38 and float(w_pw_anc) >= 0.40 and ev_pw["anchor_sim"] >= 0.34)
+                            )
+                        elif (
+                            ev_pw.get("aux_mode") == "arcface-r100"
+                            and float(ev_pw.get("aux_anchor_sim", 0.0)) >= 0.52
+                            and float(ev_pw.get("aux_max_sim", 0.0)) >= 0.56
+                            and ev_pw["anchor_sim"] >= 0.44
+                        ):
+                            arc_same = True
+
+                    eff_pw_max = float(ev_pw["max_sim"])
+                    eff_pw_anc = float(ev_pw["anchor_sim"])
+                    if not pw_veto:
+                        if w_pw_max is not None and w_pw_anc is not None:
+                            eff_pw_max = max(eff_pw_max, float(w_pw_max) + 0.04)
+                            eff_pw_anc = max(eff_pw_anc, float(w_pw_anc) + 0.04)
+                        if ada_pw_max is not None and ada_pw_anc is not None:
+                            eff_pw_max = max(eff_pw_max, float(ada_pw_max) + 0.05)
+                            eff_pw_anc = max(eff_pw_anc, float(ada_pw_anc) + 0.05)
+
+                    seq_same = (
+                        not pw_veto
+                        and clue_pw["seq_score"] >= 0.85
+                        and eff_pw_max >= SEQ_EXACT_MAX_MIN
+                        and eff_pw_anc >= SEQ_EXACT_ANCHOR_MIN
+                    )
+                    folder_pattern_same = (
+                        not pw_veto
+                        and (clue_pw["folder_score"] >= 0.90 or clue_pw["pattern_score"] >= 0.85)
+                        and eff_pw_max >= FOLDER_COHERENT_MAX_MIN
+                        and eff_pw_anc >= FOLDER_COHERENT_ANCHOR_MIN
+                    )
+                    if (
+                        not pw_veto
+                        and not _is_forbidden_pair(partner_g, cand_g)
+                        and (
+                            (ev_pw["anchor_sim"] >= 0.50 and ev_pw["max_sim"] >= 0.52 and ev_pw["sym_mean"] >= 0.45)
+                            or (ev_pw["anchor_sim"] >= 0.46 and ev_pw["max_sim"] >= 0.56)
+                            or arc_same
+                            or seq_same
+                            or folder_pattern_same
+                        )
+                    ):
+                        continue
+                    best_r = max(best_r, comp_w)
+                    best_r_anc = max(best_r_anc, float(ev_w["anchor_sim"]))
+                    break
+                return best_r, best_r_anc
+
+            rival_u, rival_anc_u = _best_rival_score(u, v)
+            rival_v, rival_anc_v = _best_rival_score(v, u)
+            worst_rival = max(rival_u, rival_v)
+            lead = ev["composite"] - worst_rival
+            anchor_lead = float(ev["anchor_sim"]) - max(rival_anc_u, rival_anc_v)
+            is_mnn = bool(
+                neighbors_scored.get(u)
+                and neighbors_scored.get(v)
+                and neighbors_scored[u][0][0] == v
+                and neighbors_scored[v][0][0] == u
+            )
+
+            # Precision-first decision rules:
+            # 1) Strong unambiguous SFace agreement
+            # 2) Multi-pose agreement across distinct views + centroid anchor + symmetric mean floor
+            # 3) Centroid-cohesive mutual nearest neighbor (MNN) & high-centroid gallery singleton
+            # 4) Dual-model ArcFace R100 agreement (CLIP never grants merges; CLIP & ArcFace veto contradictions)
+            # 5) Corroborated same-folder filename sequence & named-actress/alias filename matches
+            # 6) Optional Vision Review on borderline cases when enabled
+            both_multi = (
+                (len(gu.embeddings) >= 2 and len(gv.embeddings) >= 2)
+                or (
+                    gu.w600k_embeddings is not None
+                    and gv.w600k_embeddings is not None
+                    and len(gu.w600k_embeddings) >= 2
+                    and len(gv.w600k_embeddings) >= 2
+                )
+                or (
+                    gu.adaface_embeddings is not None
+                    and gv.adaface_embeddings is not None
+                    and len(gu.adaface_embeddings) >= 2
+                    and len(gv.adaface_embeddings) >= 2
+                )
+            )
+            aux_mode = ev.get("aux_mode")
+            aux_anchor_sim = float(ev.get("aux_anchor_sim", 0.0))
+            aux_max_sim = float(ev.get("aux_max_sim", 0.0))
+
+            # Dual-model / Multi-backbone contradiction veto: prevent lookalike false merges on borderline SFace matches
+            dual_veto = False
+            w_anc = ev.get("w600k_anchor_sim")
+            w_max = ev.get("w600k_max_sim")
+            w_sec = ev.get("w600k_second_disjoint")
+            ada_anc = ev.get("adaface_anchor_sim")
+            ada_max = ev.get("adaface_max_sim")
+            ada_sec = ev.get("adaface_second_disjoint")
+
+            if ada_anc is not None and ada_max is not None:
+                if ada_anc < 0.22 and ada_max < 0.30 and ev["max_sim"] < 0.72:
+                    dual_veto = True
+            if (not dual_veto) and w_anc is not None and w_max is not None:
+                if w_anc < 0.24 and w_max < 0.32 and ev["max_sim"] < 0.72:
+                    dual_veto = True
+            if (not dual_veto):
+                if aux_mode == "arcface-r100" and aux_anchor_sim < 0.28 and aux_max_sim < 0.36 and ev["max_sim"] < 0.68:
+                    dual_veto = True
+                elif aux_mode == "clip-vit-b32" and aux_max_sim < 0.72 and aux_anchor_sim < 0.68 and ev["max_sim"] < 0.65:
+                    dual_veto = True
+
+            # Modern 512-D ensemble matches (AdaFace IR-101 & ArcFace WebFace600K R50)
+            is_ensemble_512d = False
+            if ada_anc is not None and ada_max is not None and w_anc is not None and w_max is not None:
+                if (
+                    (ada_max >= 0.44 and w_max >= 0.44 and ada_anc >= 0.38 and w_anc >= 0.38)
+                    or (ada_max >= 0.56 and ada_anc >= 0.48 and w_max >= 0.34)
+                    or (w_max >= 0.58 and w_anc >= 0.50 and ada_max >= 0.32)
+                    or (
+                        both_multi
+                        and (ada_sec or 0.0) >= 0.34
+                        and (w_sec or 0.0) >= 0.36
+                        and ada_anc >= 0.34
+                        and w_anc >= 0.35
+                    )
+                ):
+                    is_ensemble_512d = True
+            elif ada_anc is not None and ada_max is not None:
+                if (ada_max >= 0.52 and ada_anc >= 0.44 and ev["max_sim"] >= 0.36) or (
+                    ada_max >= 0.60 and ada_anc >= 0.52
+                ):
+                    is_ensemble_512d = True
+            elif w_anc is not None and w_max is not None:
+                if (
+                    (w_max >= 0.48 and w_anc >= 0.42 and ev["max_sim"] >= 0.38)
+                    or (w_max >= 0.58 and w_anc >= 0.50)
+                    or (both_multi and (w_sec or 0.0) >= 0.38 and w_anc >= 0.40 and ev["anchor_sim"] >= 0.34)
+                ):
+                    is_ensemble_512d = True
+
+            # AS-Norm symmetric z-score in the richest calibrated backbone space shared by both u and v
+            z_asnorm: Optional[float] = None
+            if asnorm_tables:
+                t_both = asnorm_tables.get("ada_w600k_sf")
+                t_w = asnorm_tables.get("w600k_sf")
+                t_a = asnorm_tables.get("ada_sf")
+                t_sf = asnorm_tables.get("sf")
+                if t_both and u in t_both and v in t_both and ada_anc is not None and w_anc is not None:
+                    mu_u, sd_u = t_both[u]
+                    mu_v, sd_v = t_both[v]
+                    s_ref = 0.45 * float(ada_anc) + 0.35 * float(w_anc) + 0.20 * float(ev["anchor_sim"])
+                    z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
+                elif t_a and u in t_a and v in t_a and ada_anc is not None:
+                    mu_u, sd_u = t_a[u]
+                    mu_v, sd_v = t_a[v]
+                    s_ref = 0.65 * float(ada_anc) + 0.35 * float(ev["anchor_sim"])
+                    z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
+                elif t_w and u in t_w and v in t_w and w_anc is not None:
+                    mu_u, sd_u = t_w[u]
+                    mu_v, sd_v = t_w[v]
+                    s_ref = 0.62 * float(w_anc) + 0.38 * float(ev["anchor_sim"])
+                    z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
+                elif t_sf and u in t_sf and v in t_sf:
+                    mu_u, sd_u = t_sf[u]
+                    mu_v, sd_v = t_sf[v]
+                    s_ref = float(ev["anchor_sim"])
+                    z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
+
+            is_strong = (ev["max_sim"] >= strong_single_cos and ev["anchor_sim"] >= (strong_single_cos - 0.06))
+            is_multipose = (
+                both_multi
+                and ev["max_sim"] >= multi_pose_best
+                and ev["second_disjoint"] >= multi_pose_second
+                and ev["anchor_sim"] >= max(0.50, multi_pose_second + 0.02)
+                and ev["sym_mean"] >= 0.45
+            )
+            is_gallery_supported = (
+                (not both_multi)
+                and max(len(gu.embeddings), len(gv.embeddings)) >= 2
+                and ev["max_sim"] >= 0.59
+                and ev["second_any"] >= 0.53
+                and ev["anchor_sim"] >= 0.55
+                and ev["sym_mean"] >= 0.50
+            )
+            is_gallery_centroid = (
+                (not both_multi)
+                and max(len(gu.embeddings), len(gv.embeddings)) >= 2
+                and ev["anchor_sim"] >= GALLERY_CENTROID_ANCHOR_MIN
+                and ev["max_sim"] >= 0.57
+                and ev["second_any"] >= 0.53
+                and ev["sym_mean"] >= 0.52
+            )
+            # Sheet/thumbnail bridge: requires BOTH groups to have multiple distinct views + cohesive anchors
+            is_sheet_supported = (
+                both_multi
+                and ev["sheet_thumb_sim"] >= (multi_pose_best + 0.02)
+                and ev["second_disjoint"] >= multi_pose_second
+                and ev["anchor_sim"] >= max(0.51, multi_pose_second + 0.03)
+                and ev["sym_mean"] >= 0.46
+            )
+            is_centroid_mnn = (
+                is_mnn
+                and max(len(gu.embeddings), len(gv.embeddings)) >= 2
+                and ev["anchor_sim"] >= CENTROID_MNN_ANCHOR_MIN
+                and ev["sym_mean"] >= CENTROID_MNN_SYM_MIN
+                and ev["second_any"] >= 0.50
+                and ((not both_multi) or ev["second_disjoint"] >= CENTROID_MNN_SECOND_MIN)
+                and ev["max_sim"] >= CENTROID_MNN_MAX_MIN
+                and lead >= CENTROID_MNN_LEAD_MIN
+                and anchor_lead >= CENTROID_MNN_ANCHOR_LEAD_MIN
+            )
+            is_dual_arcface = (
+                aux_mode == "arcface-r100"
+                and (
+                    (ev["max_sim"] >= 0.45 and aux_max_sim >= 0.50 and ev["anchor_sim"] >= 0.40 and aux_anchor_sim >= 0.44)
+                    or (aux_max_sim >= 0.62 and aux_anchor_sim >= 0.55 and ev["max_sim"] >= 0.38)
+                )
+            )
+            # Effective visual similarity for filename/folder corroboration (boosted by non-vetoed 512-D backbones)
+            eff_fn_max = float(ev["max_sim"])
+            eff_fn_anc = float(ev["anchor_sim"])
+            eff_fn_sym = float(ev["sym_mean"])
+            if not dual_veto:
+                if w_max is not None and w_anc is not None:
+                    eff_fn_max = max(eff_fn_max, float(w_max) + 0.04)
+                    eff_fn_anc = max(eff_fn_anc, float(w_anc) + 0.04)
+                    if ev.get("w600k_sym_mean") is not None:
+                        eff_fn_sym = max(eff_fn_sym, float(ev["w600k_sym_mean"]) + 0.04)
+                if ada_max is not None and ada_anc is not None:
+                    eff_fn_max = max(eff_fn_max, float(ada_max) + 0.05)
+                    eff_fn_anc = max(eff_fn_anc, float(ada_anc) + 0.05)
+                    if ev.get("adaface_sym_mean") is not None:
+                        eff_fn_sym = max(eff_fn_sym, float(ev["adaface_sym_mean"]) + 0.05)
+
+            is_exact_seq_corroborated = (
+                clue["seq_score"] >= 0.95
+                and eff_fn_max >= SEQ_EXACT_MAX_MIN
+                and eff_fn_anc >= SEQ_EXACT_ANCHOR_MIN
+                and ((not both_multi) or eff_fn_sym >= 0.34)
+                and worst_rival < FILENAME_RIVAL_CEILING
+            )
+            is_similar_seq_corroborated = (
+                0.85 <= clue["seq_score"] < 0.95
+                and eff_fn_max >= SEQ_SIMILAR_MAX_MIN
+                and eff_fn_anc >= SEQ_SIMILAR_ANCHOR_MIN
+                and ((not both_multi) or eff_fn_sym >= 0.38)
+                and (worst_rival < 0.55 or lead >= 0.02)
+            )
+            is_name_corroborated = (
+                clue["name_match"]
+                and eff_fn_max >= NAME_MATCH_MAX_MIN
+                and eff_fn_anc >= NAME_MATCH_ANCHOR_MIN
+                and worst_rival < FILENAME_RIVAL_CEILING
+            )
+            is_folder_corroborated = (
+                clue["folder_score"] >= 0.90
+                and eff_fn_max >= FOLDER_COHERENT_MAX_MIN
+                and eff_fn_anc >= FOLDER_COHERENT_ANCHOR_MIN
+                and ((not both_multi) or eff_fn_sym >= 0.36)
+                and worst_rival < FILENAME_RIVAL_CEILING
+            )
+            is_pattern_slot_corroborated = (
+                clue["pattern_score"] >= 0.85
+                and worst_rival < FILENAME_RIVAL_CEILING
+                and (
+                    (
+                        clue["pattern_same_dir"]
+                        and eff_fn_max >= PATTERN_SLOT_SAME_DIR_MAX_MIN
+                        and eff_fn_anc >= PATTERN_SLOT_SAME_DIR_ANCHOR_MIN
+                        and ((not both_multi) or eff_fn_sym >= 0.36)
+                    )
+                    or (
+                        (not clue["pattern_same_dir"])
+                        and eff_fn_max >= PATTERN_SLOT_CROSS_DIR_MAX_MIN
+                        and eff_fn_anc >= PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN
+                        and ((not both_multi) or eff_fn_sym >= 0.38)
+                    )
+                )
+            )
+            is_cross_folder_label_corroborated = (
+                clue["cross_folder_label"]
+                and eff_fn_max >= CROSS_FOLDER_LABEL_MAX_MIN
+                and eff_fn_anc >= CROSS_FOLDER_LABEL_ANCHOR_MIN
+                and ((not both_multi) or eff_fn_sym >= 0.38)
+                and worst_rival < FILENAME_RIVAL_CEILING
+            )
+
+            is_asnorm_mnn_rescue = (
+                z_asnorm is not None
+                and is_mnn
+                and (
+                    (
+                        z_asnorm >= 4.00
+                        and ev["anchor_sim"] >= 0.46
+                        and ev["max_sim"] >= 0.50
+                        and lead >= 0.05
+                        and worst_rival < 0.52
+                        and (w_anc is None or float(w_anc) >= 0.38)
+                        and (ada_anc is None or float(ada_anc) >= 0.36)
+                    )
+                    or (
+                        w_anc is not None
+                        and w_max is not None
+                        and z_asnorm >= 3.80
+                        and float(w_max) >= 0.42
+                        and float(w_anc) >= 0.38
+                        and ev["max_sim"] >= 0.28
+                        and lead >= 0.05
+                        and worst_rival < 0.46
+                    )
+                    or (
+                        ada_anc is not None
+                        and ada_max is not None
+                        and z_asnorm >= 3.80
+                        and float(ada_max) >= 0.44
+                        and float(ada_anc) >= 0.39
+                        and ev["max_sim"] >= 0.28
+                        and lead >= 0.05
+                        and worst_rival < 0.46
+                    )
+                )
+            )
+
+            accepted = False
+            via_filename = False
+            via_folder = False
+            via_vlm = False
+            if not dual_veto:
+                if is_strong and lead >= (rival_margin * 0.5):
+                    accepted = True
+                elif is_ensemble_512d and lead >= (rival_margin * 0.6):
+                    accepted = True
+                elif (is_multipose or is_sheet_supported) and lead >= rival_margin:
+                    accepted = True
+                elif is_gallery_supported and lead >= (rival_margin + 0.01):
+                    accepted = True
+                elif is_gallery_centroid and lead >= rival_margin:
+                    accepted = True
+                elif is_centroid_mnn:
+                    accepted = True
+                elif is_dual_arcface and lead >= (rival_margin * 0.75):
+                    accepted = True
+                elif is_asnorm_mnn_rescue:
+                    accepted = True
+                    asnorm_rescued += 1
+                elif (
+                    is_exact_seq_corroborated
+                    or is_similar_seq_corroborated
+                    or is_name_corroborated
+                    or is_folder_corroborated
+                    or is_pattern_slot_corroborated
+                    or is_cross_folder_label_corroborated
+                ):
+                    accepted = True
+                    via_filename = True
+                    via_folder = bool(is_folder_corroborated or is_cross_folder_label_corroborated)
+                elif (
+                    has_vlm
+                    and lead >= 0.04
+                    and not (z_asnorm is not None and z_asnorm < 1.25 and ev["max_sim"] < 0.50)
+                    and (
+                        (BORDERLINE_VISION_LOW <= ev["max_sim"] <= BORDERLINE_VISION_HIGH)
+                        or (
+                            ev["max_sim"] >= 0.30
+                            and (
+                                (w_max is not None and 0.36 <= float(w_max) <= 0.47)
+                                or (ada_max is not None and 0.38 <= float(ada_max) <= 0.49)
+                            )
+                        )
+                    )
+                ):
+                    orig_k_u = tuple(sorted(member_orig_ids[gu.group_id]))
+                    orig_k_v = tuple(sorted(member_orig_ids[gv.group_id]))
+                    v_cache_key = (orig_k_u, orig_k_v) if orig_k_u < orig_k_v else (orig_k_v, orig_k_u)
+                    vres = vision_pair_cache.get(v_cache_key)
+                    if vres is not None:
+                        if vres.get("verdict") == "match" and float(vres.get("confidence", 0.0)) >= 0.72:
+                            accepted = True
+                            via_vlm = True
+                    elif vision_pairs_used < max_vision_pairs:
+                        vlm_queue.append((
+                            ev["composite"],
+                            u,
+                            v,
+                            ev,
+                            v_cache_key,
+                            is_strong,
+                            is_ensemble_512d,
+                            is_dual_arcface,
+                            via_filename,
+                            z_asnorm,
+                        ))
+
+                # AS-Norm hub-suppression guard: exempt strong, 512-D ensemble, dual ArcFace, filename, and VLM-confirmed matches
+                if (
+                    accepted
+                    and not via_filename
+                    and not via_vlm
+                    and not is_strong
+                    and not is_ensemble_512d
+                    and not is_dual_arcface
+                    and z_asnorm is not None
+                    and z_asnorm < 1.65
+                    and ev["max_sim"] < 0.60
+                ):
+                    accepted = False
+                    asnorm_suppressed += 1
+
+            if accepted:
+                edge_score = ev["composite"] + (0.04 if via_filename else 0.0)
+                supported_edges.append((edge_score, u, v, via_filename, via_folder))
+
+        # Breadth-first VLM batch evaluation: sorts by descending composite so highest-value pairs are reviewed
+        # and each GGUF model loads AT MOST ONCE per clustering pass.
+        if vlm_queue and has_vlm and vision_pairs_used < max_vision_pairs:
+            vlm_queue.sort(key=lambda item: item[0], reverse=True)
+            budget = max(0, max_vision_pairs - vision_pairs_used)
+            selected_vlm = vlm_queue[:budget]
+            vision_pairs_used += len(selected_vlm)
+            if vision_batch_reviewer is not None:
+                batch_inp = [(active[it[1]], active[it[2]], float(it[3]["max_sim"])) for it in selected_vlm]
+                batch_res = vision_batch_reviewer(batch_inp)
+            else:
+                batch_res = [
+                    vision_pair_reviewer(active[it[1]], active[it[2]], float(it[3]["max_sim"]))  # type: ignore[misc]
+                    for it in selected_vlm
+                ]
+            for it, vres in zip(selected_vlm, batch_res):
+                _comp, u, v, ev_it, v_cache_key, _is_str, _is_e512, _is_da, _vf, _z = it
+                total_vision_calls += int(vres.get("vision_calls", 1))
+                vision_pair_cache[v_cache_key] = vres
+                if vres.get("verdict") == "match" and float(vres.get("confidence", 0.0)) >= 0.72:
+                    supported_edges.append((ev_it["composite"], u, v, False, False))
+
+        if not supported_edges:
+            break
+
+        # Constrained Graph Community Detection helper: track supported edge adjacency so
+        # weakly bridged barbell sub-communities (>=3 members each) cannot merge via 1 bridge edge!
+        supported_adj: dict[int, set[int]] = defaultdict(set)
+        for _sc, su, sv, _vf, _vfold in supported_edges:
+            supported_adj[su].add(sv)
+            supported_adj[sv].add(su)
+
+        # Sort strongest supported matches first and merge with ANTI-CHAINING + graph cohesion checks!
+        supported_edges.sort(key=lambda x: x[0], reverse=True)
+        cluster_of = list(range(len(active)))
+        cluster_members: dict[int, list[int]] = {i: [i] for i in range(len(active))}
+        pass_merges: list[tuple[int, int, float]] = []
+        pass_merge_score: dict[int, float] = {}
+
+        for score, u, v, via_filename, via_folder in supported_edges:
+            cu, cv = cluster_of[u], cluster_of[v]
+            if cu == cv:
+                continue
+            m_u = cluster_members[cu]
+            m_v = cluster_members[cv]
+
+            # 0. Constrained Graph Community barbell-cut guard:
+            #    When merging two multi-member communities (each >= 2 nodes), require meaningful
+            #    cross-community supported edge density (>= 0.40) so two dense communities linked
+            #    by one accidental bridge stay cleanly separated.
+            if enable_graph_community and len(m_u) >= 2 and len(m_v) >= 2:
+                cross_possible = len(m_u) * len(m_v)
+                cross_edges = sum(1 for a_idx in m_u for b_idx in m_v if b_idx in supported_adj.get(a_idx, ()))
+                if (cross_edges / float(max(1, cross_possible))) < 0.40 and score < (strong_single_cos + 0.02):
+                    continue
+
+            # 1. Re-verify hard constraints across EVERY pair between the two clusters
+            blocked = False
+            for a_idx in m_u:
+                for b_idx in m_v:
+                    if _is_forbidden_pair(active[a_idx], active[b_idx]):
+                        blocked = True
+                        break
+                if blocked:
+                    break
+            if blocked:
+                continue
+
+            # 2. Multi-pass constituent-anchor anti-chaining verification whenever combined cluster >= 3 original groups!
+            #    Runs across ALL passes (including pass 2+ binary merges of already-merged clusters) so
+            #    one noisy exemplar view cannot snowball distinct performers together.
+            orig_u = [oid for idx in m_u for oid in member_orig_ids[active[idx].group_id]]
+            orig_v = [oid for idx in m_v for oid in member_orig_ids[active[idx].group_id]]
+            if len(orig_u) + len(orig_v) >= 3:
+                def _sample_ids(ids: list[int], cap: int = 24) -> list[int]:
+                    if len(ids) <= cap:
+                        return ids
+                    step = len(ids) / float(cap)
+                    return [ids[int(i * step)] for i in range(cap)]
+
+                su_ids = _sample_ids(orig_u)
+                sv_ids = _sample_ids(orig_v)
+                Au = np.stack([orig_anchors[x] for x in su_ids], axis=0)
+                Av = np.stack([orig_anchors[x] for x in sv_ids], axis=0)
+                M = Au @ Av.T
+                cu_a = _l2_normalize(np.mean(Au, axis=0))
+                cv_a = _l2_normalize(np.mean(Av, axis=0))
+                orig_cent_sim = float(np.dot(cu_a, cv_a))
+                orig_min = float(np.min(M))
+                orig_p10 = float(np.quantile(M, 0.10))
+                orig_mean = float(np.mean(M))
+
+                ov_ada_u = [x for x in su_ids if orig_ada_anchors.get(x) is not None]
+                ov_ada_v = [x for x in sv_ids if orig_ada_anchors.get(x) is not None]
+                all_orig_ada = (len(ov_ada_u) == len(su_ids) and len(ov_ada_v) == len(sv_ids))
+                has_ov_ada = (all_orig_ada or (len(ov_ada_u) >= 2 and len(ov_ada_v) >= 2))
+                ada_min_c = 0.0
+                ada_p10_c = 0.0
+                ada_mean_c = 0.0
+                ada_cent_c = 0.0
+                if has_ov_ada:
+                    DA_u = np.stack([orig_ada_anchors[x] for x in ov_ada_u], axis=0)  # type: ignore[misc]
+                    DA_v = np.stack([orig_ada_anchors[x] for x in ov_ada_v], axis=0)  # type: ignore[misc]
+                    MD = DA_u @ DA_v.T
+                    ada_min_c = float(np.min(MD))
+                    ada_p10_c = float(np.quantile(MD, 0.10))
+                    ada_mean_c = float(np.mean(MD))
+                    ada_cent_c = float(np.dot(_l2_normalize(np.mean(DA_u, axis=0)), _l2_normalize(np.mean(DA_v, axis=0))))
+                    if (ada_min_c < 0.15 or (ada_p10_c < 0.22 and ada_mean_c < 0.36)) and orig_min < 0.68:
+                        continue
+
+                ov_w_u = [x for x in su_ids if orig_w600k_anchors.get(x) is not None]
+                ov_w_v = [x for x in sv_ids if orig_w600k_anchors.get(x) is not None]
+                all_orig_w600k = (len(ov_w_u) == len(su_ids) and len(ov_w_v) == len(sv_ids))
+                has_ov_w600k = (all_orig_w600k or (len(ov_w_u) >= 2 and len(ov_w_v) >= 2))
+                w600k_min_c = 0.0
+                w600k_p10_c = 0.0
+                w600k_mean_c = 0.0
+                w600k_cent_c = 0.0
+                if has_ov_w600k:
+                    DW_u = np.stack([orig_w600k_anchors[x] for x in ov_w_u], axis=0)  # type: ignore[misc]
+                    DW_v = np.stack([orig_w600k_anchors[x] for x in ov_w_v], axis=0)  # type: ignore[misc]
+                    MW = DW_u @ DW_v.T
+                    w600k_min_c = float(np.min(MW))
+                    w600k_p10_c = float(np.quantile(MW, 0.10))
+                    w600k_mean_c = float(np.mean(MW))
+                    w600k_cent_c = float(np.dot(_l2_normalize(np.mean(DW_u, axis=0)), _l2_normalize(np.mean(DW_v, axis=0))))
+                    if (w600k_min_c < 0.16 or (w600k_p10_c < 0.24 and w600k_mean_c < 0.38)) and orig_min < 0.68:
+                        continue
+
+                all_orig_arc = (
+                    all(orig_aux_anchors.get(x) is not None for x in su_ids)
+                    and all(orig_aux_anchors.get(x) is not None for x in sv_ids)
+                )
+                arc_min = 0.0
+                arc_mean = 0.0
+                if all_orig_arc:
+                    MA = (
+                        np.stack([orig_aux_anchors[x] for x in su_ids], axis=0)  # type: ignore[misc]
+                        @ np.stack([orig_aux_anchors[x] for x in sv_ids], axis=0).T  # type: ignore[misc]
+                    )
+                    arc_min = float(np.min(MA))
+                    arc_mean = float(np.mean(MA))
+                    if arc_min < 0.26 and orig_min < 0.62:
+                        continue
+
+                sface_cohesive = (
+                    orig_cent_sim >= max(CHAIN_CLUSTER_ANCHOR_MIN, chain_mean - 0.02)
+                    and orig_min >= CHAIN_ORIG_ANCHOR_HARD_MIN
+                    and orig_p10 >= min(CHAIN_ORIG_ANCHOR_P10, chain_floor)
+                    and orig_mean >= min(CHAIN_ORIG_ANCHOR_MEAN, chain_mean)
+                )
+                arc_cohesive = (
+                    all_orig_arc
+                    and arc_min >= 0.36
+                    and arc_mean >= 0.46
+                    and orig_min >= 0.32
+                    and orig_cent_sim >= 0.42
+                )
+                ensemble_512d_cohesive = (
+                    (all_orig_ada and ada_min_c >= 0.30 and ada_mean_c >= 0.42 and ada_cent_c >= 0.44)
+                    or (all_orig_w600k and w600k_min_c >= 0.32 and w600k_mean_c >= 0.44 and w600k_cent_c >= 0.46)
+                )
+                eff_orig_cent = orig_cent_sim
+                eff_orig_min = orig_min
+                eff_orig_mean = orig_mean
+                if all_orig_w600k:
+                    eff_orig_cent = max(eff_orig_cent, w600k_cent_c + 0.04)
+                    eff_orig_min = max(eff_orig_min, w600k_min_c + 0.04)
+                    eff_orig_mean = max(eff_orig_mean, w600k_mean_c + 0.04)
+                if all_orig_ada:
+                    eff_orig_cent = max(eff_orig_cent, ada_cent_c + 0.05)
+                    eff_orig_min = max(eff_orig_min, ada_min_c + 0.05)
+                    eff_orig_mean = max(eff_orig_mean, ada_mean_c + 0.05)
+                filename_cohesive = (
+                    via_filename
+                    and eff_orig_cent >= 0.40
+                    and eff_orig_min >= 0.30
+                    and eff_orig_mean >= 0.38
+                )
+                if not (sface_cohesive or arc_cohesive or ensemble_512d_cohesive or filename_cohesive):
+                    continue
+
+            if len(m_u) + len(m_v) >= 3:
+                cross_max_sims: list[float] = []
+                cross_anchor_sims: list[float] = []
+                cross_aux_max: list[float] = []
+                cross_w600k_max: list[float] = []
+                cross_ada_max: list[float] = []
+                all_arcface = True
+                all_w600k = True
+                all_ada = True
+                # Cap Step 2b cross-pair check to at most 24 evenly sampled pairs for giant clusters
+                cross_pairs = [(a_idx, b_idx) for a_idx in m_u for b_idx in m_v]
+                if len(cross_pairs) > 24:
+                    step_cp = len(cross_pairs) / 24.0
+                    cross_pairs = [cross_pairs[int(k_cp * step_cp)] for k_cp in range(24)]
+                for a_idx, b_idx in cross_pairs:
+                    key = _canon_pair(a_idx, b_idx)
+                    ev_ab = pair_scores.get(key) or extra_pair_scores.get(key)
+                    if ev_ab is None:
+                        ev_ab = _pairwise_view_evidence(active[a_idx], active[b_idx])
+                        extra_pair_scores[key] = ev_ab
+                    cross_max_sims.append(ev_ab["max_sim"])
+                    cross_anchor_sims.append(ev_ab["anchor_sim"])
+                    if ev_ab.get("aux_mode") == "arcface-r100":
+                        cross_aux_max.append(float(ev_ab.get("aux_max_sim", 0.0)))
+                    else:
+                        all_arcface = False
+                    if ev_ab.get("w600k_max_sim") is not None:
+                        cross_w600k_max.append(float(ev_ab["w600k_max_sim"]))
+                    else:
+                        all_w600k = False
+                    if ev_ab.get("adaface_max_sim") is not None:
+                        cross_ada_max.append(float(ev_ab["adaface_max_sim"]))
+                    else:
+                        all_ada = False
+                min_cross = min(cross_max_sims)
+                mean_cross = sum(cross_max_sims) / float(len(cross_max_sims))
+                min_anchor_cross = min(cross_anchor_sims)
+                if min_cross < chain_floor or mean_cross < chain_mean or min_anchor_cross < (chain_floor - 0.04):
+                    arc_ok = (all_arcface and cross_aux_max and min(cross_aux_max) >= 0.46 and min_cross >= 0.38)
+                    ens_ok = (
+                        (
+                            min_cross >= 0.15
+                            and (
+                                (all_ada and cross_ada_max and min(cross_ada_max) >= 0.40)
+                                or (all_w600k and cross_w600k_max and min(cross_w600k_max) >= 0.42)
+                            )
+                        )
+                        or (all_w600k and cross_w600k_max and min(cross_w600k_max) >= 0.52)
+                        or (all_ada and cross_ada_max and min(cross_ada_max) >= 0.50)
+                    )
+                    eff_min_cross = min_cross
+                    eff_mean_cross = mean_cross
+                    eff_min_anc_cross = min_anchor_cross
+                    if all_w600k and cross_w600k_max:
+                        eff_min_cross = max(eff_min_cross, min(cross_w600k_max) + 0.04)
+                        eff_mean_cross = max(eff_mean_cross, (sum(cross_w600k_max) / float(len(cross_w600k_max))) + 0.04)
+                        eff_min_anc_cross = max(eff_min_anc_cross, min(cross_w600k_max) + 0.02)
+                    if all_ada and cross_ada_max:
+                        eff_min_cross = max(eff_min_cross, min(cross_ada_max) + 0.05)
+                        eff_mean_cross = max(eff_mean_cross, (sum(cross_ada_max) / float(len(cross_ada_max))) + 0.05)
+                        eff_min_anc_cross = max(eff_min_anc_cross, min(cross_ada_max) + 0.03)
+                    fn_ok = (via_filename and eff_min_cross >= 0.38 and eff_mean_cross >= 0.42 and eff_min_anc_cross >= 0.34)
+                    if not (arc_ok or ens_ok or fn_ok):
+                        continue
+                else:
+                    if all_ada and cross_ada_max and min(cross_ada_max) < 0.22 and min_cross < 0.68:
+                        continue
+                    if all_w600k and cross_w600k_max and min(cross_w600k_max) < 0.24 and min_cross < 0.68:
+                        continue
+                    if all_arcface and cross_aux_max and min(cross_aux_max) < 0.28 and min_cross < 0.64:
+                        continue
+
+            # Choose canonical winner: prefer named group, then lower stable ID
+            rep_u, rep_v = active[cu], active[cv]
+            if rep_v.is_named and not rep_u.is_named:
+                cu, cv = cv, cu
+                m_u, m_v = m_v, m_u
+            elif rep_u.is_named == rep_v.is_named and rep_v.group_id < rep_u.group_id:
+                cu, cv = cv, cu
+                m_u, m_v = m_v, m_u
+
+            for idx in m_v:
+                cluster_of[idx] = cu
+            m_u.extend(m_v)
+            del cluster_members[cv]
+            sc_f = round(float(score), 4)
+            pass_merges.append((active[cu].group_id, active[cv].group_id, sc_f))
+            pass_merge_score[active[cv].group_id] = sc_f
+            if via_filename:
+                filename_assisted_merges += 1
+            if via_folder:
+                folder_assisted_merges += 1
+
+        if not pass_merges:
+            break
+
+        # Rebuild active group profiles after this pass (deduplicating diverse views)
+        next_active: list[GroupProfile] = []
+        for rep_idx, mem_indices in sorted(cluster_members.items()):
+            # Pick winner inside cluster: named first, then lowest stable group_id
+            mem_groups = [active[i] for i in mem_indices]
+            mem_groups.sort(key=lambda g: (0 if g.is_named else 1, g.group_id))
+            winner = mem_groups[0]
+
+            if len(mem_groups) == 1:
+                next_active.append(winner)
+                continue
+
+            all_e = np.concatenate([g.embeddings for g in mem_groups], axis=0)
+            all_q = np.concatenate([g.qualities for g in mem_groups], axis=0)
+            all_s: list[str] = []
+            all_crops: list[str] = []
+            aux_models = {g.aux_model_id for g in mem_groups if g.aux_model_id and g.aux_embeddings is not None}
+            shared_aux_model: Optional[str] = (
+                next(iter(aux_models))
+                if len(aux_models) == 1 and all(g.aux_model_id == next(iter(aux_models)) and g.aux_embeddings is not None and len(g.aux_embeddings) == len(g.embeddings) for g in mem_groups)
+                else None
+            )
+            all_aux = (
+                np.concatenate([g.aux_embeddings for g in mem_groups if g.aux_embeddings is not None], axis=0)
+                if shared_aux_model
+                else None
+            )
+            w_parts = [g.w600k_embeddings for g in mem_groups if g.w600k_embeddings is not None and len(g.w600k_embeddings) > 0]
+            wq_parts = [
+                (g.w600k_qualities if (g.w600k_qualities is not None and len(g.w600k_qualities) == len(g.w600k_embeddings))
+                 else (g.qualities if len(g.qualities) == len(g.w600k_embeddings) else np.ones((len(g.w600k_embeddings),), dtype=np.float32)))
+                for g in mem_groups if g.w600k_embeddings is not None and len(g.w600k_embeddings) > 0
+            ]
+            all_w600k = np.concatenate(w_parts, axis=0) if w_parts else None
+            all_wq = np.concatenate(wq_parts, axis=0).astype(np.float32) if wq_parts else None
+
+            a_parts = [g.adaface_embeddings for g in mem_groups if g.adaface_embeddings is not None and len(g.adaface_embeddings) > 0]
+            aq_parts = [
+                (g.adaface_qualities if (g.adaface_qualities is not None and len(g.adaface_qualities) == len(g.adaface_embeddings))
+                 else (g.qualities if len(g.qualities) == len(g.adaface_embeddings) else np.ones((len(g.adaface_embeddings),), dtype=np.float32)))
+                for g in mem_groups if g.adaface_embeddings is not None and len(g.adaface_embeddings) > 0
+            ]
+            all_ada = np.concatenate(a_parts, axis=0) if a_parts else None
+            all_aq = np.concatenate(aq_parts, axis=0).astype(np.float32) if aq_parts else None
+
+            # Explicit alignment checks: NEVER treat partial 512-D embeddings as aligned just because total counts match
+            w_aligned = (
+                all_w600k is not None
+                and all(
+                    g.w600k_embeddings is not None and len(g.w600k_embeddings) == len(g.embeddings)
+                    for g in mem_groups
+                )
+            )
+            a_aligned = (
+                all_ada is not None
+                and all(
+                    g.adaface_embeddings is not None and len(g.adaface_embeddings) == len(g.embeddings)
+                    for g in mem_groups
+                )
+            )
+            has_all_crops = all(len(g.crop_refs) == len(g.embeddings) for g in mem_groups)
+            w_eu = excl_union.get(winner.group_id)
+            if w_eu is None:
+                w_eu = set()
+                excl_union[winner.group_id] = w_eu
+            w_set = member_orig_sets[winner.group_id]
+            for g in mem_groups:
+                all_s.extend(g.sources if g.sources else ["frame"] * len(g.embeddings))
+                if has_all_crops:
+                    all_crops.extend(g.crop_refs)
+                if g.group_id != winner.group_id:
+                    popped_ids = member_orig_ids.pop(g.group_id, [g.group_id])
+                    member_orig_ids[winner.group_id].extend(popped_ids)
+                    popped_set = member_orig_sets.pop(g.group_id, set(popped_ids))
+                    w_set.update(popped_set)
+                    popped_eu = excl_union.pop(g.group_id, None)
+                    if popped_eu:
+                        w_eu.update(popped_eu)
+                    all_merges.append((winner.group_id, g.group_id, pass_merge_score.get(g.group_id, 0.5)))
+
+            # Trim outlier views far from the merged group's quality-weighted anchor so
+            # stray misdetections cannot stay as bridge exemplars in later passes.
+            if len(all_e) >= 3:
+                qw = all_q / (float(np.sum(all_q)) + 1e-8)
+                cent0 = _l2_normalize(np.sum(all_e * qw[:, None], axis=0))
+                keep_mask = (all_e @ cent0) >= OUTLIER_VIEW_ANCHOR_MIN
+                if np.any(keep_mask) and not np.all(keep_mask):
+                    all_e = all_e[keep_mask]
+                    all_q = all_q[keep_mask]
+                    all_s = [s for s, k in zip(all_s, keep_mask) if k]
+                    if all_aux is not None:
+                        all_aux = all_aux[keep_mask]
+                    if w_aligned and all_w600k is not None:
+                        all_w600k = all_w600k[keep_mask]
+                        all_wq = all_wq[keep_mask] if all_wq is not None else None
+                    if a_aligned and all_ada is not None:
+                        all_ada = all_ada[keep_mask]
+                        all_aq = all_aq[keep_mask] if all_aq is not None else None
+                    if has_all_crops:
+                        all_crops = [c for c, k in zip(all_crops, keep_mask) if k]
+
+            dedup_e, dedup_q, dedup_s, dedup_aux, dedup_w, dedup_a, dedup_crops = deduplicate_distinct_views_ensemble(
+                all_e,
+                all_q,
+                all_s,
+                aux_embs=all_aux,
+                w600k_embs=all_w600k if w_aligned else None,
+                adaface_embs=all_ada if a_aligned else None,
+                crop_refs=all_crops if has_all_crops else None,
+            )
+            dedup_wq: Optional[np.ndarray] = None
+            if w_aligned and dedup_w is not None:
+                dedup_wq = dedup_q
+            elif (not w_aligned) and all_w600k is not None and all_wq is not None and len(all_w600k) > 0:
+                dedup_w, dedup_wq, _ = deduplicate_distinct_views(all_w600k, all_wq, ["frame"] * len(all_w600k))
+
+            dedup_aq: Optional[np.ndarray] = None
+            if a_aligned and dedup_a is not None:
+                dedup_aq = dedup_q
+            elif (not a_aligned) and all_ada is not None and all_aq is not None and len(all_ada) > 0:
+                dedup_a, dedup_aq, _ = deduplicate_distinct_views(all_ada, all_aq, ["frame"] * len(all_ada))
+
+            fprobs = [g.female_prob for g in mem_groups if g.female_prob is not None]
+            merged_fprob = round(float(np.mean(fprobs)), 4) if fprobs else winner.female_prob
+            merged_entries: list[tuple[str, str]] = []
+            seen_entries: set[tuple[str, str]] = set()
+            for g in mem_groups:
+                for ent in g.video_entries:
+                    if ent not in seen_entries:
+                        seen_entries.add(ent)
+                        merged_entries.append(ent)
+                    if len(merged_entries) >= 64:
+                        break
+                if len(merged_entries) >= 64:
+                    break
+            next_active.append(
+                GroupProfile(
+                    group_id=winner.group_id,
+                    embeddings=dedup_e,
+                    qualities=dedup_q,
+                    sources=dedup_s,
+                    is_named=winner.is_named,
+                    canonical_name=winner.canonical_name,
+                    best_crop_ref=winner.best_crop_ref,
+                    aux_embeddings=dedup_aux,
+                    aux_model_id=shared_aux_model if dedup_aux is not None else None,
+                    video_entries=tuple(merged_entries),
+                    aliases=winner.aliases,
+                    w600k_embeddings=dedup_w,
+                    adaface_embeddings=dedup_a,
+                    female_prob=merged_fprob,
+                    crop_refs=dedup_crops,
+                    w600k_qualities=dedup_wq,
+                    adaface_qualities=dedup_aq,
+                )
+            )
+        active = next_active
+
+    final_clusters = {g.group_id: sorted(set(member_orig_ids[g.group_id])) for g in active}
+    return {
+        "merges": all_merges,
+        "final_clusters": final_clusters,
+        "passes": passes_run,
+        "groups_examined": len(groups),
+        "groups_merged": len(all_merges),
+        "filename_assisted_merges": filename_assisted_merges,
+        "folder_assisted_merges": folder_assisted_merges,
+        "asnorm_rescued": asnorm_rescued,
+        "asnorm_suppressed": asnorm_suppressed,
+        "vision_calls": total_vision_calls,
+    }
+
+
+# ---- Full Database-Backed 0.15.3 Face Scanner & Grouping Service ----
+
+def _batch_filter_unreferenced_crops(conn: Any, rels: set[str]) -> list[str]:
+    """Return crop asset rels that are no longer referenced anywhere in the DB (batched IN queries)."""
+    if not rels:
+        return []
+    rel_list = sorted(rels)
+    referenced: set[str] = set()
+    chunk_size = 400
+    for start in range(0, len(rel_list), chunk_size):
+        chunk = rel_list[start:start + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT DISTINCT crop_asset_rel FROM face_observations WHERE crop_asset_rel IN ({ph})",
+            chunk,
+        ).fetchall():
+            if r[0]:
+                referenced.add(str(r[0]))
+        for r in conn.execute(
+            f"SELECT cover_asset_rel, reference_asset_rel FROM actresses WHERE cover_asset_rel IN ({ph}) OR reference_asset_rel IN ({ph})",
+            chunk + chunk,
+        ).fetchall():
+            if r[0] in chunk:
+                referenced.add(str(r[0]))
+            if r[1] in chunk:
+                referenced.add(str(r[1]))
+        # Non-face_crops paths (e.g. thumbnails) must also be checked against video/candidate tables
+        non_crop = [x for x in chunk if not x.replace("\\", "/").startswith("media/face_crops/") and not x.replace("\\", "/").startswith("face_crops/")]
+        if non_crop:
+            nph = ",".join("?" for _ in non_crop)
+            for r in conn.execute(
+                f"SELECT DISTINCT thumbnail_rel FROM videos WHERE thumbnail_rel IN ({nph})",
+                non_crop,
+            ).fetchall():
+                if r[0]:
+                    referenced.add(str(r[0]))
+            for r in conn.execute(
+                f"SELECT DISTINCT asset_rel FROM thumbnail_candidates WHERE asset_rel IN ({nph})",
+                non_crop,
+            ).fetchall():
+                if r[0]:
+                    referenced.add(str(r[0]))
+    return [rel for rel in rel_list if rel not in referenced]
+
+
+def _load_bgr_from_profile_or_abs(
+    config_store: ConfigStore,
+    profile: str,
+    preview_key: Optional[bytes],
+    path_str: str,
+    aad_hint: str = "",
+) -> Optional[np.ndarray]:
+    try:
+        p = Path(path_str)
+        full = p if p.is_absolute() else (config_store.profile_dir(profile) / p)
+        if not full.is_file():
+            return None
+        if full.suffix == ".fkenc":
+            raw = read_profile_asset(full, profile="superuser", preview_key=preview_key, aad_label=aad_hint)
+        else:
+            raw = full.read_bytes()
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _bbox_iou(a: list[float], b: list[float]) -> float:
+    ax1, ay1, aw, ah = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    bx1, by1, bw, bh = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    union = max(0.0, aw * ah) + max(0.0, bw * bh) - inter
+    return float(inter / (union + 1e-8))
+
+
+_METRIC_512_MODELS = ("adaface-ir101", "arcface-w600k", "arcface-r100")
+
+
+def _is_metric_512_model(mid: Optional[str]) -> bool:
+    return bool(mid in _METRIC_512_MODELS)
+
+
+def _metric_512_veto_floor(mid: Optional[str]) -> float:
+    if mid == "adaface-ir101":
+        return 0.22
+    if mid == "arcface-w600k":
+        return 0.24
+    return 0.28
+
+
+def _fuse_metric_512_sim(sf_sim: float, aux_sim: float, mid: str) -> float:
+    if mid == "adaface-ir101":
+        if aux_sim < 0.22 and sf_sim < 0.72:
+            return min(sf_sim, 0.20)
+        return 0.65 * aux_sim + 0.35 * sf_sim
+    if mid == "arcface-w600k":
+        if aux_sim < 0.24 and sf_sim < 0.72:
+            return min(sf_sim, 0.20)
+        return 0.62 * aux_sim + 0.38 * sf_sim
+    if aux_sim < 0.28 and sf_sim < 0.68:
+        return min(sf_sim, 0.22)
+    return 0.50 * sf_sim + 0.50 * aux_sim
+
+
+def _obs_dual_sim(o1: dict[str, Any], o2: dict[str, Any]) -> float:
+    """Pairwise observation similarity fusing SFace + AdaFace IR-101 + ArcFace W600K + legacy ArcFace/CLIP."""
+    s = float(np.dot(o1["embedding"], o2["embedding"]))
+    w1, w2 = o1.get("w600k"), o2.get("w600k")
+    a1_ada, a2_ada = o1.get("adaface"), o2.get("adaface")
+    if a1_ada is not None and a2_ada is not None and w1 is not None and w2 is not None:
+        sa = float(np.dot(a1_ada, a2_ada))
+        sw = float(np.dot(w1, w2))
+        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+            return min(s, 0.20)
+        return 0.45 * sa + 0.35 * sw + 0.20 * s
+    if a1_ada is not None and a2_ada is not None:
+        return _fuse_metric_512_sim(s, float(np.dot(a1_ada, a2_ada)), "adaface-ir101")
+    if w1 is not None and w2 is not None:
+        return _fuse_metric_512_sim(s, float(np.dot(w1, w2)), "arcface-w600k")
+
+    m1, m2 = o1.get("aux_model_id"), o2.get("aux_model_id")
+    a1, a2 = o1.get("aux_embedding"), o2.get("aux_embedding")
+    if m1 and m1 == m2 and a1 is not None and a2 is not None:
+        a = float(np.dot(a1, a2))
+        if _is_metric_512_model(m1):
+            return _fuse_metric_512_sim(s, a, str(m1))
+        elif m1 == "clip-vit-b32":
+            # CLIP never boosts face merges; use strictly to penalize clear visual mismatches.
+            if a < 0.72 and s < 0.64:
+                return s - 0.08
+    return s
+
+
+def _roles_contradict(fp_a: Optional[float], fp_b: Optional[float]) -> bool:
+    if fp_a is None or fp_b is None:
+        return False
+    return (fp_a >= 0.72 and fp_b <= 0.28) or (fp_a <= 0.28 and fp_b >= 0.72)
+
+
+def _mean_role_prob(members: list[dict[str, Any]]) -> Optional[float]:
+    vals = [float(m["female_prob"]) for m in members if m.get("female_prob") is not None]
+    return float(np.mean(vals)) if vals else None
+
+
+def _unpack_centroid_pack(
+    centroid_pack: tuple[Any, ...],
+) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]:
+    """Accept both legacy 3-tuple (s, aux, mid) and 5-tuple (s, w600k, adaface, aux, mid) centroids."""
+    if len(centroid_pack) == 5:
+        return centroid_pack  # type: ignore[return-value]
+    cs, caux, cmid = centroid_pack
+    cw = caux if cmid == "arcface-w600k" else None
+    ca = caux if cmid == "adaface-ir101" else None
+    return cs, cw, ca, caux, cmid
+
+
+def _centroid_dual_sim(
+    obs: dict[str, Any],
+    centroid_pack: tuple[Any, ...],
+) -> float:
+    """Compute fused SFace + W600K + AdaFace (+ legacy aux) similarity between one obs and a centroid."""
+    cs, cw, ca, caux, cmid = _unpack_centroid_pack(centroid_pack)
+    s = float(np.dot(obs["embedding"], cs))
+    ow, oa = obs.get("w600k"), obs.get("adaface")
+    if oa is not None and ca is not None and ow is not None and cw is not None:
+        sa = float(np.dot(oa, ca))
+        sw = float(np.dot(ow, cw))
+        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+            return min(s, 0.20)
+        return 0.45 * sa + 0.35 * sw + 0.20 * s
+    if oa is not None and ca is not None:
+        return _fuse_metric_512_sim(s, float(np.dot(oa, ca)), "adaface-ir101")
+    if ow is not None and cw is not None:
+        return _fuse_metric_512_sim(s, float(np.dot(ow, cw)), "arcface-w600k")
+    omid, oaux = obs.get("aux_model_id"), obs.get("aux_embedding")
+    if omid and omid == cmid and oaux is not None and caux is not None:
+        a = float(np.dot(oaux, caux))
+        if _is_metric_512_model(omid):
+            return _fuse_metric_512_sim(s, a, str(omid))
+        if omid == "clip-vit-b32":
+            return s - 0.06 if (a < 0.72 and s < 0.64) else s
+    return s
+
+
+def _centroid_pair_sim(
+    ci_raw: tuple[Any, ...],
+    cj_raw: tuple[Any, ...],
+) -> tuple[float, bool]:
+    """Compute fused similarity between two centroids and whether 512-D arcface agreement is strong."""
+    ci = _unpack_centroid_pack(ci_raw)
+    cj = _unpack_centroid_pack(cj_raw)
+    s = float(np.dot(ci[0], cj[0]))
+    if ci[2] is not None and cj[2] is not None and ci[1] is not None and cj[1] is not None:
+        sa = float(np.dot(ci[2], cj[2]))
+        sw = float(np.dot(ci[1], cj[1]))
+        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+            return min(s, 0.20), False
+        fused = 0.45 * sa + 0.35 * sw + 0.20 * s
+        return fused, (fused >= 0.46)
+    if ci[2] is not None and cj[2] is not None:
+        fused = _fuse_metric_512_sim(s, float(np.dot(ci[2], cj[2])), "adaface-ir101")
+        return fused, (fused >= 0.46)
+    if ci[1] is not None and cj[1] is not None:
+        fused = _fuse_metric_512_sim(s, float(np.dot(ci[1], cj[1])), "arcface-w600k")
+        return fused, (fused >= 0.46)
+    if ci[4] and ci[4] == cj[4] and ci[3] is not None and cj[3] is not None:
+        ca = float(np.dot(ci[3], cj[3]))
+        if _is_metric_512_model(ci[4]):
+            fused = _fuse_metric_512_sim(s, ca, str(ci[4]))
+            return fused, (fused >= 0.46)
+        if ci[4] == "clip-vit-b32" and ca < 0.72 and s < 0.64:
+            return s - 0.08, False
+    return s, False
+
+
+def _pool_dual_sim(
+    obs: dict[str, Any],
+    members: list[dict[str, Any]],
+    centroid_pack: tuple[Any, ...],
+) -> float:
+    """Score one observation against a track's unified dual-model pool and full 512-D centroid."""
+    if _roles_contradict(obs.get("female_prob"), _mean_role_prob(members)):
+        return -1.0
+    member_best = max(_obs_dual_sim(obs, m) for m in members)
+    cent_score = _centroid_dual_sim(obs, centroid_pack)
+    # Require centroid coherence (>= 0.42) so single-link chaining inside one video cannot merge two actresses!
+    if cent_score < 0.42:
+        return min(member_best, cent_score)
+    return max(member_best, cent_score)
+
+
+def _assign_within_video_groups(
+    observations: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+    """Cluster core face observations + anchor screenshot sheet tiles into ONE unified per-video representation!
+
+    1. Orders core observations (thumbnail/frames/stills) by quality so frontal faces seed clean local tracks.
+    2. Consolidates fragmented non-co-appearing core tracks using dual-model similarity (`SFace + ArcFace/CLIP`).
+    3. Anchors full-resolution screenshot sheet tiles against consolidated core tracks with strict lead margin.
+    4. Pass 2 unified bridge consolidation: re-evaluates remaining core tracks + sheet tiles once core tracks
+       are enriched by anchored sheet views so total (video scan + screenshot sheet) data forms cohesive performer profiles,
+       while unrelated sheet co-stars stay separated with `eligible_cross_video = False`.
+    """
+    core_obs = sorted(
+        [o for o in observations if o["source_kind"] != "sheet_tile"],
+        key=lambda o: (
+            (1.25 if o["source_kind"] == "thumbnail" else 1.0)
+            * float(o.get("det_score", 0.5))
+            * math.log1p(max(0.0, float(o.get("sharpness", 0.0))) + 1.0)
+        ),
+        reverse=True,
+    )
+    sheet_obs = sorted(
+        [o for o in observations if o["source_kind"] == "sheet_tile"],
+        key=lambda o: (
+            float(o.get("det_score", 0.5))
+            * math.log1p(max(0.0, float(o.get("sharpness", 0.0))) + 1.0)
+        ),
+        reverse=True,
+    )
+
+    local_groups: list[list[dict[str, Any]]] = []
+    core_centroids: list[tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]] = []
+    same_frame_pairs: set[tuple[int, int]] = set()
+
+    def _recompute_centroid(
+        members: list[dict[str, Any]],
+    ) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]:
+        s_cent = _l2_normalize(np.mean(np.stack([m["embedding"] for m in members], axis=0), axis=0))
+        w_list = [m["w600k"] for m in members if m.get("w600k") is not None]
+        w_cent = _l2_normalize(np.mean(np.stack(w_list, axis=0), axis=0)) if w_list else None
+        a_list = [m["adaface"] for m in members if m.get("adaface") is not None]
+        a_cent = _l2_normalize(np.mean(np.stack(a_list, axis=0), axis=0)) if a_list else None
+        mids = {m.get("aux_model_id") for m in members if m.get("aux_model_id") and m.get("aux_embedding") is not None}
+        if len(mids) == 1:
+            mid = next(iter(mids))
+            aux_list = [m["aux_embedding"] for m in members if m.get("aux_model_id") == mid and m.get("aux_embedding") is not None]
+            if aux_list:
+                aux_cent = _l2_normalize(np.mean(np.stack(aux_list, axis=0), axis=0))
+                return s_cent, w_cent, a_cent, aux_cent, str(mid)
+        return s_cent, w_cent, a_cent, None, None
+
+    def _is_unsuffixed_legacy_win(fk: Optional[str]) -> bool:
+        if not fk:
+            return False
+        return (":sheet:legacy_win_" in fk) and (":f" not in fk.split(":sheet:legacy_win_", 1)[1])
+
+    def _same_frame_conflict(fk: str, members: list[dict[str, Any]]) -> bool:
+        if _is_unsuffixed_legacy_win(fk):
+            return False
+        return any(m["frame_key"] == fk for m in members)
+
+    def _frames_conflict(group_a: list[dict[str, Any]], group_b: list[dict[str, Any]]) -> bool:
+        frames_a = {m["frame_key"] for m in group_a if not _is_unsuffixed_legacy_win(m.get("frame_key"))}
+        if not frames_a:
+            return False
+        return any(m["frame_key"] in frames_a for m in group_b if not _is_unsuffixed_legacy_win(m.get("frame_key")))
+
+    def _consolidate_track_list(
+        groups_list: list[list[dict[str, Any]]],
+        cents_list: list[tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]],
+        limit_count: Optional[int] = None,
+        min_score: float = 0.48,
+        min_cent: float = 0.44,
+    ) -> None:
+        while True:
+            upper = len(groups_list) if limit_count is None else min(limit_count, len(groups_list))
+            if upper < 2:
+                break
+            best_pair: Optional[tuple[float, int, int]] = None
+            role_means = [_mean_role_prob(groups_list[k]) for k in range(upper)]
+            for i in range(upper):
+                for j in range(i + 1, upper):
+                    if _frames_conflict(groups_list[i], groups_list[j]):
+                        continue  # Never merge tracks that appeared in the same frame!
+                    if _roles_contradict(role_means[i], role_means[j]):
+                        continue
+                    score = max(
+                        _obs_dual_sim(mi, mj)
+                        for mi in groups_list[i]
+                        for mj in groups_list[j]
+                    )
+                    cent_s, arc_cent_ok = _centroid_pair_sim(cents_list[i], cents_list[j])
+                    if not (arc_cent_ok or cent_s >= min_cent):
+                        continue
+                    combined = max(score, cent_s)
+                    if combined >= min_score and (best_pair is None or combined > best_pair[0]):
+                        best_pair = (combined, i, j)
+            if best_pair is None:
+                break
+            _, wi, ab = best_pair
+            groups_list[wi].extend(groups_list[ab])
+            groups_list.pop(ab)
+            cents_list[wi] = _recompute_centroid(groups_list[wi])
+            cents_list.pop(ab)
+            if limit_count is not None:
+                limit_count -= 1
+
+    # Track frame co-appearances inside core observations;
+    # Pre-link observations sharing the same temporal micro-burst `tracklet_id` (across disjoint frames!)
+    tracklet_to_group: dict[str, int] = {}
+    for obs in core_obs:
+        tid = obs.get("tracklet_id")
+        if tid and tid in tracklet_to_group:
+            tgi = tracklet_to_group[tid]
+            if not _same_frame_conflict(obs["frame_key"], local_groups[tgi]):
+                obs["local_group"] = tgi
+                local_groups[tgi].append(obs)
+                core_centroids[tgi] = _recompute_centroid(local_groups[tgi])
+                continue
+        best_g = -1
+        best_sim = -1.0
+        for gi, members in enumerate(local_groups):
+            # Never assign two faces from the exact same frame to the same local group!
+            if _same_frame_conflict(obs["frame_key"], members):
+                continue
+            s = _pool_dual_sim(obs, members, core_centroids[gi])
+            if s > best_sim:
+                best_sim = s
+                best_g = gi
+        if best_g >= 0 and best_sim >= WITHIN_VIDEO_MATCH_COS:
+            obs["local_group"] = best_g
+            local_groups[best_g].append(obs)
+            core_centroids[best_g] = _recompute_centroid(local_groups[best_g])
+            if tid:
+                tracklet_to_group.setdefault(tid, best_g)
+        else:
+            new_gi = len(local_groups)
+            obs["local_group"] = new_gi
+            local_groups.append([obs])
+            core_centroids.append(_recompute_centroid([obs]))
+            if tid:
+                tracklet_to_group.setdefault(tid, new_gi)
+
+    # Iterative within-video core track consolidation (merges fragmented poses of one performer)
+    _consolidate_track_list(local_groups, core_centroids, min_score=0.48, min_cent=0.44)
+
+    # Re-index consolidated core groups contiguously
+    for gi, members in enumerate(local_groups):
+        for m in members:
+            m["local_group"] = gi
+
+    local_centroids = list(core_centroids)
+    num_core = len(local_groups)
+    unanchored_sheet_indices: list[int] = []
+    deferred_sheet: list[dict[str, Any]] = []
+
+    # Anchor sheet tile observations within their own video BEFORE allowing cross-video promotion!
+    for sobs in sheet_obs:
+        if num_core == 0:
+            # Video has ONLY sheet evidence (e.g. offline video with cached sheet):
+            # cluster sheet faces conservatively among themselves
+            best_g = -1
+            best_sim = -1.0
+            for gi, members in enumerate(local_groups):
+                if _same_frame_conflict(sobs["frame_key"], members):
+                    continue
+                s = max(_obs_dual_sim(sobs, m) for m in members)
+                if s > best_sim:
+                    best_sim = s
+                    best_g = gi
+            if best_g >= 0 and best_sim >= 0.50:
+                sobs["local_group"] = best_g
+                sobs["within_video_margin"] = 0.25
+                sobs["eligible_cross_video"] = True
+                local_groups[best_g].append(sobs)
+                local_centroids[best_g] = _recompute_centroid(local_groups[best_g])
+            else:
+                new_gi = len(local_groups)
+                sobs["local_group"] = new_gi
+                sobs["within_video_margin"] = 0.20
+                sobs["eligible_cross_video"] = True
+                local_groups.append([sobs])
+                local_centroids.append(_recompute_centroid([sobs]))
+            continue
+
+        # Score against consolidated core in-video tracks (never let unanchored tracks block anchoring)
+        scores: list[tuple[float, float, int]] = []
+        for gi in range(num_core):
+            members = local_groups[gi]
+            if _same_frame_conflict(sobs["frame_key"], members):
+                continue
+            if _roles_contradict(sobs.get("female_prob"), _mean_role_prob(members)):
+                continue
+            member_max = max(_obs_dual_sim(sobs, m) for m in members)
+            cent_sim = _centroid_dual_sim(sobs, local_centroids[gi])
+            scores.append((max(0.65 * member_max + 0.35 * cent_sim, cent_sim), cent_sim, gi))
+        scores.sort(key=lambda x: x[0], reverse=True)
+
+        if scores and scores[0][0] >= SHEET_ANCHOR_MIN_COS and scores[0][1] >= 0.43:
+            best_score, _best_cent, best_gi = scores[0]
+            second_score = scores[1][0] if len(scores) >= 2 else 0.0
+            lead = best_score - second_score
+            eligible = (lead >= SHEET_ANCHOR_LEAD_MARGIN) or (len(scores) == 1 and best_score >= 0.48)
+            if eligible:
+                sobs["local_group"] = best_gi
+                sobs["within_video_margin"] = round(lead, 4)
+                sobs["eligible_cross_video"] = True
+                local_groups[best_gi].append(sobs)
+                local_centroids[best_gi] = _recompute_centroid(local_groups[best_gi])
+            else:
+                sobs["local_group"] = best_gi
+                sobs["within_video_margin"] = round(lead, 4)
+                sobs["eligible_cross_video"] = False
+                deferred_sheet.append(sobs)
+        else:
+            deferred_sheet.append(sobs)
+
+    # Pass 2 Unified Video + Sheet Bridge Consolidation:
+    # With anchored sheet tiles now fused into core tracks, bridge any remaining same-performer tracks
+    # across non-overlapping frames, then resolve deferred sheet tiles against unified pools!
+    if num_core >= 2:
+        _consolidate_track_list(local_groups, local_centroids, limit_count=num_core, min_score=0.48, min_cent=0.44)
+        num_core = len(local_groups)
+        for gi, members in enumerate(local_groups):
+            for m in members:
+                m["local_group"] = gi
+
+    for sobs in deferred_sheet:
+        if num_core > 0:
+            scores2: list[tuple[float, float, int]] = []
+            for gi in range(num_core):
+                members = local_groups[gi]
+                if _same_frame_conflict(sobs["frame_key"], members):
+                    continue
+                if _roles_contradict(sobs.get("female_prob"), _mean_role_prob(members)):
+                    continue
+                member_max = max(_obs_dual_sim(sobs, m) for m in members)
+                cent_sim = _centroid_dual_sim(sobs, local_centroids[gi])
+                scores2.append((max(0.65 * member_max + 0.35 * cent_sim, cent_sim), cent_sim, gi))
+            scores2.sort(key=lambda x: x[0], reverse=True)
+            if scores2 and scores2[0][0] >= SHEET_ANCHOR_MIN_COS and scores2[0][1] >= 0.43:
+                best_score, _best_cent2, best_gi = scores2[0]
+                second_score = scores2[1][0] if len(scores2) >= 2 else 0.0
+                lead = best_score - second_score
+                if (lead >= SHEET_ANCHOR_LEAD_MARGIN) or (len(scores2) == 1 and best_score >= 0.48):
+                    sobs["local_group"] = best_gi
+                    sobs["within_video_margin"] = round(lead, 4)
+                    sobs["eligible_cross_video"] = True
+                    local_groups[best_gi].append(sobs)
+                    local_centroids[best_gi] = _recompute_centroid(local_groups[best_gi])
+                    continue
+
+        # Unrelated person on screenshot sheet: cluster among unanchored sheet tracks, eligible_cross_video=False
+        best_ug = -1
+        best_usim = -1.0
+        for gi in unanchored_sheet_indices:
+            members = local_groups[gi]
+            if _same_frame_conflict(sobs["frame_key"], members):
+                continue
+            if _roles_contradict(sobs.get("female_prob"), _mean_role_prob(members)):
+                continue
+            s = max(_obs_dual_sim(sobs, m) for m in members)
+            if s > best_usim:
+                best_usim = s
+                best_ug = gi
+        if best_ug >= 0 and best_usim >= 0.48:
+            sobs["local_group"] = best_ug
+            sobs["within_video_margin"] = 0.0
+            sobs["eligible_cross_video"] = False
+            local_groups[best_ug].append(sobs)
+        else:
+            new_gi = len(local_groups)
+            sobs["local_group"] = new_gi
+            sobs["within_video_margin"] = 0.0
+            sobs["eligible_cross_video"] = False
+            local_groups.append([sobs])
+            local_centroids.append(_recompute_centroid([sobs]))
+            unanchored_sheet_indices.append(new_gi)
+
+    # Record same-frame exclusions across local groups that appear together in any frame/tile
+    # (Skip unsuffixed legacy sliding windows which can span multiple distinct contact-sheet panels!)
+    by_frame: dict[str, set[int]] = defaultdict(set)
+    for obs in observations:
+        fk = obs["frame_key"]
+        if _is_unsuffixed_legacy_win(fk):
+            continue
+        by_frame[fk].add(int(obs["local_group"]))
+    for lg_set in by_frame.values():
+        if len(lg_set) >= 2:
+            lst = sorted(lg_set)
+            for i in range(len(lst)):
+                for j in range(i + 1, len(lst)):
+                    same_frame_pairs.add((lst[i], lst[j]))
+
+    return observations, sorted(same_frame_pairs)
+
+
+FACE_DETECTOR_SCAN_REV = "det0292"
+
+
+def scan_video_faces(
+    *,
+    db: ProfileDatabase,
+    config_store: ConfigStore,
+    face_engine: FaceEngine,
+    profile: str,
+    preview_key: Optional[bytes],
+    video_row: dict[str, Any],
+    force: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Extract aligned face observations from thumbnail, video frames, stills, and full-res sheet tiles."""
+    video_id = int(video_row["id"])
+    video_path = Path(video_row["path"])
+    video_online = video_path.is_file()
+    duration = float(video_row.get("duration") or 120.0)
+    ai_cfg = config_store.config.ai
+    allow_rotated = bool(getattr(ai_cfg, "enable_rotated_face_detection", True))
+    use_tracklets = bool(getattr(ai_cfg, "enable_temporal_tracklets", True))
+    filter_male_costars = bool(getattr(ai_cfg, "filter_male_costars", True))
+
+    det_mode = "yunet"
+    if hasattr(face_engine, "detector_kind"):
+        det_mode = str(getattr(face_engine, "detector_kind") or "yunet").lower()
+    elif callable(getattr(face_engine, "has_scrfd", None)):
+        try:
+            det_mode = "scrfd" if face_engine.has_scrfd() else "yunet"
+        except Exception:
+            det_mode = "yunet"
+    elif getattr(face_engine, "_scrfd_path", None):
+        det_mode = "scrfd"
+
+    thumb_bn = Path(str(video_row.get("thumbnail_rel") or "")).name
+    still_raw = str(video_row.get("still_path") or "")
+    still_bn = Path(still_raw).name
+    still_sig_extra = ""
+    if still_raw:
+        try:
+            sp_ext = Path(still_raw)
+            if sp_ext.is_absolute() and sp_ext.is_file():
+                sst = sp_ext.stat()
+                still_sig_extra = f":{sst.st_size}:{sst.st_mtime_ns}"
+        except Exception:
+            still_sig_extra = ""
+    media_sig_part = f":t={thumb_bn}:s={still_bn}{still_sig_extra}" if (thumb_bn or still_bn) else ""
+    cfg_sig_part = f":m={det_mode}:r={int(allow_rotated)}:tr={int(use_tracklets)}"
+    base_sig = f"{video_row['size_bytes']}:{video_row['mtime_ns']}:{video_row['quick_hash']}{media_sig_part}{cfg_sig_part}"
+    online_sig = f"{base_sig}:{FACE_DETECTOR_SCAN_REV}"
+    offline_sig = f"{base_sig}:offline:{FACE_DETECTOR_SCAN_REV}"
+    prev_scanned_sig = str(video_row.get("face_scanned_sig") or "")
+    # Never downgrade an offline video whose signature already matches its online scan!
+    if (not video_online) and prev_scanned_sig == online_sig:
+        video_sig = online_sig
+    else:
+        video_sig = online_sig if video_online else offline_sig
+    review_flag = "vision" if ai_cfg.use_vision_for_faces else "sface"
+
+    # Check whether sheet changed (fast size:mtime_ns check before reading multi-MB JPEG bytes!)
+    sheet_path_field = video_row.get("sheet_path")
+    current_sheet_sig: Optional[str] = None
+    sheet_needs_scan = False
+    cached_sheet_bytes: Optional[bytes] = None
+    if sheet_path_field:
+        full_sp = resolve_sheet_path(config_store, profile, sheet_path_field)
+        if full_sp.is_file():
+            st = full_sp.stat()
+            stat_prefix = f"{st.st_size}:{st.st_mtime_ns}:"
+            with db.read() as conn:
+                cached = conn.execute("SELECT sheet_sig, status FROM sheet_scan_cache WHERE video_id = ?", (video_id,)).fetchone()
+            if (
+                not force
+                and cached is not None
+                and cached["status"] != "unreadable"
+                and str(cached["sheet_sig"] or "").startswith(stat_prefix)
+            ):
+                current_sheet_sig = str(cached["sheet_sig"])
+                sheet_needs_scan = False
+            else:
+                if full_sp.suffix == ".fkenc":
+                    raw_hdr = load_sheet_bytes_safe(config_store, profile, preview_key, video_id, sheet_path_field)
+                else:
+                    raw_hdr = full_sp.read_bytes()
+                cached_sheet_bytes = raw_hdr
+                current_sheet_sig = f"{st.st_size}:{st.st_mtime_ns}:{hashlib.sha256(raw_hdr).hexdigest()[:24]}"
+                if force or cached is None or cached["sheet_sig"] != current_sheet_sig or cached["status"] == "unreadable":
+                    sheet_needs_scan = True
+
+    # Decouple review_flag from frame re-decode (VLM review runs in auto_group_saved_faces, not frame extraction!)
+    video_unchanged = (not force and (prev_scanned_sig == video_sig or ((not video_online) and prev_scanned_sig == online_sig)))
+    if video_unchanged and not sheet_needs_scan:
+        return {"video_id": video_id, "skipped": True, "face_detections": 0}
+    sheet_only = bool((not force) and video_unchanged and sheet_needs_scan)
+
+    if cancel_check and cancel_check():
+        return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+
+    observations: list[dict[str, Any]] = []
+    crop_dir = config_store.profile_media_dir(profile, "face_crops")
+    tracklet_seq = 0
+
+    def _collect_from_bgr(
+        bgr: np.ndarray,
+        source_kind: str,
+        source_ref: str,
+        frame_key: str,
+        prev_burst_obs: Optional[list[dict[str, Any]]] = None,
+        use_rotated: Optional[bool] = None,
+        per_face_frame_key_suffix: bool = False,
+        max_faces: int = 4,
+    ) -> list[dict[str, Any]]:
+        nonlocal tracklet_seq
+        rot_flag = allow_rotated if use_rotated is None else bool(use_rotated)
+        detect_thresh = 0.66 if source_kind == "thumbnail" else 0.76
+        try:
+            faces = face_engine.detect_faces(bgr, score_threshold=detect_thresh, allow_rotated=rot_flag)
+        except TypeError:
+            faces = face_engine.detect_faces(bgr, score_threshold=detect_thresh)
+        if source_kind == "thumbnail" and faces:
+            hi_faces = [f for f in faces if float(getattr(f, "score", 0.0)) >= 0.76]
+            if hi_faces:
+                faces = hi_faces
+        min_face_px = 32.0 if source_kind == "thumbnail" else 38.0
+        added: list[dict[str, Any]] = []
+        used_prev_indices: set[int] = set()
+        for face in faces[:max_faces]:
+            if min(face.w, face.h) < min_face_px:
+                continue
+            if face.sharpness < 6.0 and not (source_kind == "thumbnail" and len(faces) == 1):
+                continue
+            if abs(face.yaw_est) > 0.85 or abs(face.pitch_est) > 0.75:
+                continue
+            try:
+                if hasattr(face_engine, "align_and_embed_ensemble"):
+                    ens = face_engine.align_and_embed_ensemble(bgr, face)
+                    aligned = ens["aligned_bgr"]
+                    emb = ens["sface"]
+                    aux_emb = ens.get("aux_embedding")
+                    aux_mid = ens.get("aux_model_id")
+                    w600k_emb = ens.get("w600k")
+                    ada_emb = ens.get("adaface")
+                    fiqa_q = ens.get("fiqa_quality")
+                    occ_score = ens.get("occlusion_score")
+                    female_prob = ens.get("female_prob")
+                    det_kind = ens.get("detector_kind", getattr(face, "detector_kind", "yunet"))
+                elif hasattr(face_engine, "align_and_embed_dual"):
+                    aligned, emb, aux_emb, aux_mid = face_engine.align_and_embed_dual(bgr, face)
+                    w600k_emb, ada_emb, fiqa_q, occ_score, female_prob, det_kind = None, None, None, None, None, "yunet"
+                else:
+                    aligned, emb = face_engine.align_and_embed(bgr, face)
+                    aux_emb, aux_mid = None, None
+                    w600k_emb, ada_emb, fiqa_q, occ_score, female_prob, det_kind = None, None, None, None, None, "yunet"
+            except Exception:
+                continue
+
+            bbox = [face.x, face.y, face.w, face.h]
+            tracklet_id: Optional[str] = None
+            if prev_burst_obs is not None:
+                best_iou = 0.0
+                best_pidx: Optional[int] = None
+                for pidx, po in enumerate(prev_burst_obs):
+                    if pidx in used_prev_indices:
+                        continue
+                    iou = _bbox_iou(bbox, po["bbox"])
+                    if iou >= 0.35 and iou > best_iou:
+                        # Guard against sudden face cut/occlusion swapping IDs inside burst
+                        sf_ok = float(np.dot(emb, po["embedding"])) >= 0.25
+                        w_ok = True
+                        if w600k_emb is not None and po.get("w600k") is not None:
+                            w_ok = float(np.dot(w600k_emb, po["w600k"])) >= 0.22
+                        if sf_ok and w_ok:
+                            best_iou = iou
+                            best_pidx = pidx
+                if best_pidx is not None:
+                    used_prev_indices.add(best_pidx)
+                    tracklet_id = prev_burst_obs[best_pidx].get("tracklet_id")
+                else:
+                    tracklet_seq += 1
+                    tracklet_id = f"v{video_id}:trk{tracklet_seq}"
+
+            eff_fk = f"{frame_key}:f{len(added)}" if per_face_frame_key_suffix else frame_key
+            rec = {
+                "source_kind": source_kind,
+                "source_ref": source_ref,
+                "frame_key": eff_fk,
+                "aligned_bgr": aligned,
+                "bbox": bbox,
+                "det_score": face.score,
+                "sharpness": face.sharpness,
+                "pose_yaw": face.yaw_est,
+                "pose_pitch": face.pitch_est,
+                "embedding": emb,
+                "aux_embedding": aux_emb,
+                "aux_model_id": aux_mid,
+                "w600k": w600k_emb,
+                "adaface": ada_emb,
+                "fiqa_quality": fiqa_q,
+                "occlusion_score": occ_score,
+                "female_prob": female_prob,
+                "detector_kind": det_kind,
+                "tracklet_id": tracklet_id,
+                "sheet_sig": current_sheet_sig if source_kind == "sheet_tile" else None,
+            }
+            observations.append(rec)
+            added.append(rec)
+        return added
+
+    # 1. Selected catalogue thumbnail (works even if original video drive is offline!)
+    if (not sheet_only) and video_row.get("thumbnail_rel"):
+        t_path = Path(video_row["thumbnail_rel"])
+        orig_name = t_path.name[:-len(".fkenc")] if t_path.suffix == ".fkenc" else t_path.name
+        thumb_bgr = _load_bgr_from_profile_or_abs(
+            config_store, profile, preview_key, video_row["thumbnail_rel"],
+            aad_hint=f"thumb:{video_id}:{orig_name}",
+        )
+        if thumb_bgr is not None:
+            _collect_from_bgr(thumb_bgr, "thumbnail", "thumbnail", f"v{video_id}:thumb")
+
+    # 2. Diverse video frames with optional 3-frame temporal micro-burst tracklets
+    if (not sheet_only) and video_online:
+        margin = min(duration * 0.06, 90.0)
+        usable_start = max(0.5, margin)
+        usable_end = max(usable_start + 1.0, duration - margin)
+        usable_span = usable_end - usable_start
+        norm_fracs = [0.08, 0.24, 0.42, 0.60, 0.78, 0.92]
+        burst_offsets = (0.0, 0.35, 0.70) if use_tracklets else (0.0,)
+        cap = cv2.VideoCapture(str(video_path))
+        cap_fps = 0.0
+        if cap.isOpened():
+            raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if 1.0 <= raw_fps <= 120.0:
+                cap_fps = raw_fps
+        try:
+            for idx, nfrac in enumerate(norm_fracs):
+                if cancel_check and cancel_check():
+                    return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                base_ts = round(usable_start + usable_span * nfrac, 2)
+                prev_obs: Optional[list[dict[str, Any]]] = [] if use_tracklets else None
+                last_ts = base_ts
+                for b_idx, dt in enumerate(burst_offsets):
+                    ts = round(min(max(0.5, duration - 0.5), base_ts + dt), 2)
+                    frame = None
+                    if cap.isOpened():
+                        if b_idx > 0 and cap_fps > 0.0 and ts > last_ts:
+                            # Sequential grab() advances micro-bursts without redundant keyframe re-seeks
+                            grab_steps = max(1, min(90, int(round((ts - last_ts) * cap_fps))))
+                            grabbed_ok = True
+                            for _ in range(grab_steps):
+                                if not cap.grab():
+                                    grabbed_ok = False
+                                    break
+                            if grabbed_ok:
+                                ok, f = cap.retrieve()
+                                if ok and f is not None and f.size > 0:
+                                    frame = f
+                        if frame is None:
+                            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                            ok, f = cap.read()
+                            if ok and f is not None and f.size > 0:
+                                frame = f
+                    if frame is None:
+                        frame = _extract_frame_ffmpeg(video_path, ts)
+                    last_ts = ts
+                    if frame is not None:
+                        fk = f"v{video_id}:f{idx}" if b_idx == 0 else f"v{video_id}:f{idx}_b{b_idx}"
+                        cur_added = _collect_from_bgr(frame, "frame", f"{ts:.1f}s", fk, prev_burst_obs=prev_obs)
+                        if use_tracklets:
+                            if not cur_added and b_idx == 0:
+                                break  # Skip burst follow-ups if anchor frame has no usable face
+                            if cur_added:
+                                prev_obs = cur_added
+            # Adaptive denser sampling when initial thumbnail + 6 distinct timestamps yield < 4 quality faces
+            def _distinct_core_ts() -> int:
+                return len({o["frame_key"].split("_b")[0] for o in observations if o["source_kind"] != "sheet_tile"})
+
+            if _distinct_core_ts() < 4:
+                extra_fracs = [0.02, 0.16, 0.33, 0.51, 0.69, 0.85]
+                for eidx, efrac in enumerate(extra_fracs):
+                    if cancel_check and cancel_check():
+                        return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                    if _distinct_core_ts() >= 6:
+                        break
+                    ts = round(usable_start + usable_span * efrac, 2)
+                    frame = None
+                    if cap.isOpened():
+                        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                        ok, f = cap.read()
+                        if ok and f is not None and f.size > 0:
+                            frame = f
+                    if frame is None:
+                        frame = _extract_frame_ffmpeg(video_path, ts)
+                    if frame is not None:
+                        _collect_from_bgr(frame, "frame", f"{ts:.1f}s", f"v{video_id}:fx{eidx}")
+        finally:
+            cap.release()
+
+    # 3. Accompanying still(s)
+    if (not sheet_only) and video_row.get("still_path"):
+        s_path = Path(video_row["still_path"])
+        orig_name = s_path.name[:-len(".fkenc")] if s_path.suffix == ".fkenc" else s_path.name
+        still_bgr = _load_bgr_from_profile_or_abs(
+            config_store, profile, preview_key, video_row["still_path"],
+            aad_hint=f"still:{video_id}:{orig_name}",
+        )
+        if still_bgr is not None:
+            _collect_from_bgr(still_bgr, "still", "still", f"v{video_id}:still")
+
+    # 4. Individual FULL-RESOLUTION tiles of the screenshot sheet!
+    sheet_scanned_now = bool(sheet_path_field and (sheet_only or video_online or sheet_needs_scan or force))
+    sheet_faces_found = 0
+    sheet_error: Optional[str] = None
+    if sheet_scanned_now:
+        try:
+            sheet_bytes = (
+                cached_sheet_bytes
+                if cached_sheet_bytes is not None
+                else load_sheet_bytes_safe(config_store, profile, preview_key, video_id, sheet_path_field)
+            )
+            arr = np.frombuffer(sheet_bytes, dtype=np.uint8)
+            sheet_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if sheet_bgr is None or sheet_bgr.size == 0:
+                raise ValueError("Corrupt or unreadable screenshot sheet JPEG")
+            meta = None
+            if video_row.get("sheet_meta_json"):
+                try:
+                    meta = json.loads(video_row["sheet_meta_json"])
+                except Exception:
+                    meta = None
+            if meta is None:
+                # Inspect JPEG comment if external/legacy Framekeep sheet
+                from PIL import Image
+                with Image.open(io.BytesIO(sheet_bytes)) as im:
+                    cmt = im.info.get("comment")
+                    if cmt:
+                        txt = cmt.decode("utf-8", errors="ignore") if isinstance(cmt, bytes) else str(cmt)
+                        if txt.startswith("FRAMEKEEP_SHEET:"):
+                            meta = json.loads(txt[len("FRAMEKEEP_SHEET:"):])
+
+            before_cnt = len(observations)
+            # Skip 4x rotated ONNX fallback on empty background tiles when core scan already found rich faces
+            sheet_allow_rot = allow_rotated and (len(observations) < 4)
+            legacy_added_indices: list[int] = []
+            for tile_ref, tile_bgr in iter_sheet_fullres_tiles(sheet_bgr, meta):
+                if cancel_check and cancel_check():
+                    return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                is_legacy_win = tile_ref.startswith("legacy_win_")
+                pre_len = len(observations)
+                _collect_from_bgr(
+                    tile_bgr,
+                    "sheet_tile",
+                    tile_ref,
+                    f"v{video_id}:sheet:{tile_ref}",
+                    use_rotated=sheet_allow_rot,
+                    per_face_frame_key_suffix=is_legacy_win,
+                    max_faces=16 if is_legacy_win else 4,
+                )
+                if is_legacy_win and len(observations) > pre_len:
+                    legacy_added_indices.extend(range(pre_len, len(observations)))
+
+            # Global NMS across overlapping legacy sliding windows using full-sheet coordinates if available
+            if len(legacy_added_indices) >= 2:
+                kept_legacy: list[dict[str, Any]] = []
+                legacy_sorted = sorted(
+                    (observations[i] for i in legacy_added_indices),
+                    key=lambda o: float(o.get("det_score", 0.0)),
+                    reverse=True,
+                )
+                for cand in legacy_sorted:
+                    dup = False
+                    for prev_l in kept_legacy:
+                        if prev_l["source_ref"] == cand["source_ref"]:
+                            continue
+                        if _bbox_iou(cand["bbox"], prev_l["bbox"]) >= 0.40 and float(np.dot(cand["embedding"], prev_l["embedding"])) >= 0.55:
+                            dup = True
+                            break
+                    if not dup:
+                        kept_legacy.append(cand)
+                if len(kept_legacy) < len(legacy_added_indices):
+                    legacy_idx_set = set(legacy_added_indices)
+                    observations = [o for i, o in enumerate(observations) if i not in legacy_idx_set] + kept_legacy
+
+            sheet_faces_found = len(observations) - before_cnt
+        except Exception as exc:
+            # Retry unreadable sheets on next scan WITHOUT aborting the rest of the catalogue!
+            sheet_error = str(exc)
+
+    # Sheet-only fast path: anchor ONLY new sheet observations against existing core DB tracks (0 VideoCapture opens!)
+    if sheet_only:
+        existing_core_rows: list[dict[str, Any]] = []
+        with db.read() as conn:
+            existing_core_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT actress_id, embedding, aux_embedding, aux_model_id,
+                           emb_w600k, emb_adaface, female_prob, occlusion_score,
+                           tracklet_id, within_video_margin, eligible_cross_video,
+                           frame_key, source_kind, det_score, sharpness
+                    FROM face_observations
+                    WHERE video_id = ? AND source_kind NOT IN ('sheet_tile', 'reference') AND actress_id IS NOT NULL
+                    """,
+                    (video_id,),
+                ).fetchall()
+            ]
+        core_synthetic: list[dict[str, Any]] = []
+        core_lg_to_aid: dict[int, int] = {}
+        for cr in existing_core_rows:
+            if not cr.get("embedding"):
+                continue
+            core_synthetic.append({
+                "source_kind": str(cr["source_kind"]),
+                "frame_key": str(cr["frame_key"] or f"v{video_id}:core"),
+                "embedding": _bytes_to_emb(cr["embedding"]),
+                "aux_embedding": _bytes_to_emb(cr["aux_embedding"]) if cr.get("aux_embedding") else None,
+                "aux_model_id": cr.get("aux_model_id"),
+                "w600k": _bytes_to_emb(cr["emb_w600k"]) if cr.get("emb_w600k") else None,
+                "adaface": _bytes_to_emb(cr["emb_adaface"]) if cr.get("emb_adaface") else None,
+                "female_prob": float(cr["female_prob"]) if cr.get("female_prob") is not None else None,
+                "occlusion_score": float(cr["occlusion_score"]) if cr.get("occlusion_score") is not None else None,
+                "tracklet_id": cr.get("tracklet_id"),
+                "within_video_margin": float(cr["within_video_margin"]) if cr.get("within_video_margin") is not None else 1.0,
+                "eligible_cross_video": bool(cr["eligible_cross_video"]) if cr.get("eligible_cross_video") is not None else True,
+                "det_score": float(cr.get("det_score") or 0.8),
+                "sharpness": float(cr.get("sharpness") or 20.0),
+                "_existing_aid": int(cr["actress_id"]),
+                "_existing": True,
+            })
+        combined = core_synthetic + observations
+        combined_assigned, sheet_sf_pairs = _assign_within_video_groups(combined)
+        for o in combined_assigned:
+            if o.get("_existing") and o.get("_existing_aid") is not None:
+                core_lg_to_aid.setdefault(int(o["local_group"]), int(o["_existing_aid"]))
+
+        sheet_all = [o for o in combined_assigned if not o.get("_existing")]
+        # Apply 4-group cap + stray 1-tile noise filter to sheet-only groups (matching full scan)
+        sheet_by_lg: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for o in sheet_all:
+            sheet_by_lg[int(o["local_group"])].append(o)
+        existing_aid_count = len(set(core_lg_to_aid.values()))
+        new_lg_candidates = sorted(
+            [lg for lg in sheet_by_lg if lg not in core_lg_to_aid],
+            key=lambda lg: sum(float(x.get("det_score", 0.5)) for x in sheet_by_lg[lg]),
+            reverse=True,
+        )
+        kept_sheet_lgs: set[int] = {lg for lg in sheet_by_lg if lg in core_lg_to_aid}
+        for lg in new_lg_candidates:
+            if existing_aid_count + (len(kept_sheet_lgs) - sum(1 for k in kept_sheet_lgs if k in core_lg_to_aid)) >= 4:
+                break
+            lg_obs = sheet_by_lg[lg]
+            distinct_frames = len({x["frame_key"] for x in lg_obs})
+            if distinct_frames >= 2 or len(core_lg_to_aid) == 0:
+                kept_sheet_lgs.add(lg)
+        sheet_assigned = _dedup_and_cap_obs([o for o in sheet_all if int(o["local_group"]) in kept_sheet_lgs], max_per_group=16)
+
+        now = time.time()
+        ts_ms = int(now * 1000) % 100000
+        new_lg_covers: dict[int, tuple[str, Optional[float]]] = {}
+        staged_sheet_crops: list[tuple[dict[str, Any], str]] = []
+        staged_written_rels: list[str] = []
+        best_jpg_by_lg: dict[int, tuple[int, bytes]] = {}
+        for lg in sorted(kept_sheet_lgs):
+            if lg not in core_lg_to_aid:
+                lg_obs = [o for o in sheet_assigned if int(o["local_group"]) == lg]
+                if not lg_obs:
+                    continue
+                best_obs = max(lg_obs, key=lambda o: o["det_score"] * math.log1p(o["sharpness"] + 1.0))
+                jpg = _encode_crop_jpg(best_obs["aligned_bgr"])
+                best_jpg_by_lg[lg] = (id(best_obs), jpg)
+                fname = f"crop_v{video_id}_sg{lg}_{ts_ms}.jpg"
+                written = write_profile_asset(
+                    crop_dir / fname, jpg, profile=profile, preview_key=preview_key, aad_label=f"crop:{fname}", fsync=False,
+                )
+                rel_w = written.relative_to(config_store.profile_dir(profile)).as_posix()
+                staged_written_rels.append(rel_w)
+                fvals = [float(o["female_prob"]) for o in lg_obs if o.get("female_prob") is not None]
+                fp_mean = round(float(np.mean(fvals)), 4) if fvals else None
+                new_lg_covers[lg] = (rel_w, fp_mean)
+
+        for idx, o in enumerate(sheet_assigned):
+            if cancel_check and cancel_check():
+                for rw in staged_written_rels:
+                    _safe_unlink_profile_asset(config_store, profile, rw)
+                return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+            lg = int(o["local_group"])
+            if lg in best_jpg_by_lg and best_jpg_by_lg[lg][0] == id(o):
+                jpg = best_jpg_by_lg[lg][1]
+            else:
+                jpg = _encode_crop_jpg(o["aligned_bgr"])
+            fname = f"obs_v{video_id}_s{idx}_{ts_ms}.jpg"
+            written = write_profile_asset(
+                crop_dir / fname, jpg, profile=profile, preview_key=preview_key, aad_label=f"crop:{fname}", fsync=False,
+            )
+            rel_w = written.relative_to(config_store.profile_dir(profile)).as_posix()
+            staged_written_rels.append(rel_w)
+            staged_sheet_crops.append((o, rel_w))
+
+        old_sheet_crop_rels: list[str] = []
+        created_groups = 0
+        safe_prune_crops: list[str] = []
+        with db.tx() as conn:
+            prev_sheet_aids: set[int] = set()
+            if sheet_error is None:
+                for r in conn.execute(
+                    "SELECT crop_asset_rel, actress_id FROM face_observations WHERE video_id = ? AND source_kind = 'sheet_tile'",
+                    (video_id,),
+                ).fetchall():
+                    if r[0]:
+                        old_sheet_crop_rels.append(str(r[0]))
+                    if r[1] is not None:
+                        prev_sheet_aids.add(int(r[1]))
+                conn.execute("DELETE FROM face_observations WHERE video_id = ? AND source_kind = 'sheet_tile'", (video_id,))
+                conn.execute("DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?", (video_id,))
+            if current_sheet_sig:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sheet_scan_cache (video_id, sheet_path, sheet_sig, status, face_count, error, scanned_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (video_id, sheet_path_field, current_sheet_sig, "unreadable" if sheet_error else "ok", sheet_faces_found, sheet_error, now),
+                )
+            lg_to_aid = dict(core_lg_to_aid)
+            for lg, (cover_rel, fp_mean) in new_lg_covers.items():
+                cur = conn.execute(
+                    """
+                    INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, female_prob, created_at, updated_at)
+                    VALUES (NULL, 0, 0, ?, 'scan', 0, ?, ?, ?)
+                    """,
+                    (cover_rel, fp_mean, now, now),
+                )
+                lg_to_aid[lg] = int(cur.lastrowid)
+                created_groups += 1
+            for o, crop_rel in staged_sheet_crops:
+                aid = lg_to_aid.get(int(o["local_group"]))
+                conn.execute(
+                    """
+                    INSERT INTO face_observations (
+                        video_id, actress_id, source_kind, source_ref, sheet_sig, frame_key,
+                        crop_asset_rel, bbox_json, det_score, sharpness, pose_yaw, pose_pitch,
+                        embedding, aux_embedding, aux_model_id,
+                        emb_w600k, emb_adaface, fiqa_quality, occlusion_score, female_prob, detector_kind, tracklet_id,
+                        within_video_margin, eligible_cross_video, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        video_id, aid, o["source_kind"], o["source_ref"], o["sheet_sig"], o["frame_key"],
+                        crop_rel, json.dumps(o["bbox"]), float(o["det_score"]), float(o["sharpness"]),
+                        float(o["pose_yaw"]), float(o["pose_pitch"]),
+                        _emb_to_bytes(o["embedding"]),
+                        _emb_to_bytes(o["aux_embedding"]) if o.get("aux_embedding") is not None else None,
+                        o.get("aux_model_id"),
+                        _emb_to_bytes(o["w600k"]) if o.get("w600k") is not None else None,
+                        _emb_to_bytes(o["adaface"]) if o.get("adaface") is not None else None,
+                        float(o["fiqa_quality"]) if o.get("fiqa_quality") is not None else None,
+                        float(o["occlusion_score"]) if o.get("occlusion_score") is not None else None,
+                        float(o["female_prob"]) if o.get("female_prob") is not None else None,
+                        o.get("detector_kind"), o.get("tracklet_id"),
+                        float(o.get("within_video_margin", 1.0)), int(o.get("eligible_cross_video", True)), now,
+                    ),
+                )
+            for lg_a, lg_b in sheet_sf_pairs:
+                a_id = lg_to_aid.get(lg_a)
+                b_id = lg_to_aid.get(lg_b)
+                if a_id and b_id and a_id != b_id:
+                    p_a, p_b = _canon_pair(a_id, b_id)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'same_frame', ?, ?)",
+                        (p_a, p_b, video_id, now),
+                    )
+            _recompute_primary_actresses(
+                conn,
+                filter_male_costars=filter_male_costars,
+                video_ids={video_id},
+                actress_ids=set(lg_to_aid.values()) | prev_sheet_aids or None,
+            )
+            # Clean up unnamed orphaned actress records left by previous sheet-only scans
+            for old_aid in prev_sheet_aids - set(lg_to_aid.values()):
+                row_old = conn.execute(
+                    "SELECT is_named, is_favorite, reference_embedding, cover_asset_rel FROM actresses WHERE id = ?",
+                    (old_aid,),
+                ).fetchone()
+                if not row_old or row_old["is_named"] or row_old["is_favorite"] or row_old["reference_embedding"]:
+                    continue
+                if conn.execute("SELECT 1 FROM videos WHERE primary_actress_id = ? LIMIT 1", (old_aid,)).fetchone():
+                    continue
+                if conn.execute("SELECT 1 FROM face_observations WHERE actress_id = ? LIMIT 1", (old_aid,)).fetchone():
+                    continue
+                if row_old["cover_asset_rel"]:
+                    old_sheet_crop_rels.append(str(row_old["cover_asset_rel"]))
+                conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (old_aid,))
+                conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (old_aid, old_aid))
+                conn.execute("DELETE FROM actresses WHERE id = ?", (old_aid,))
+
+            new_sheet_set = set(staged_written_rels)
+            safe_prune_crops = _batch_filter_unreferenced_crops(conn, set(old_sheet_crop_rels) - new_sheet_set)
+        for rel_old in safe_prune_crops:
+            _safe_unlink_profile_asset(config_store, profile, rel_old)
+        return {
+            "video_id": video_id,
+            "skipped": False,
+            "sheet_only": True,
+            "face_detections": sheet_faces_found,
+            "sheet_faces": sheet_faces_found,
+            "sheet_error": sheet_error,
+            "created_groups": created_groups,
+        }
+
+    # Deduplicate & within-video anchor observations
+    observations, local_same_frame = _assign_within_video_groups(observations)
+
+    # Pre-compute group ranking & write all JPEG face crops OUTSIDE db.tx() so UI browsing stays snappy!
+    now = time.time()
+    ts_ms = int(now * 1000) % 100000
+    lg_counts: dict[int, float] = defaultdict(float)
+    lg_fprobs: dict[int, list[float]] = defaultdict(list)
+    for o in observations:
+        lg_id = int(o["local_group"])
+        occ = o.get("occlusion_score")
+        occ_w = max(0.35, min(1.0, float(occ) / 0.85)) if occ is not None else 1.0
+        burst_w = 0.35 if "_b" in str(o.get("frame_key") or "") else 1.0
+        weight = (1.5 if o["source_kind"] == "thumbnail" else 1.0) * max(0.3, o["det_score"]) * occ_w * burst_w
+        lg_counts[lg_id] += weight
+        if o.get("female_prob") is not None:
+            lg_fprobs[lg_id].append(float(o["female_prob"]))
+
+    lg_role_mean: dict[int, Optional[float]] = {
+        lg_id: (round(float(np.mean(vals)), 4) if vals else None)
+        for lg_id, vals in lg_fprobs.items()
+    }
+    has_female_candidate = any((fp is not None and fp >= 0.55) for fp in lg_role_mean.values())
+    lg_primary_score: dict[int, float] = {}
+    for lg_id, raw_w in lg_counts.items():
+        fp = lg_role_mean.get(lg_id)
+        if filter_male_costars and has_female_candidate and fp is not None and fp <= 0.28:
+            lg_primary_score[lg_id] = raw_w * 0.25
+        else:
+            lg_primary_score[lg_id] = raw_w
+
+    sorted_lgs = sorted(lg_counts.keys(), key=lambda g: lg_primary_score[g], reverse=True)
+
+    # Cap persisted groups per video to at most 4 and drop stray 1-tile unanchored sheet noise
+    persisted_lgs: list[int] = []
+    for rank, lg in enumerate(sorted_lgs):
+        lg_obs = [o for o in observations if int(o["local_group"]) == lg]
+        if rank == 0:
+            persisted_lgs.append(lg)
+        elif len(persisted_lgs) < 4:
+            distinct_frames = len({o["frame_key"] for o in lg_obs})
+            has_strong_core = any(o["source_kind"] != "sheet_tile" and o["det_score"] >= 0.80 for o in lg_obs)
+            if distinct_frames >= 2 or has_strong_core:
+                persisted_lgs.append(lg)
+
+    # Load previous named/favorited/locked group centroids BEFORE writing/deleting so re-scans preserve identity!
+    prev_preserved_centroids: dict[int, tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]] = {}
+    with db.read() as conn:
+        v_fresh_pre = conn.execute(
+            "SELECT primary_actress_id, primary_actress_locked FROM videos WHERE id = ?",
+            (video_id,),
+        ).fetchone()
+        pre_locked_aid = int(v_fresh_pre["primary_actress_id"]) if (v_fresh_pre and v_fresh_pre["primary_actress_id"] and v_fresh_pre["primary_actress_locked"]) else None
+        prev_rows = conn.execute(
+            """
+            SELECT fo.actress_id, fo.embedding, fo.emb_w600k, fo.emb_adaface, fo.aux_embedding, fo.aux_model_id,
+                   a.is_named, a.is_favorite
+            FROM face_observations fo
+            JOIN actresses a ON a.id = fo.actress_id
+            WHERE fo.video_id = ? AND fo.actress_id IS NOT NULL
+              AND (a.is_named = 1 OR a.is_favorite = 1 OR a.id = ?)
+            """,
+            (video_id, pre_locked_aid or -1),
+        ).fetchall()
+        by_prev_aid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for pr in prev_rows:
+            if not pr["embedding"]:
+                continue
+            by_prev_aid[int(pr["actress_id"])].append({
+                "embedding": _bytes_to_emb(pr["embedding"]),
+                "w600k": _bytes_to_emb(pr["emb_w600k"]) if pr["emb_w600k"] else None,
+                "adaface": _bytes_to_emb(pr["emb_adaface"]) if pr["emb_adaface"] else None,
+                "aux_embedding": _bytes_to_emb(pr["aux_embedding"]) if pr["aux_embedding"] else None,
+                "aux_model_id": pr["aux_model_id"],
+            })
+        for p_aid, p_members in by_prev_aid.items():
+            s_c = _l2_normalize(np.mean(np.stack([m["embedding"] for m in p_members], axis=0), axis=0))
+            w_l = [m["w600k"] for m in p_members if m["w600k"] is not None]
+            w_c = _l2_normalize(np.mean(np.stack(w_l, axis=0), axis=0)) if w_l else None
+            a_l = [m["adaface"] for m in p_members if m["adaface"] is not None]
+            a_c = _l2_normalize(np.mean(np.stack(a_l, axis=0), axis=0)) if a_l else None
+            prev_preserved_centroids[p_aid] = (s_c, w_c, a_c, None, None)
+
+    def _match_lgs_to_preserved_aids(
+        locked_target: Optional[int],
+    ) -> dict[int, int]:
+        """Match newly extracted local groups to locked/named/favorited previous actresses by embedding."""
+        matched: dict[int, int] = {}
+        used_aids: set[int] = set()
+        candidates: list[tuple[float, int, int]] = []
+        lg_cents: dict[int, tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]] = {}
+        for lg in persisted_lgs:
+            lg_obs = [o for o in observations if int(o["local_group"]) == lg]
+            if not lg_obs:
+                continue
+            s_c = _l2_normalize(np.mean(np.stack([m["embedding"] for m in lg_obs], axis=0), axis=0))
+            w_l = [m["w600k"] for m in lg_obs if m.get("w600k") is not None]
+            w_c = _l2_normalize(np.mean(np.stack(w_l, axis=0), axis=0)) if w_l else None
+            a_l = [m["adaface"] for m in lg_obs if m.get("adaface") is not None]
+            a_c = _l2_normalize(np.mean(np.stack(a_l, axis=0), axis=0)) if a_l else None
+            lg_cents[lg] = (s_c, w_c, a_c, None, None)
+        for lg, c_lg in lg_cents.items():
+            for p_aid, c_prev in prev_preserved_centroids.items():
+                sim, _ = _centroid_pair_sim(c_lg, c_prev)
+                if sim >= 0.48:
+                    candidates.append((sim + (0.04 if p_aid == locked_target else 0.0), lg, p_aid))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        for _score, lg, p_aid in candidates:
+            if lg in matched or p_aid in used_aids:
+                continue
+            matched[lg] = p_aid
+            used_aids.add(p_aid)
+        # Only fall back to assigning rank 0 -> locked_target if no embedding matched locked_target and rank 0 is unmatched
+        if locked_target is not None and locked_target not in used_aids and persisted_lgs:
+            if persisted_lgs[0] not in matched and locked_target not in prev_preserved_centroids:
+                matched[persisted_lgs[0]] = locked_target
+        return matched
+
+    # Scan-time SFace >= 0.96 dedup and cap at 16 views/group (keeps thumbnail/still observations)
+    persisted_obs = _dedup_and_cap_obs(
+        [o for o in observations if int(o["local_group"]) in set(persisted_lgs)],
+        max_per_group=16,
+    )
+
+    pre_cover_rels: dict[int, str] = {}
+    pre_obs_rels: list[str] = []
+    staged_written_rels: list[str] = []
+    best_jpg_by_lg: dict[int, tuple[int, bytes]] = {}
+    for lg in persisted_lgs:
+        lg_obs = [o for o in persisted_obs if int(o["local_group"]) == lg]
+        if not lg_obs:
+            continue
+        best_obs = max(lg_obs, key=lambda o: o["det_score"] * math.log1p(o["sharpness"] + 1.0))
+        jpg = _encode_crop_jpg(best_obs["aligned_bgr"])
+        best_jpg_by_lg[lg] = (id(best_obs), jpg)
+        fname = f"crop_v{video_id}_g{lg}_{ts_ms}.jpg"
+        written = write_profile_asset(
+            crop_dir / fname,
+            jpg,
+            profile=profile,
+            preview_key=preview_key,
+            aad_label=f"crop:{fname}",
+            fsync=False,
+        )
+        rel_w = written.relative_to(config_store.profile_dir(profile)).as_posix()
+        pre_cover_rels[lg] = rel_w
+        staged_written_rels.append(rel_w)
+
+    for idx, o in enumerate(persisted_obs):
+        if cancel_check and cancel_check():
+            for rw in staged_written_rels:
+                _safe_unlink_profile_asset(config_store, profile, rw)
+            return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+        lg = int(o["local_group"])
+        if lg in best_jpg_by_lg and best_jpg_by_lg[lg][0] == id(o):
+            jpg = best_jpg_by_lg[lg][1]
+        else:
+            jpg = _encode_crop_jpg(o["aligned_bgr"])
+        fname = f"obs_v{video_id}_{idx}_{ts_ms}.jpg"
+        written = write_profile_asset(
+            crop_dir / fname,
+            jpg,
+            profile=profile,
+            preview_key=preview_key,
+            aad_label=f"crop:{fname}",
+            fsync=False,
+        )
+        rel_w = written.relative_to(config_store.profile_dir(profile)).as_posix()
+        pre_obs_rels.append(rel_w)
+        staged_written_rels.append(rel_w)
+
+    # Persist into DB cleanly in a short transaction (preserving locked manual assignments, existing names,
+    # and saved 'frame' observations when the original video drive is offline!)
+    created_groups = 0
+    old_crop_rels_to_prune: list[str] = []
+    unused_pre_covers: list[str] = []
+    with db.tx() as conn:
+        # Re-read locked assignment fresh inside db.tx() so concurrent manual lock is never clobbered
+        v_fresh = conn.execute(
+            "SELECT primary_actress_id, primary_actress_locked FROM videos WHERE id = ?",
+            (video_id,),
+        ).fetchone()
+        locked_aid = int(v_fresh["primary_actress_id"]) if (v_fresh and v_fresh["primary_actress_id"] and v_fresh["primary_actress_locked"]) else None
+        preserved_map = _match_lgs_to_preserved_aids(locked_aid)
+
+        prev_actress_ids = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT actress_id FROM face_observations WHERE video_id = ? AND actress_id IS NOT NULL AND source_kind != 'reference'",
+                (video_id,),
+            ).fetchall()
+        }
+        if video_online:
+            old_crop_rels = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND source_kind != 'reference' AND crop_asset_rel IS NOT NULL",
+                    (video_id,),
+                ).fetchall()
+            ]
+            # Remove previous auto-extracted observations for this video before inserting fresh ones
+            conn.execute("DELETE FROM face_observations WHERE video_id = ? AND source_kind != 'reference'", (video_id,))
+            conn.execute("DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?", (video_id,))
+        else:
+            # Offline drive: preserve previously scanned 'frame' observations! Only replace thumbnail/still/sheet rows
+            # being refreshed right now (and keep existing sheet_tile rows if the sheet wasn't rescanned cleanly).
+            if sheet_scanned_now and sheet_error is None:
+                old_crop_rels = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND source_kind NOT IN ('reference', 'frame') AND crop_asset_rel IS NOT NULL",
+                        (video_id,),
+                    ).fetchall()
+                ]
+                conn.execute("DELETE FROM face_observations WHERE video_id = ? AND source_kind NOT IN ('reference', 'frame')", (video_id,))
+                conn.execute("DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?", (video_id,))
+            else:
+                old_crop_rels = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND source_kind NOT IN ('reference', 'frame', 'sheet_tile') AND crop_asset_rel IS NOT NULL",
+                        (video_id,),
+                    ).fetchall()
+                ]
+                conn.execute("DELETE FROM face_observations WHERE video_id = ? AND source_kind NOT IN ('reference', 'frame', 'sheet_tile')", (video_id,))
+
+        if sheet_scanned_now and current_sheet_sig:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO sheet_scan_cache (video_id, sheet_path, sheet_sig, status, face_count, error, scanned_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    video_id,
+                    sheet_path_field,
+                    current_sheet_sig,
+                    "unreadable" if sheet_error else "ok",
+                    sheet_faces_found,
+                    sheet_error,
+                    now,
+                ),
+            )
+
+        local_to_actress: dict[int, int] = {}
+        for lg in persisted_lgs:
+            if lg in preserved_map:
+                local_to_actress[lg] = preserved_map[lg]
+                if lg in pre_cover_rels:
+                    unused_pre_covers.append(pre_cover_rels[lg])
+            else:
+                cover_rel = pre_cover_rels.get(lg)
+                if not cover_rel:
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, female_prob, created_at, updated_at)
+                    VALUES (NULL, 0, 0, ?, 'scan', 0, ?, ?, ?)
+                    """,
+                    (cover_rel, lg_role_mean.get(lg), now, now),
+                )
+                local_to_actress[lg] = int(cur.lastrowid)
+                created_groups += 1
+
+        for o, crop_rel in zip(persisted_obs, pre_obs_rels):
+            aid = local_to_actress.get(int(o["local_group"]))
+            if aid is None:
+                continue
+            conn.execute(
+                """
+                INSERT INTO face_observations (
+                    video_id, actress_id, source_kind, source_ref, sheet_sig, frame_key,
+                    crop_asset_rel, bbox_json, det_score, sharpness, pose_yaw, pose_pitch,
+                    embedding, aux_embedding, aux_model_id,
+                    emb_w600k, emb_adaface, fiqa_quality, occlusion_score, female_prob, detector_kind, tracklet_id,
+                    within_video_margin, eligible_cross_video, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    video_id,
+                    aid,
+                    o["source_kind"],
+                    o["source_ref"],
+                    o["sheet_sig"],
+                    o["frame_key"],
+                    crop_rel,
+                    json.dumps(o["bbox"]),
+                    float(o["det_score"]),
+                    float(o["sharpness"]),
+                    float(o["pose_yaw"]),
+                    float(o["pose_pitch"]),
+                    _emb_to_bytes(o["embedding"]),
+                    _emb_to_bytes(o["aux_embedding"]) if o.get("aux_embedding") is not None else None,
+                    o.get("aux_model_id"),
+                    _emb_to_bytes(o["w600k"]) if o.get("w600k") is not None else None,
+                    _emb_to_bytes(o["adaface"]) if o.get("adaface") is not None else None,
+                    float(o["fiqa_quality"]) if o.get("fiqa_quality") is not None else None,
+                    float(o["occlusion_score"]) if o.get("occlusion_score") is not None else None,
+                    float(o["female_prob"]) if o.get("female_prob") is not None else None,
+                    o.get("detector_kind"),
+                    o.get("tracklet_id"),
+                    float(o.get("within_video_margin", 1.0)),
+                    int(o.get("eligible_cross_video", True)),
+                    now,
+                ),
+            )
+
+        # Record same-frame exclusions between persisted groups
+        for lg_a, lg_b in local_same_frame:
+            a_id = local_to_actress.get(lg_a)
+            b_id = local_to_actress.get(lg_b)
+            if a_id and b_id and a_id != b_id:
+                p_a, p_b = _canon_pair(a_id, b_id)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at)
+                    VALUES (?, ?, 'same_frame', ?, ?)
+                    """,
+                    (p_a, p_b, video_id, now),
+                )
+
+        conn.execute(
+            """
+            UPDATE videos
+            SET face_scanned_sig = ?, face_scanned_review_mode = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (video_sig, review_flag, now, video_id),
+        )
+        _recompute_primary_actresses(
+            conn,
+            filter_male_costars=filter_male_costars,
+            video_ids={video_id},
+            actress_ids=set(local_to_actress.values()) | prev_actress_ids or None,
+        )
+
+        # Clean up previous auto-generated unnamed actress records left orphaned by this rescan
+        orphans = prev_actress_ids - set(local_to_actress.values())
+        for old_aid in orphans:
+            row_old = conn.execute(
+                "SELECT is_named, is_favorite, reference_embedding, cover_asset_rel FROM actresses WHERE id = ?",
+                (old_aid,),
+            ).fetchone()
+            if not row_old or row_old["is_named"] or row_old["is_favorite"] or row_old["reference_embedding"]:
+                continue
+            has_vid = conn.execute("SELECT 1 FROM videos WHERE primary_actress_id = ? LIMIT 1", (old_aid,)).fetchone()
+            has_obs = conn.execute("SELECT 1 FROM face_observations WHERE actress_id = ? LIMIT 1", (old_aid,)).fetchone()
+            if not has_vid and not has_obs:
+                if row_old["cover_asset_rel"]:
+                    old_crop_rels.append(str(row_old["cover_asset_rel"]))
+                conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (old_aid,))
+                conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (old_aid, old_aid))
+                conn.execute("DELETE FROM actresses WHERE id = ?", (old_aid,))
+
+        # Prune superseded crop files and unused pre-encoded cover files in batched IN queries
+        new_crop_set = (set(pre_cover_rels.values()) - set(unused_pre_covers)) | set(pre_obs_rels)
+        candidates_to_prune = (set(old_crop_rels) | set(unused_pre_covers)) - new_crop_set
+        old_crop_rels_to_prune = _batch_filter_unreferenced_crops(conn, candidates_to_prune)
+
+    for rel_old in old_crop_rels_to_prune:
+        _safe_unlink_profile_asset(config_store, profile, rel_old)
+
+    return {
+        "video_id": video_id,
+        "skipped": False,
+        "face_detections": len(observations),
+        "sheet_faces": sheet_faces_found,
+        "sheet_error": sheet_error,
+        "created_groups": created_groups,
+    }
+
+
+def _dedup_and_cap_obs(obs_list: list[dict[str, Any]], max_per_group: int = 16) -> list[dict[str, Any]]:
+    """Deduplicate near-identical shots (SFace >= 0.96) and cap views per local group, preserving thumb/still."""
+    if len(obs_list) <= max_per_group:
+        # Still group-check for exact duplicates
+        pass
+    by_lg: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for o in obs_list:
+        by_lg[int(o["local_group"])].append(o)
+    kept_all: list[dict[str, Any]] = []
+    for lg in sorted(by_lg.keys()):
+        group = by_lg[lg]
+        # Rank so thumbnails/stills and sharp frontal faces win dedup & cap
+        group_sorted = sorted(
+            group,
+            key=lambda o: (
+                2 if o["source_kind"] == "thumbnail" else (1 if o["source_kind"] == "still" else 0),
+                float(o.get("det_score", 0.5)) * math.log1p(max(0.0, float(o.get("sharpness", 0.0))) + 1.0),
+            ),
+            reverse=True,
+        )
+        kept: list[dict[str, Any]] = []
+        for cand in group_sorted:
+            is_anchor = cand["source_kind"] in ("thumbnail", "still")
+            if not is_anchor:
+                emb_c = cand["embedding"]
+                if any(float(np.dot(emb_c, prev["embedding"])) >= DEDUP_SHOT_COSINE for prev in kept):
+                    continue
+            if len(kept) < max_per_group or is_anchor:
+                kept.append(cand)
+        kept_all.extend(kept)
+    return kept_all
+
+
+def _recompute_primary_actresses(
+    conn: Any,
+    *,
+    filter_male_costars: bool = True,
+    video_ids: Optional[set[int]] = None,
+    actress_ids: Optional[set[int]] = None,
+) -> int:
+    """Recompute exclusive primary actress per unlocked video; supports scoped bulk updates."""
+    now = time.time()
+
+    # 1. Refresh actresses.female_prob FIRST with a single grouped query (no 3x correlated subqueries!)
+    if actress_ids is not None:
+        aid_list = sorted(int(a) for a in actress_ids if a is not None)
+        if aid_list:
+            for start in range(0, len(aid_list), 400):
+                chunk = aid_list[start:start + 400]
+                ph = ",".join("?" for _ in chunk)
+                avg_rows = conn.execute(
+                    f"""
+                    SELECT actress_id, AVG(female_prob) AS avg_fp
+                    FROM face_observations
+                    WHERE actress_id IN ({ph}) AND female_prob IS NOT NULL
+                    GROUP BY actress_id
+                    """,
+                    chunk,
+                ).fetchall()
+                cur_rows = conn.execute(
+                    f"SELECT id, female_prob FROM actresses WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall()
+                cur_fp_map = {int(r["id"]): r["female_prob"] for r in cur_rows}
+                updates = []
+                for ar in avg_rows:
+                    aid_k = int(ar["actress_id"])
+                    new_fp = float(ar["avg_fp"])
+                    old_fp = cur_fp_map.get(aid_k)
+                    if old_fp is None or abs(float(old_fp) - new_fp) > 1e-6:
+                        updates.append((new_fp, aid_k))
+                if updates:
+                    conn.executemany("UPDATE actresses SET female_prob = ? WHERE id = ?", updates)
+    else:
+        avg_rows = conn.execute(
+            """
+            SELECT fo.actress_id, AVG(fo.female_prob) AS avg_fp, a.female_prob AS old_fp
+            FROM face_observations fo
+            JOIN actresses a ON a.id = fo.actress_id
+            WHERE fo.female_prob IS NOT NULL
+            GROUP BY fo.actress_id
+            """
+        ).fetchall()
+        updates = [
+            (float(r["avg_fp"]), int(r["actress_id"]))
+            for r in avg_rows
+            if r["old_fp"] is None or abs(float(r["old_fp"]) - float(r["avg_fp"])) > 1e-6
+        ]
+        if updates:
+            conn.executemany("UPDATE actresses SET female_prob = ? WHERE id = ?", updates)
+
+    # 2. Fetch target videos
+    if video_ids is not None:
+        vid_list = sorted(int(v) for v in video_ids if v is not None and int(v) > 0)
+        if not vid_list:
+            return 0
+        rows = []
+        for start in range(0, len(vid_list), 400):
+            chunk = vid_list[start:start + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows.extend(
+                conn.execute(
+                    f"""
+                    SELECT v.id, v.primary_actress_id, v.primary_actress_locked
+                    FROM videos v
+                    WHERE v.id IN ({ph}) AND v.probe_status = 'ok' AND v.is_missing = 0
+                    """,
+                    chunk,
+                ).fetchall()
+            )
+    else:
+        rows = conn.execute(
+            """
+            SELECT v.id, v.primary_actress_id, v.primary_actress_locked
+            FROM videos v
+            WHERE v.probe_status = 'ok' AND v.is_missing = 0
+            """
+        ).fetchall()
+
+    if not rows:
+        return 0
+
+    # 3. Single bulk GROUP BY aggregation across target videos (fixes LIKE '%_b%' -> INSTR('_b') > 0!)
+    by_video: dict[int, list[Any]] = defaultdict(list)
+    if video_ids is not None:
+        target_vids = [int(r["id"]) for r in rows]
+        for start in range(0, len(target_vids), 400):
+            chunk = target_vids[start:start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for orow in conn.execute(
+                f"""
+                SELECT fo.video_id, fo.actress_id, COUNT(*) AS cnt,
+                       SUM(
+                           CASE WHEN fo.source_kind = 'thumbnail' THEN 1.5 ELSE 1.0 END
+                           * CASE WHEN INSTR(fo.frame_key, '_b') > 0 THEN 0.35 ELSE 1.0 END
+                           * fo.det_score
+                           * CASE WHEN fo.occlusion_score IS NOT NULL AND fo.occlusion_score < 0.85
+                                  THEN MAX(0.35, fo.occlusion_score / 0.85) ELSE 1.0 END
+                       ) AS weight,
+                       AVG(COALESCE(fo.female_prob, a.female_prob)) AS avg_fprob,
+                       MAX(COALESCE(fo.eligible_cross_video, 1)) AS has_eligible,
+                       MAX(CASE WHEN fo.detector_kind = 'scrfd' THEN 1 ELSE 0 END) AS has_scrfd
+                FROM face_observations fo
+                LEFT JOIN actresses a ON a.id = fo.actress_id
+                WHERE fo.video_id IN ({ph}) AND fo.actress_id IS NOT NULL
+                GROUP BY fo.video_id, fo.actress_id
+                """,
+                chunk,
+            ).fetchall():
+                by_video[int(orow["video_id"])].append(orow)
+    else:
+        for orow in conn.execute(
+            """
+            SELECT fo.video_id, fo.actress_id, COUNT(*) AS cnt,
+                   SUM(
+                       CASE WHEN fo.source_kind = 'thumbnail' THEN 1.5 ELSE 1.0 END
+                       * CASE WHEN INSTR(fo.frame_key, '_b') > 0 THEN 0.35 ELSE 1.0 END
+                       * fo.det_score
+                       * CASE WHEN fo.occlusion_score IS NOT NULL AND fo.occlusion_score < 0.85
+                              THEN MAX(0.35, fo.occlusion_score / 0.85) ELSE 1.0 END
+                   ) AS weight,
+                   AVG(COALESCE(fo.female_prob, a.female_prob)) AS avg_fprob,
+                   MAX(COALESCE(fo.eligible_cross_video, 1)) AS has_eligible,
+                   MAX(CASE WHEN fo.detector_kind = 'scrfd' THEN 1 ELSE 0 END) AS has_scrfd
+            FROM face_observations fo
+            LEFT JOIN actresses a ON a.id = fo.actress_id
+            WHERE fo.actress_id IS NOT NULL
+            GROUP BY fo.video_id, fo.actress_id
+            """
+        ).fetchall():
+            by_video[int(orow["video_id"])].append(orow)
+
+    # 4. Elect primary actress per video and persist appearances in bulk
+    del_vids: list[tuple[int,]] = []
+    ins_apps: list[tuple[int, int, int, float, int]] = []
+    upd_vids: list[tuple[Optional[int], float, int]] = []
+
+    for vr in rows:
+        vid = int(vr["id"])
+        obs_rows = by_video.get(vid, [])
+        has_any_eligible = any(int(r["has_eligible"] or 0) > 0 for r in obs_rows)
+        has_female = any(
+            r["avg_fprob"] is not None and float(r["avg_fprob"]) >= 0.55 and float(r["weight"] or 0.0) >= 0.50
+            for r in obs_rows
+        )
+
+        scored_obs: list[tuple[int, float, int, int, float, Optional[float], int]] = []
+        for r in obs_rows:
+            raw_w = float(r["weight"] or 0.0)
+            fp = float(r["avg_fprob"]) if r["avg_fprob"] is not None else None
+            is_elig = 1 if (not has_any_eligible or int(r["has_eligible"] or 0) > 0) else 0
+            # Lexicographic role tier when filter_male_costars is enabled and a female performer exists
+            if filter_male_costars and has_female and fp is not None and fp <= 0.28:
+                role_tier = 0
+                rank_w = raw_w * 0.25
+            else:
+                role_tier = 1
+                rank_w = raw_w
+            min_floor = 0.50 if (int(r["has_scrfd"] or 0) > 0 or (fp is not None and fp >= 0.55)) else 0.65
+            scored_obs.append((is_elig, role_tier, int(r["actress_id"]), int(r["cnt"]), rank_w, fp, 1 if raw_w >= min_floor else 0))
+
+        # Sort eligible candidates first, then female role tier, then weight, count, actress_id asc
+        scored_obs.sort(key=lambda x: (x[0], x[1], x[4], x[3], -x[2]), reverse=True)
+
+        locked = bool(vr["primary_actress_locked"])
+        current_primary = int(vr["primary_actress_id"]) if vr["primary_actress_id"] is not None else None
+        if locked:
+            chosen = current_primary
+        elif scored_obs and scored_obs[0][6] == 1:
+            chosen = scored_obs[0][2]
+        else:
+            chosen = None
+
+        del_vids.append((vid,))
+        seen_locked = False
+        for _is_elig, _tier, aid, cnt, _rank_w, _fp, _above in scored_obs:
+            if aid == chosen:
+                seen_locked = True
+            # Store raw weight (recover from rank_w if penalized)
+            raw_store = _rank_w / 0.25 if (filter_male_costars and has_female and _tier == 0) else _rank_w
+            ins_apps.append((vid, aid, int(aid == chosen), round(raw_store, 3), cnt))
+        # Preserve locked appearance row even when observations are empty
+        if locked and current_primary is not None and not seen_locked:
+            ins_apps.append((vid, current_primary, 1, 1.0, 0))
+
+        if not locked and chosen != current_primary:
+            upd_vids.append((chosen, now, vid))
+
+    if del_vids:
+        conn.executemany("DELETE FROM video_actress_appearances WHERE video_id = ?", del_vids)
+    if ins_apps:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO video_actress_appearances (video_id, actress_id, is_primary, confidence, observation_count)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ins_apps,
+        )
+    if upd_vids:
+        conn.executemany(
+            "UPDATE videos SET primary_actress_id = ?, updated_at = ? WHERE id = ?",
+            upd_vids,
+        )
+
+    return len(rows)
+
+
+def merge_actress_records(
+    conn: Any,
+    winner_id: int,
+    absorbed_id: int,
+    *,
+    is_manual: bool = False,
+) -> dict[str, Any]:
+    """Merge `absorbed_id` into `winner_id` while preserving aliases, favorites, manual covers, and exclusions."""
+    if winner_id == absorbed_id:
+        return {"winner_id": winner_id, "absorbed_id": absorbed_id, "merged": False}
+
+    w_row = conn.execute("SELECT * FROM actresses WHERE id = ?", (winner_id,)).fetchone()
+    a_row = conn.execute("SELECT * FROM actresses WHERE id = ?", (absorbed_id,)).fetchone()
+    if not w_row or not a_row:
+        raise KeyError("Actress not found for merge")
+
+    now = time.time()
+    # Preserve favorite if either was favorited; preserve name/alias cleanly
+    merged_fav = int(bool(w_row["is_favorite"]) or bool(a_row["is_favorite"]))
+    merged_name = w_row["name"] or a_row["name"]
+    merged_named = int(bool(merged_name))
+    # Preserve locked manual cover from either record (prefer winner when both locked or neither locked)
+    if a_row["cover_locked"] and not w_row["cover_locked"] and a_row["cover_asset_rel"]:
+        merged_cover = a_row["cover_asset_rel"]
+        merged_cover_src = a_row["cover_source"]
+        merged_cover_locked = 1
+    else:
+        merged_cover = w_row["cover_asset_rel"] if (w_row["cover_locked"] or w_row["cover_asset_rel"]) else a_row["cover_asset_rel"]
+        merged_cover_src = w_row["cover_source"] if (w_row["cover_locked"] or w_row["cover_asset_rel"]) else a_row["cover_source"]
+        merged_cover_locked = int(bool(w_row["cover_locked"]) or (not w_row["cover_asset_rel"] and bool(a_row["cover_locked"])))
+
+    # If both had different names during an explicit MANUAL merge, preserve absorbed name as an alias!
+    if is_manual and w_row["name"] and a_row["name"] and w_row["name"].lower() != a_row["name"].lower():
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_aliases (actress_id, alias) VALUES (?, ?)",
+            (winner_id, a_row["name"]),
+        )
+
+    # Transfer aliases
+    for al in conn.execute("SELECT alias FROM actress_aliases WHERE actress_id = ?", (absorbed_id,)).fetchall():
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_aliases (actress_id, alias) VALUES (?, ?)",
+            (winner_id, al["alias"]),
+        )
+
+    # Transfer observations, videos, and appearances
+    # When manually merging two actresses, lock all constituent videos so auto-grouping preserves the decision.
+    if is_manual:
+        conn.execute(
+            "UPDATE videos SET primary_actress_locked = 1, updated_at = ? WHERE primary_actress_id IN (?, ?)",
+            (now, winner_id, absorbed_id),
+        )
+    conn.execute("UPDATE face_observations SET actress_id = ? WHERE actress_id = ?", (winner_id, absorbed_id))
+    conn.execute("UPDATE videos SET primary_actress_id = ?, updated_at = ? WHERE primary_actress_id = ?", (winner_id, now, absorbed_id))
+
+    # Transfer exclusions from absorbed_id -> winner_id (avoiding self-exclusion; if manual merge, clear separation between the pair)
+    if is_manual:
+        p_a, p_b = _canon_pair(winner_id, absorbed_id)
+        conn.execute(
+            "DELETE FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? AND reason = 'manual_separation'",
+            (p_a, p_b),
+        )
+    excl_rows = conn.execute(
+        "SELECT actress_a, actress_b, reason, video_id, created_at FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?",
+        (absorbed_id, absorbed_id),
+    ).fetchall()
+    for er in excl_rows:
+        other = int(er["actress_b"]) if int(er["actress_a"]) == absorbed_id else int(er["actress_a"])
+        if other == winner_id:
+            continue
+        p_a, p_b = _canon_pair(winner_id, other)
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (p_a, p_b, er["reason"], er["video_id"], er["created_at"]),
+        )
+
+    merged_ref_asset = w_row["reference_asset_rel"] or a_row["reference_asset_rel"]
+    merged_ref_emb = w_row["reference_embedding"] or a_row["reference_embedding"]
+    merged_aux_ref_emb = (
+        w_row["aux_reference_embedding"]
+        if (w_row["reference_embedding"] and w_row["aux_reference_embedding"])
+        else (a_row["aux_reference_embedding"] if not w_row["reference_embedding"] else None)
+    )
+    merged_aux_ref_mid = (
+        w_row["aux_reference_model_id"]
+        if (w_row["reference_embedding"] and w_row["aux_reference_embedding"])
+        else (a_row["aux_reference_model_id"] if not w_row["reference_embedding"] else None)
+    )
+    merged_ref_w600k = (
+        w_row["ref_emb_w600k"]
+        if (w_row["reference_embedding"] and w_row["ref_emb_w600k"])
+        else (a_row["ref_emb_w600k"] if not w_row["reference_embedding"] else None)
+    )
+    merged_ref_ada = (
+        w_row["ref_emb_adaface"]
+        if (w_row["reference_embedding"] and w_row["ref_emb_adaface"])
+        else (a_row["ref_emb_adaface"] if not w_row["reference_embedding"] else None)
+    )
+    fp_vals = [float(r["female_prob"]) for r in (w_row, a_row) if r["female_prob"] is not None]
+    merged_fprob = round(float(sum(fp_vals) / len(fp_vals)), 4) if fp_vals else None
+
+    conn.execute(
+        """
+        UPDATE actresses
+        SET name = ?, is_named = ?, is_favorite = ?, cover_asset_rel = ?, cover_source = ?, cover_locked = ?,
+            reference_asset_rel = ?, reference_embedding = ?, aux_reference_embedding = ?, aux_reference_model_id = ?,
+            ref_emb_w600k = ?, ref_emb_adaface = ?, female_prob = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            merged_name, merged_named, merged_fav, merged_cover, merged_cover_src, merged_cover_locked,
+            merged_ref_asset, merged_ref_emb, merged_aux_ref_emb, merged_aux_ref_mid,
+            merged_ref_w600k, merged_ref_ada, merged_fprob, now, winner_id,
+        ),
+    )
+    conn.execute("DELETE FROM actresses WHERE id = ?", (absorbed_id,))
+    return {"winner_id": winner_id, "absorbed_id": absorbed_id, "merged": True}
+
+
+def _prune_noise_and_orphan_actresses(conn: Any) -> int:
+    """Remove unnamed, unfavorited, 0-video zombie groups (orphans or 1-tile unanchored sheet noise)."""
+    rows = conn.execute(
+        """
+        SELECT a.id
+        FROM actresses a
+        WHERE a.is_named = 0
+          AND a.is_favorite = 0
+          AND a.reference_embedding IS NULL
+          AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.primary_actress_id = a.id)
+          AND (
+              NOT EXISTS (SELECT 1 FROM face_observations fo WHERE fo.actress_id = a.id)
+              OR (
+                  NOT EXISTS (SELECT 1 FROM face_observations fo WHERE fo.actress_id = a.id AND fo.eligible_cross_video = 1)
+                  AND (SELECT COUNT(*) FROM face_observations fo WHERE fo.actress_id = a.id) <= 1
+              )
+          )
+        """
+    ).fetchall()
+    pruned = 0
+    for r in rows:
+        aid = int(r[0])
+        conn.execute("DELETE FROM face_observations WHERE actress_id = ?", (aid,))
+        conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (aid,))
+        conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (aid, aid))
+        conn.execute("DELETE FROM actresses WHERE id = ?", (aid,))
+        pruned += 1
+    return pruned
+
+
+def _backfill_secondary_embeddings(
+    *,
+    db: ProfileDatabase,
+    config_store: ConfigStore,
+    face_engine: FaceEngine,
+    profile: str,
+    preview_key: Optional[bytes],
+    progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+) -> tuple[Optional[str], int]:
+    """Compute missing secondary AI face embeddings (`arcface-r100` or `clip-vit-b32`) from saved crops."""
+    if not hasattr(face_engine, "active_secondary_model_info"):
+        return None, 0
+    aux_mid, _ = face_engine.active_secondary_model_info()
+    if not aux_mid:
+        return None, 0
+
+    with db.read() as conn:
+        pending_obs = conn.execute(
+            """
+            SELECT id, crop_asset_rel
+            FROM face_observations
+            WHERE actress_id IS NOT NULL
+              AND crop_asset_rel IS NOT NULL
+              AND (aux_embedding IS NULL OR aux_model_id IS NULL OR aux_model_id != ?)
+            ORDER BY id
+            """,
+            (aux_mid,),
+        ).fetchall()
+        pending_refs = conn.execute(
+            """
+            SELECT id, reference_asset_rel
+            FROM actresses
+            WHERE reference_asset_rel IS NOT NULL
+              AND (aux_reference_embedding IS NULL OR aux_reference_model_id IS NULL OR aux_reference_model_id != ?)
+            ORDER BY id
+            """,
+            (aux_mid,),
+        ).fetchall()
+
+    total_todo = len(pending_obs) + len(pending_refs)
+    if total_todo == 0:
+        return aux_mid, 0
+
+    updated = 0
+    batch_size = 100
+    for start in range(0, len(pending_obs), batch_size):
+        chunk = pending_obs[start : start + batch_size]
+        updates: list[tuple[bytes, str, int]] = []
+        for r in chunk:
+            rel = str(r["crop_asset_rel"])
+            p = Path(rel)
+            name = p.name[:-len(".fkenc")] if p.suffix == ".fkenc" else p.name
+            bgr = _load_bgr_from_profile_or_abs(config_store, profile, preview_key, rel, aad_hint=f"crop:{name}")
+            if bgr is None:
+                continue
+            vec, mid = face_engine.embed_secondary(bgr)
+            if vec is not None and mid == aux_mid:
+                updates.append((_emb_to_bytes(vec), mid, int(r["id"])))
+        if updates:
+            with db.tx() as conn:
+                conn.executemany(
+                    "UPDATE face_observations SET aux_embedding = ?, aux_model_id = ? WHERE id = ?",
+                    updates,
+                )
+            updated += len(updates)
+        if progress_cb:
+            frac = 0.02 + 0.18 * (min(total_todo, start + len(chunk)) / float(max(1, total_todo)))
+            progress_cb(f"Computing secondary AI embeddings ({aux_mid})...", frac, {"aux_backfilled": updated})
+
+    if pending_refs:
+        ref_updates: list[tuple[bytes, str, int]] = []
+        for r in pending_refs:
+            rel = str(r["reference_asset_rel"])
+            p = Path(rel)
+            name = p.name[:-len(".fkenc")] if p.suffix == ".fkenc" else p.name
+            bgr = _load_bgr_from_profile_or_abs(config_store, profile, preview_key, rel, aad_hint=f"crop:{name}")
+            if bgr is None:
+                continue
+            vec, mid = face_engine.embed_secondary(bgr)
+            if vec is not None and mid == aux_mid:
+                ref_updates.append((_emb_to_bytes(vec), mid, int(r["id"])))
+        if ref_updates:
+            with db.tx() as conn:
+                conn.executemany(
+                    "UPDATE actresses SET aux_reference_embedding = ?, aux_reference_model_id = ? WHERE id = ?",
+                    ref_updates,
+                )
+            updated += len(ref_updates)
+
+    return aux_mid, updated
+
+
+def _is_clean_saved_obs(o: dict[str, Any]) -> bool:
+    """Return True when a saved face observation passes 0.30.1 SCRFD/YuNet detection, occlusion, sharpness, size & pose gates."""
+    det_kind = str(o.get("detector_kind") or "yunet")
+    min_det = 0.56 if det_kind.startswith("scrfd") else 0.76
+    if float(o.get("det_score") or 0.0) < min_det:
+        return False
+    occ = o.get("occlusion_score")
+    if occ is not None and float(occ) < 0.25:
+        return False
+    if float(o.get("sharpness") or 0.0) < 6.0:
+        return False
+    if abs(float(o.get("pose_yaw") or 0.0)) > 0.85 or abs(float(o.get("pose_pitch") or 0.0)) > 0.75:
+        return False
+    bbox_raw = o.get("bbox_json")
+    if bbox_raw:
+        try:
+            bb = json.loads(bbox_raw) if isinstance(bbox_raw, str) else bbox_raw
+            if isinstance(bb, list) and len(bb) >= 4 and min(float(bb[2]), float(bb[3])) < 36.0:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def _audit_and_separate_misgrouped_videos(conn: Any) -> dict[str, int]:
+    """0.24.0 Self-healing audit: separate misgrouped unlocked videos & co-stars BEFORE re-clustering.
+
+    Handles:
+    A) Within-video cross-costar decontamination on unlocked videos where old relaxed tracking merged
+       distinct faces from separate frames under one actress_id.
+    B) Unnamed, unfavorited, non-reference multi-video groups: decomposes all non-seed unlocked videos
+       back into individual per-video groups so previous false merges are rechecked cleanly from scratch.
+    C) Named, favorited, or reference-faced actresses: checks unlocked videos against a fixed ground-truth
+       anchor (reference face -> locked videos -> cover seed) and ejects mismatched videos into separate
+       unnamed groups so they can re-group with their real actress (while preserving manual locks).
+    D) Rebuilds `same_frame` exclusions for touched videos (preserving `manual_separation`).
+    """
+    now = time.time()
+    touched_videos: set[int] = set()
+    groups_split = 0
+    videos_rechecked = 0
+    named_ejected = 0
+    source_roots: set[str] = {
+        os.path.normcase(os.path.normpath(str(r["path"])))
+        for r in conn.execute("SELECT path FROM sources").fetchall()
+        if r["path"]
+    }
+
+    def _obs_q(o: dict[str, Any]) -> float:
+        src_w = 1.15 if o.get("source_kind") in ("thumbnail", "sheet_tile") else 1.0
+        fq = o.get("fiqa_quality")
+        if fq is not None and float(fq) > 0.0:
+            return float(fq) * src_w
+        return max(0.05, float(o.get("det_score") or 0.5)) * (1.0 + math.log1p(max(0.0, float(o.get("sharpness") or 0.0)))) * src_w
+
+    def _avg_fprob(obs_items: list[dict[str, Any]]) -> Optional[float]:
+        vals = [float(o["female_prob"]) for o in obs_items if o.get("female_prob") is not None]
+        return round(float(np.mean(vals)), 4) if vals else None
+
+    def _clone_manual_separations(from_aid: int, to_aid: int) -> None:
+        mrows = conn.execute(
+            "SELECT actress_a, actress_b, video_id, created_at FROM actress_exclusions WHERE reason = 'manual_separation' AND (actress_a = ? OR actress_b = ?)",
+            (from_aid, from_aid),
+        ).fetchall()
+        for mr in mrows:
+            other = int(mr["actress_b"]) if int(mr["actress_a"]) == from_aid else int(mr["actress_a"])
+            if other == to_aid:
+                continue
+            pa, pb = _canon_pair(to_aid, other)
+            conn.execute(
+                "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
+                (pa, pb, mr["video_id"], mr["created_at"]),
+            )
+
+    def _move_video_obs_to_new_actress(
+        vid: int,
+        from_aid: int,
+        obs_list: list[dict[str, Any]],
+        *,
+        clone_manual_seps: bool = True,
+    ) -> int:
+        clean_o = [o for o in obs_list if _is_clean_saved_obs(o)]
+        pick_pool = clean_o if clean_o else obs_list
+        best_o = max(pick_pool, key=_obs_q)
+        cur = conn.execute(
+            """
+            INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, female_prob, created_at, updated_at)
+            VALUES (NULL, 0, 0, ?, 'scan', 0, ?, ?, ?)
+            """,
+            (best_o.get("crop_asset_rel"), _avg_fprob(obs_list), now, now),
+        )
+        new_aid = int(cur.lastrowid)
+        if clone_manual_seps:
+            _clone_manual_separations(from_aid, new_aid)
+        conn.execute(
+            "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
+            (new_aid, vid, from_aid),
+        )
+        conn.execute(
+            "UPDATE videos SET primary_actress_id = ?, updated_at = ? WHERE id = ? AND COALESCE(primary_actress_locked, 0) = 0 AND primary_actress_id = ?",
+            (new_aid, now, vid, from_aid),
+        )
+        touched_videos.add(vid)
+        return new_aid
+
+    # --- Step A: Within-video cross-costar decontamination on unlocked videos ---
+    all_obs_rows = conn.execute(
+        """
+        SELECT fo.id, fo.video_id, fo.actress_id, fo.source_kind, fo.frame_key,
+               fo.embedding, fo.aux_embedding, fo.aux_model_id,
+               fo.emb_w600k, fo.emb_adaface, fo.fiqa_quality, fo.occlusion_score,
+               fo.female_prob, fo.detector_kind,
+               fo.det_score, fo.sharpness,
+               fo.pose_yaw, fo.pose_pitch, fo.bbox_json, fo.crop_asset_rel, fo.eligible_cross_video
+        FROM face_observations fo
+        JOIN videos v ON v.id = fo.video_id
+        WHERE fo.actress_id IS NOT NULL
+          AND fo.eligible_cross_video = 1
+          AND fo.source_kind != 'reference'
+          AND COALESCE(v.primary_actress_locked, 0) = 0
+        ORDER BY fo.video_id, fo.actress_id, fo.id
+        """
+    ).fetchall()
+
+    by_va: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for r in all_obs_rows:
+        d = dict(r)
+        d["emb_vec"] = _bytes_to_emb(d["embedding"])
+        d["embedding"] = d["emb_vec"]
+        d["aux_vec"] = _bytes_to_emb(d["aux_embedding"]) if d.get("aux_embedding") else None
+        d["aux_embedding"] = d["aux_vec"]
+        d["w600k"] = _bytes_to_emb(d["emb_w600k"]) if d.get("emb_w600k") else None
+        d["adaface"] = _bytes_to_emb(d["emb_adaface"]) if d.get("emb_adaface") else None
+        by_va[(int(d["video_id"]), int(d["actress_id"]))].append(d)
+
+    def _pair_512_veto(o: dict[str, Any], cluster: list[dict[str, Any]], sf_max: float) -> bool:
+        if o.get("adaface") is not None:
+            dom_ada = [dm["adaface"] for dm in cluster if dm.get("adaface") is not None]
+            if dom_ada and max(float(np.dot(o["adaface"], av)) for av in dom_ada) < 0.22 and sf_max < 0.72:
+                return True
+        if o.get("w600k") is not None:
+            dom_w = [dm["w600k"] for dm in cluster if dm.get("w600k") is not None]
+            if dom_w and max(float(np.dot(o["w600k"], wv)) for wv in dom_w) < 0.24 and sf_max < 0.72:
+                return True
+        mid = o.get("aux_model_id")
+        if _is_metric_512_model(mid) and o.get("aux_vec") is not None:
+            dom_arcs = [dm["aux_vec"] for dm in cluster if dm.get("aux_model_id") == mid and dm.get("aux_vec") is not None]
+            if dom_arcs and max(float(np.dot(o["aux_vec"], av)) for av in dom_arcs) < _metric_512_veto_floor(mid) and sf_max < 0.68:
+                return True
+        return False
+
+    def _pair_512_match(o: dict[str, Any], cluster: list[dict[str, Any]]) -> bool:
+        if o.get("adaface") is not None:
+            dom_ada = [dm["adaface"] for dm in cluster if dm.get("adaface") is not None]
+            if dom_ada and max(float(np.dot(o["adaface"], av)) for av in dom_ada) >= 0.50:
+                return True
+        if o.get("w600k") is not None:
+            dom_w = [dm["w600k"] for dm in cluster if dm.get("w600k") is not None]
+            if dom_w and max(float(np.dot(o["w600k"], wv)) for wv in dom_w) >= 0.48:
+                return True
+        return False
+
+    def _is_unsuffixed_legacy_fk(fk: Optional[str]) -> bool:
+        if not fk:
+            return False
+        return (":sheet:legacy_win_" in fk) and (":f" not in fk.split(":sheet:legacy_win_", 1)[1])
+
+    for (vid, aid), va_obs in by_va.items():
+        if len(va_obs) < 2:
+            continue
+        clean_va = [o for o in va_obs if _is_clean_saved_obs(o)]
+        seed_pool = clean_va if clean_va else va_obs
+        seed_obs = max(seed_pool, key=_obs_q)
+        dom_cluster = [seed_obs]
+        for o in sorted(va_obs, key=_obs_q, reverse=True):
+            if o["id"] == seed_obs["id"]:
+                continue
+            fk_o = o.get("frame_key")
+            # Same-frame co-star in a real frame (not unsuffixed legacy window) cannot be same person as dom_cluster
+            if fk_o and not _is_unsuffixed_legacy_fk(fk_o) and any(dm.get("frame_key") == fk_o for dm in dom_cluster):
+                continue
+            sim_dom = max(float(np.dot(o["emb_vec"], dm["emb_vec"])) for dm in dom_cluster)
+            arc_veto = _pair_512_veto(o, dom_cluster, sim_dom)
+            if (sim_dom >= 0.35 or _pair_512_match(o, dom_cluster)) and not arc_veto:
+                dom_cluster.append(o)
+        dom_ids = {o["id"] for o in dom_cluster}
+        dom_frames = {o.get("frame_key") for o in dom_cluster if o.get("frame_key") and not _is_unsuffixed_legacy_fk(o.get("frame_key"))}
+
+        incoherent = [
+            o for o in va_obs
+            if o["id"] not in dom_ids
+        ]
+        # Separate same-frame co-stars vs genuine incoherent tracks (same-frame co-stars also get split out!)
+        if not incoherent:
+            continue
+
+        same_frame_costars = [o for o in incoherent if o.get("frame_key") in dom_frames]
+        other_incoherent = [o for o in incoherent if o.get("frame_key") not in dom_frames]
+        to_eject: list[dict[str, Any]] = []
+        if same_frame_costars:
+            to_eject.extend(same_frame_costars)
+        if other_incoherent:
+            max_sim_inc = max(
+                max(float(np.dot(o["emb_vec"], dm["emb_vec"])) for dm in dom_cluster)
+                for o in other_incoherent
+            )
+            has_arc_veto = any(_pair_512_veto(o, dom_cluster, max_sim_inc) for o in other_incoherent)
+            if len(other_incoherent) >= 2 or max_sim_inc < 0.20 or has_arc_veto:
+                to_eject.extend(other_incoherent)
+        if not to_eject:
+            continue
+
+        best_inc = max(to_eject, key=_obs_q)
+        cur = conn.execute(
+            """
+            INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, female_prob, created_at, updated_at)
+            VALUES (NULL, 0, 0, ?, 'scan', 0, ?, ?, ?)
+            """,
+            (best_inc.get("crop_asset_rel"), _avg_fprob(to_eject), now, now),
+        )
+        new_inc_aid = int(cur.lastrowid)
+        inc_ids = [(new_inc_aid, int(o["id"])) for o in to_eject]
+        conn.executemany("UPDATE face_observations SET actress_id = ? WHERE id = ?", inc_ids)
+        touched_videos.add(vid)
+        groups_split += 1
+
+    # --- Fetch current actress states and bulk-load ALL observations once after Step A (no N+1 query!) ---
+    actress_rows = conn.execute("SELECT * FROM actresses ORDER BY id").fetchall()
+    bulk_obs_rows = conn.execute(
+        """
+        SELECT fo.id, fo.video_id, fo.actress_id, fo.embedding, fo.aux_embedding, fo.aux_model_id,
+               fo.emb_w600k, fo.emb_adaface, fo.fiqa_quality, fo.occlusion_score,
+               fo.female_prob, fo.detector_kind,
+               fo.det_score, fo.sharpness, fo.pose_yaw, fo.pose_pitch, fo.bbox_json,
+               fo.source_kind, fo.crop_asset_rel,
+               v.thumbnail_rel, v.path AS video_path, v.filename AS video_filename,
+               COALESCE(v.primary_actress_locked, 0) AS is_locked
+        FROM face_observations fo
+        JOIN videos v ON v.id = fo.video_id
+        WHERE fo.actress_id IS NOT NULL AND fo.eligible_cross_video = 1 AND fo.source_kind != 'reference'
+        ORDER BY fo.actress_id, fo.video_id, fo.id
+        """
+    ).fetchall()
+    bulk_obs_by_aid: dict[int, list[Any]] = defaultdict(list)
+    for br in bulk_obs_rows:
+        bulk_obs_by_aid[int(br["actress_id"])].append(br)
+    bulk_aliases_by_aid: dict[int, list[str]] = defaultdict(list)
+    for alr in conn.execute("SELECT actress_id, alias FROM actress_aliases").fetchall():
+        if alr["alias"]:
+            bulk_aliases_by_aid[int(alr["actress_id"])].append(str(alr["alias"]))
+
+    for ar in actress_rows:
+        aid = int(ar["id"])
+        is_protected_identity = bool(ar["is_named"] or ar["is_favorite"] or ar["reference_embedding"])
+
+        rows = bulk_obs_by_aid.get(aid, [])
+        if not rows:
+            continue
+
+        named_terms: list[str] = []
+        if ar["is_named"]:
+            if ar["name"]:
+                named_terms.append(str(ar["name"]))
+            named_terms.extend(bulk_aliases_by_aid.get(aid, ()))
+
+        by_video: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        video_meta: dict[int, tuple[str, str]] = {}
+        locked_videos: set[int] = set()
+        for r in rows:
+            vid = int(r["video_id"])
+            if int(r["is_locked"] or 0) == 1:
+                locked_videos.add(vid)
+            if vid not in video_meta:
+                vp = str(r["video_path"] or "")
+                vfn = str(r["video_filename"] or Path(vp).name)
+                video_meta[vid] = (os.path.normcase(str(Path(vp).parent)) if vp else "", vfn)
+            d = dict(r)
+            d["emb_vec"] = _bytes_to_emb(d["embedding"])
+            d["embedding"] = d["emb_vec"]
+            d["aux_vec"] = _bytes_to_emb(d["aux_embedding"]) if d.get("aux_embedding") else None
+            d["aux_embedding"] = d["aux_vec"]
+            d["w600k"] = _bytes_to_emb(d["emb_w600k"]) if d.get("emb_w600k") else None
+            d["adaface"] = _bytes_to_emb(d["emb_adaface"]) if d.get("emb_adaface") else None
+            by_video[vid].append(d)
+
+        unlocked_vids = sorted(v for v in by_video.keys() if v not in locked_videos)
+        if not unlocked_vids:
+            continue
+
+        cover_rel = ar["cover_asset_rel"]
+
+        def _find_cover_video(vids_map: dict[int, list[dict[str, Any]]]) -> Optional[int]:
+            if not cover_rel:
+                return None
+            for v_id, ovs in vids_map.items():
+                if any(o.get("crop_asset_rel") == cover_rel or o.get("thumbnail_rel") == cover_rel for o in ovs):
+                    return v_id
+            m_cv = re.search(r"crop_v(\d+)_", str(cover_rel))
+            if m_cv:
+                cand_vid = int(m_cv.group(1))
+                if cand_vid in vids_map:
+                    return cand_vid
+            return None
+
+        # --- Step B: Unnamed, unfavorited, non-reference multi-video groups ---
+        # Vectorized A @ A.T purity check (includes SFace, W600K, AdaFace, ArcFace-R100, and CLIP veto).
+        # Ejects ONLY outlier videos outside `kept_vid`'s coherent component instead of shattering pure groups!
+        if not is_protected_identity:
+            if len(unlocked_vids) < 2 and not (locked_videos and unlocked_vids):
+                continue
+
+            all_vids_b = sorted(by_video.keys())
+            nv = len(all_vids_b)
+            kept_vid: Optional[int] = None
+            to_separate: list[int] = []
+            if nv >= 2:
+                def _vid_anchor(ovs: list[dict[str, Any]], key: str) -> Optional[np.ndarray]:
+                    vecs = [o[key] for o in ovs if o.get(key) is not None]
+                    if not vecs:
+                        return None
+                    return _l2_normalize(np.mean(np.stack(vecs, axis=0), axis=0))
+
+                def _vid_aux_anchor(ovs: list[dict[str, Any]], mid_want: str) -> Optional[np.ndarray]:
+                    vecs = [o["aux_vec"] for o in ovs if o.get("aux_vec") is not None and o.get("aux_model_id") == mid_want]
+                    if not vecs:
+                        return None
+                    return _l2_normalize(np.mean(np.stack(vecs, axis=0), axis=0))
+
+                sf_list = [_vid_anchor(by_video[v_id], "emb_vec") for v_id in all_vids_b]
+                sf_pos = [i for i, x in enumerate(sf_list) if x is not None]
+                sf_mat = np.zeros((nv, nv), dtype=np.float32)
+                if len(sf_pos) >= 2:
+                    S_sub = np.stack([sf_list[i] for i in sf_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+                    sf_mat[np.ix_(sf_pos, sf_pos)] = S_sub @ S_sub.T
+
+                veto_mat = np.zeros((nv, nv), dtype=bool)
+                ok_mat = sf_mat >= 0.50
+
+                for key_m, v_floor, m_floor, sf_ceil in (
+                    ("adaface", 0.22, 0.48, 0.72),
+                    ("w600k", 0.24, 0.48, 0.72),
+                ):
+                    m_list = [_vid_anchor(by_video[v_id], key_m) for v_id in all_vids_b]
+                    m_pos = [i for i, x in enumerate(m_list) if x is not None]
+                    if len(m_pos) >= 2:
+                        M_sub = np.stack([m_list[i] for i in m_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+                        sim_sub = M_sub @ M_sub.T
+                        idx_m = np.array(m_pos, dtype=np.int32)
+                        sf_sub = sf_mat[np.ix_(idx_m, idx_m)]
+                        veto_mat[np.ix_(idx_m, idx_m)] |= (sim_sub < v_floor) & (sf_sub < sf_ceil)
+                        ok_mat[np.ix_(idx_m, idx_m)] |= (sim_sub >= m_floor)
+
+                arc_list = [_vid_aux_anchor(by_video[v_id], "arcface-r100") for v_id in all_vids_b]
+                arc_pos = [i for i, x in enumerate(arc_list) if x is not None]
+                if len(arc_pos) >= 2:
+                    A_sub = np.stack([arc_list[i] for i in arc_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+                    sim_arc = A_sub @ A_sub.T
+                    idx_ar = np.array(arc_pos, dtype=np.int32)
+                    sf_sub = sf_mat[np.ix_(idx_ar, idx_ar)]
+                    veto_mat[np.ix_(idx_ar, idx_ar)] |= (sim_arc < 0.28) & (sf_sub < 0.68)
+                    ok_mat[np.ix_(idx_ar, idx_ar)] |= (sim_arc >= 0.48)
+
+                clip_list = [_vid_aux_anchor(by_video[v_id], "clip-vit-b32") for v_id in all_vids_b]
+                clip_pos = [i for i, x in enumerate(clip_list) if x is not None]
+                if len(clip_pos) >= 2:
+                    C_sub = np.stack([clip_list[i] for i in clip_pos], axis=0).astype(np.float32)  # type: ignore[misc]
+                    sim_clip = C_sub @ C_sub.T
+                    idx_cl = np.array(clip_pos, dtype=np.int32)
+                    sf_sub = sf_mat[np.ix_(idx_cl, idx_cl)]
+                    veto_mat[np.ix_(idx_cl, idx_cl)] |= (sim_clip < 0.72) & (sf_sub < 0.65)
+
+                compat_mat = ok_mat & (~veto_mat)
+                np.fill_diagonal(compat_mat, True)
+                np.fill_diagonal(veto_mat, False)
+                if bool(np.all(compat_mat)):
+                    continue  # Completely pure group: zero split/merge churn!
+
+                if locked_videos:
+                    kept_vid = sorted(locked_videos)[0]
+                else:
+                    degrees = [int(np.sum(compat_mat[i])) for i in range(nv)]
+                    max_deg = max(degrees) if degrees else 0
+                    kept_vid = _find_cover_video(by_video)
+                    # If cover points to a lone outlier while a multi-video compatible core exists, anchor on the core!
+                    if kept_vid is None or (degrees[all_vids_b.index(kept_vid)] == 1 and max_deg >= 2):
+                        kept_idx_best = max(
+                            range(nv),
+                            key=lambda i: (degrees[i], sum(_obs_q(o) for o in by_video[all_vids_b[i]])),
+                        )
+                        kept_vid = all_vids_b[kept_idx_best]
+                kept_idx = all_vids_b.index(kept_vid)
+                # Keep unlocked videos directly compatible with kept_vid (and not vetoed); eject only outliers!
+                to_separate = [
+                    all_vids_b[j]
+                    for j in range(nv)
+                    if all_vids_b[j] not in locked_videos
+                    and all_vids_b[j] != kept_vid
+                    and not bool(compat_mat[kept_idx, j])
+                ]
+            else:
+                continue
+
+            if not to_separate:
+                continue
+
+            if kept_vid is not None and not ar["cover_locked"]:
+                k_obs = by_video[kept_vid]
+                k_clean = [o for o in k_obs if _is_clean_saved_obs(o)] or k_obs
+                best_k = max(k_clean, key=_obs_q)
+                if best_k.get("crop_asset_rel"):
+                    conn.execute(
+                        "UPDATE actresses SET cover_asset_rel = ?, updated_at = ? WHERE id = ?",
+                        (best_k["crop_asset_rel"], now, aid),
+                    )
+
+            for sep_vid in to_separate:
+                _move_video_obs_to_new_actress(sep_vid, aid, by_video[sep_vid], clone_manual_seps=True)
+                groups_split += 1
+                videos_rechecked += 1
+            if kept_vid is not None:
+                touched_videos.add(kept_vid)
+                videos_rechecked += 1
+            continue
+
+        # --- Step C: Named, favorited, or reference-faced actresses ---
+        # Build a FIXED ground-truth anchor (reference face -> locked videos -> cover seed) and eject
+        # any unlocked outlier videos into fresh unnamed groups for clean re-grouping.
+        vid_vecs: dict[int, np.ndarray] = {}
+        vid_ancs: dict[int, np.ndarray] = {}
+        vid_arc_vecs: dict[int, Optional[np.ndarray]] = {}
+        vid_arc_ancs: dict[int, Optional[np.ndarray]] = {}
+        vid_arc_mids: dict[int, Optional[str]] = {}
+        vid_clip_vecs: dict[int, Optional[np.ndarray]] = {}
+        vid_clip_ancs: dict[int, Optional[np.ndarray]] = {}
+
+        ar_keys = set(ar.keys()) if hasattr(ar, "keys") else set()
+        ref_ada_blob = ar["ref_emb_adaface"] if "ref_emb_adaface" in ar_keys else None
+        ref_w600k_blob = ar["ref_emb_w600k"] if "ref_emb_w600k" in ar_keys else None
+        aux_ref_mid = ar["aux_reference_model_id"] if "aux_reference_model_id" in ar_keys else None
+        aux_ref_blob = ar["aux_reference_embedding"] if "aux_reference_embedding" in ar_keys else None
+
+        # Choose the highest-accuracy 512-D metric backbone consistently available across this actress's videos
+        chosen_metric_mid: Optional[str] = None
+        if all(all(o.get("adaface") is not None for o in (([x for x in obs_v if _is_clean_saved_obs(x)] or obs_v))) for obs_v in by_video.values()):
+            chosen_metric_mid = "adaface-ir101"
+        elif all(all(o.get("w600k") is not None for o in (([x for x in obs_v if _is_clean_saved_obs(x)] or obs_v))) for obs_v in by_video.values()):
+            chosen_metric_mid = "arcface-w600k"
+        elif all(all(o.get("aux_model_id") == "arcface-r100" and o["aux_vec"] is not None for o in (([x for x in obs_v if _is_clean_saved_obs(x)] or obs_v))) for obs_v in by_video.values()):
+            chosen_metric_mid = "arcface-r100"
+
+        for vid, obs_v in by_video.items():
+            clean_v = [o for o in obs_v if _is_clean_saved_obs(o)]
+            used_v = clean_v if clean_v else obs_v
+            embs_v = np.stack([o["emb_vec"] for o in used_v], axis=0).astype(np.float32)
+            qs_v = np.array([_obs_q(o) for o in used_v], dtype=np.float32)
+            w_v = qs_v / (float(np.sum(qs_v)) + 1e-8)
+            vid_vecs[vid] = embs_v
+            vid_ancs[vid] = _l2_normalize(np.sum(embs_v * w_v[:, None], axis=0))
+
+            m_vecs_v: Optional[list[np.ndarray]] = None
+            if chosen_metric_mid == "adaface-ir101" and all(o.get("adaface") is not None for o in used_v):
+                m_vecs_v = [o["adaface"] for o in used_v]
+            elif chosen_metric_mid == "arcface-w600k" and all(o.get("w600k") is not None for o in used_v):
+                m_vecs_v = [o["w600k"] for o in used_v]
+            elif chosen_metric_mid == "arcface-r100" and all(o.get("aux_model_id") == "arcface-r100" and o["aux_vec"] is not None for o in used_v):
+                m_vecs_v = [o["aux_vec"] for o in used_v]
+            if m_vecs_v is not None:
+                a_v = np.stack(m_vecs_v, axis=0).astype(np.float32)
+                vid_arc_vecs[vid] = a_v
+                vid_arc_ancs[vid] = _l2_normalize(np.sum(a_v * w_v[:, None], axis=0))
+                vid_arc_mids[vid] = chosen_metric_mid
+            else:
+                vid_arc_vecs[vid] = None
+                vid_arc_ancs[vid] = None
+                vid_arc_mids[vid] = None
+
+            if all(o.get("aux_model_id") == "clip-vit-b32" and o["aux_vec"] is not None for o in used_v):
+                c_v = np.stack([o["aux_vec"] for o in used_v if o["aux_vec"] is not None], axis=0).astype(np.float32)
+                vid_clip_vecs[vid] = c_v
+                vid_clip_ancs[vid] = _l2_normalize(np.sum(c_v * w_v[:, None], axis=0))
+            else:
+                vid_clip_vecs[vid] = None
+                vid_clip_ancs[vid] = None
+
+        gt_embs_list: list[np.ndarray] = []
+        gt_ancs_list: list[np.ndarray] = []
+        gt_arc_vecs_list: list[np.ndarray] = []
+        gt_arc_ancs_list: list[np.ndarray] = []
+        gt_clip_vecs_list: list[np.ndarray] = []
+        gt_clip_ancs_list: list[np.ndarray] = []
+        seed_vid: Optional[int] = None
+
+        if ar["reference_embedding"]:
+            ref_v = _bytes_to_emb(ar["reference_embedding"])
+            gt_embs_list.append(ref_v[None, :])
+            gt_ancs_list.append(ref_v)
+            if chosen_metric_mid == "adaface-ir101" and ref_ada_blob:
+                aref_v = _bytes_to_emb(ref_ada_blob)
+                gt_arc_vecs_list.append(aref_v[None, :])
+                gt_arc_ancs_list.append(aref_v)
+            elif chosen_metric_mid == "arcface-w600k" and ref_w600k_blob:
+                aref_v = _bytes_to_emb(ref_w600k_blob)
+                gt_arc_vecs_list.append(aref_v[None, :])
+                gt_arc_ancs_list.append(aref_v)
+            elif aux_ref_blob and aux_ref_mid and aux_ref_mid == chosen_metric_mid and _is_metric_512_model(aux_ref_mid):
+                aref_v = _bytes_to_emb(aux_ref_blob)
+                gt_arc_vecs_list.append(aref_v[None, :])
+                gt_arc_ancs_list.append(aref_v)
+            elif aux_ref_blob and aux_ref_mid == "clip-vit-b32":
+                cref_v = _bytes_to_emb(aux_ref_blob)
+                gt_clip_vecs_list.append(cref_v[None, :])
+                gt_clip_ancs_list.append(cref_v)
+
+        if locked_videos:
+            for lvid in sorted(locked_videos):
+                gt_embs_list.append(vid_vecs[lvid])
+                gt_ancs_list.append(vid_ancs[lvid])
+                if vid_arc_ancs[lvid] is not None and vid_arc_vecs[lvid] is not None:
+                    gt_arc_vecs_list.append(vid_arc_vecs[lvid])  # type: ignore[arg-type]
+                    gt_arc_ancs_list.append(vid_arc_ancs[lvid])  # type: ignore[arg-type]
+                if vid_clip_ancs[lvid] is not None and vid_clip_vecs[lvid] is not None:
+                    gt_clip_vecs_list.append(vid_clip_vecs[lvid])  # type: ignore[arg-type]
+                    gt_clip_ancs_list.append(vid_clip_ancs[lvid])  # type: ignore[arg-type]
+        elif not ar["reference_embedding"]:
+            # Neither reference face nor locked video -> preserve one anchor seed (cover video first, else highest strict-cohesion video)
+            seed_vid = _find_cover_video(by_video)
+            if seed_vid is None:
+                vids_all = sorted(by_video.keys())
+                best_key = (-1, -1.0, -1.0)
+                for va in vids_all:
+                    deg = 0
+                    ssum = 0.0
+                    for vb in vids_all:
+                        if va == vb:
+                            continue
+                        as_ab = float(np.dot(vid_ancs[va], vid_ancs[vb]))
+                        ms_ab = float(np.max(vid_vecs[va] @ vid_vecs[vb].T))
+                        if as_ab >= 0.54 and ms_ab >= 0.58:
+                            deg += 1
+                            ssum += as_ab
+                    k = (deg, ssum, sum(_obs_q(o) for o in by_video[va]))
+                    if k > best_key:
+                        best_key = k
+                        seed_vid = va
+            if seed_vid is not None:
+                gt_embs_list.append(vid_vecs[seed_vid])
+                gt_ancs_list.append(vid_ancs[seed_vid])
+                if vid_arc_ancs[seed_vid] is not None and vid_arc_vecs[seed_vid] is not None:
+                    gt_arc_vecs_list.append(vid_arc_vecs[seed_vid])  # type: ignore[arg-type]
+                    gt_arc_ancs_list.append(vid_arc_ancs[seed_vid])  # type: ignore[arg-type]
+                if vid_clip_ancs[seed_vid] is not None and vid_clip_vecs[seed_vid] is not None:
+                    gt_clip_vecs_list.append(vid_clip_vecs[seed_vid])  # type: ignore[arg-type]
+                    gt_clip_ancs_list.append(vid_clip_ancs[seed_vid])  # type: ignore[arg-type]
+
+        if not gt_ancs_list:
+            continue
+
+        gt_anc = _l2_normalize(np.mean(np.stack(gt_ancs_list, axis=0), axis=0))
+        gt_embs = np.concatenate(gt_embs_list, axis=0)
+        gt_arc_anc = _l2_normalize(np.mean(np.stack(gt_arc_ancs_list, axis=0), axis=0)) if gt_arc_ancs_list else None
+        gt_arc_embs = np.concatenate(gt_arc_vecs_list, axis=0) if gt_arc_vecs_list else None
+        gt_clip_anc = _l2_normalize(np.mean(np.stack(gt_clip_ancs_list, axis=0), axis=0)) if gt_clip_ancs_list else None
+        gt_clip_embs = np.concatenate(gt_clip_vecs_list, axis=0) if gt_clip_vecs_list else None
+
+        gt_vids_set: set[int] = set(locked_videos)
+        if seed_vid is not None:
+            gt_vids_set.add(seed_vid)
+        gt_ancestors: set[str] = set()
+        gt_folder_labels: set[str] = set()
+        gt_slots: set[str] = set()
+        gt_norm_texts: list[str] = []
+        for gv_id in gt_vids_set:
+            if gv_id in video_meta:
+                gdir, gfn = video_meta[gv_id]
+                gsig = extract_filename_sequence_signature(gdir, gfn, source_roots=source_roots)
+                for ap, lbl in gsig["folder_ancestors"]:
+                    gt_ancestors.add(ap)
+                    gt_folder_labels.add(lbl)
+                gt_slots.update(gsig["pattern_slots"])
+                if gsig["normalized_full"]:
+                    gt_norm_texts.append(gsig["normalized_full"])
+
+        for vid in unlocked_vids:
+            if seed_vid is not None and vid == seed_vid:
+                continue
+            anc_s = float(np.dot(gt_anc, vid_ancs[vid]))
+            mx_s = float(np.max(gt_embs @ vid_vecs[vid].T))
+
+            arc_veto = False
+            arc_match = False
+            if gt_arc_anc is not None and gt_arc_embs is not None and vid_arc_ancs[vid] is not None and vid_arc_vecs[vid] is not None:
+                a_anc = float(np.dot(gt_arc_anc, vid_arc_ancs[vid]))  # type: ignore[arg-type]
+                a_mx = float(np.max(gt_arc_embs @ vid_arc_vecs[vid].T))  # type: ignore[operator]
+                veto_fl = _metric_512_veto_floor(chosen_metric_mid)
+                sf_ceil = 0.72 if chosen_metric_mid in ("adaface-ir101", "arcface-w600k") else 0.68
+                if a_anc < veto_fl and a_mx < (veto_fl + 0.08) and mx_s < sf_ceil:
+                    arc_veto = True
+                elif (a_anc >= 0.42 and a_mx >= 0.48 and mx_s >= 0.38) or (a_anc >= 0.50 and a_mx >= 0.58):
+                    arc_match = True
+
+            clip_veto = False
+            if gt_clip_anc is not None and gt_clip_embs is not None and vid_clip_ancs[vid] is not None and vid_clip_vecs[vid] is not None:
+                c_anc = float(np.dot(gt_clip_anc, vid_clip_ancs[vid]))  # type: ignore[arg-type]
+                c_mx = float(np.max(gt_clip_embs @ vid_clip_vecs[vid].T))  # type: ignore[operator]
+                if c_mx < 0.72 and c_anc < 0.68 and mx_s < 0.65:
+                    clip_veto = True
+
+            name_corroborated = False
+            folder_pattern_corroborated = False
+            if vid in video_meta:
+                ndir_v, nfn_v = video_meta[vid]
+                vsig = extract_filename_sequence_signature(ndir_v, nfn_v, source_roots=source_roots)
+                eff_c_mx = mx_s
+                eff_c_anc = anc_s
+                if (not arc_veto) and (not clip_veto) and gt_arc_anc is not None and gt_arc_embs is not None and vid_arc_ancs[vid] is not None and vid_arc_vecs[vid] is not None:
+                    boost_c = 0.05 if chosen_metric_mid == "adaface-ir101" else (0.04 if chosen_metric_mid == "arcface-w600k" else 0.0)
+                    if boost_c > 0.0:
+                        eff_c_anc = max(eff_c_anc, float(np.dot(gt_arc_anc, vid_arc_ancs[vid])) + boost_c)  # type: ignore[arg-type]
+                        eff_c_mx = max(eff_c_mx, float(np.max(gt_arc_embs @ vid_arc_vecs[vid].T)) + boost_c)  # type: ignore[operator]
+                if named_terms and eff_c_mx >= NAME_MATCH_MAX_MIN and eff_c_anc >= NAME_MATCH_ANCHOR_MIN:
+                    if any(_name_matches_text(nm, vsig["normalized_full"]) for nm in named_terms):
+                        name_corroborated = True
+                if eff_c_mx >= FOLDER_COHERENT_MAX_MIN and eff_c_anc >= FOLDER_COHERENT_ANCHOR_MIN:
+                    v_ancs = {ap for ap, _lbl in vsig["folder_ancestors"]}
+                    v_lbls = set(vsig["folder_labels"])
+                    v_slots = set(vsig["pattern_slots"])
+                    if (
+                        (gt_ancestors and (v_ancs & gt_ancestors))
+                        or (gt_slots and (v_slots & gt_slots))
+                        or (gt_folder_labels and any(_name_matches_text(lbl, vsig["normalized_full"]) for lbl in gt_folder_labels))
+                        or (v_lbls and any(_name_matches_text(lbl, gt_txt) for lbl in v_lbls for gt_txt in gt_norm_texts))
+                    ):
+                        folder_pattern_corroborated = True
+
+            passes_strict = (
+                not arc_veto
+                and not clip_veto
+                and (
+                    (anc_s >= 0.52 and mx_s >= 0.56)
+                    or (mx_s >= 0.62 and anc_s >= 0.46)
+                    or arc_match
+                    or name_corroborated
+                    or folder_pattern_corroborated
+                )
+            )
+            if not passes_strict:
+                # Never clone a named/favorited actress's manual_separation onto an ejected outlier!
+                _move_video_obs_to_new_actress(vid, aid, by_video[vid], clone_manual_seps=False)
+                groups_split += 1
+                videos_rechecked += 1
+                named_ejected += 1
+
+    # --- Step D: Rebuild exact same_frame exclusions for touched videos (preserving manual_separation) ---
+    for vid in sorted(touched_videos):
+        f_rows = conn.execute(
+            "SELECT frame_key, actress_id FROM face_observations WHERE video_id = ? AND frame_key IS NOT NULL AND actress_id IS NOT NULL",
+            (vid,),
+        ).fetchall()
+        if not f_rows:
+            continue
+        conn.execute(
+            "DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?",
+            (vid,),
+        )
+        by_frame: dict[str, set[int]] = defaultdict(set)
+        for fr in f_rows:
+            fk = str(fr["frame_key"])
+            if _is_unsuffixed_legacy_fk(fk):
+                continue
+            by_frame[fk].add(int(fr["actress_id"]))
+        for aids_set in by_frame.values():
+            if len(aids_set) >= 2:
+                lst = sorted(aids_set)
+                for i in range(len(lst)):
+                    for j in range(i + 1, len(lst)):
+                        pa, pb = _canon_pair(lst[i], lst[j])
+                        conn.execute(
+                            "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'same_frame', ?, ?)",
+                            (pa, pb, vid, now),
+                        )
+
+    return {
+        "groups_split": groups_split,
+        "videos_rechecked": videos_rechecked,
+        "named_ejected": named_ejected,
+    }
+
+
+def _consolidate_per_video_saved_evidence(
+    conn: Any,
+    actress_by_id: dict[int, dict[str, Any]],
+    exclusions: set[tuple[int, int]],
+) -> int:
+    """Combine each video's face-scan observations + screenshot-sheet observations BEFORE cross-video comparison.
+
+    1) Re-evaluates unanchored `sheet_tile` observations (`eligible_cross_video=0`) against that video's
+       total core tracks using dual-model similarity; if a sheet face clearly belongs to a video track,
+       promotes it into that video's actress bundle so sheet + scan become one unified per-video profile.
+    2) Consolidates fragmented unnamed, non-excluded same-video actress tracks that match under
+       dual-model evidence across disjoint frames before comparing video profiles across the catalogue.
+    """
+    rows = conn.execute(
+        """
+        SELECT id, video_id, actress_id, source_kind, frame_key, embedding, aux_embedding, aux_model_id,
+               emb_w600k, emb_adaface, detector_kind, occlusion_score,
+               det_score, sharpness, eligible_cross_video
+        FROM face_observations
+        WHERE actress_id IS NOT NULL
+        ORDER BY video_id, id
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+
+    by_video: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    vids_per_actress: dict[int, set[int]] = defaultdict(set)
+    for r in rows:
+        d = dict(r)
+        d["embedding"] = _bytes_to_emb(d["embedding"])
+        d["aux_embedding"] = _bytes_to_emb(d["aux_embedding"]) if d.get("aux_embedding") else None
+        d["w600k"] = _bytes_to_emb(d["emb_w600k"]) if d.get("emb_w600k") else None
+        d["adaface"] = _bytes_to_emb(d["emb_adaface"]) if d.get("emb_adaface") else None
+        by_video[int(d["video_id"])].append(d)
+        vids_per_actress[int(d["actress_id"])].add(int(d["video_id"]))
+
+    promoted_sheets = 0
+    within_merges: list[tuple[int, int]] = []
+
+    for _vid, vobs in by_video.items():
+        # Group cross-video eligible core observations by actress inside this video
+        by_aid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        unanchored: list[dict[str, Any]] = []
+        for o in vobs:
+            if int(o["eligible_cross_video"]) == 1:
+                by_aid[int(o["actress_id"])].append(o)
+            elif o["source_kind"] == "sheet_tile":
+                unanchored.append(o)
+
+        if not by_aid:
+            continue
+
+        # A) Promote clear sheet matches into their in-video track's total dataset
+        for sobs in unanchored:
+            scores: list[tuple[float, float, int]] = []
+            for aid, members in by_aid.items():
+                if sobs.get("frame_key") and any(m.get("frame_key") == sobs["frame_key"] for m in members):
+                    continue
+                sim = max(_obs_dual_sim(sobs, m) for m in members)
+                cent = _l2_normalize(np.mean(np.stack([m["embedding"] for m in members], axis=0), axis=0))
+                cent_sim = float(np.dot(sobs["embedding"], cent))
+                if sobs.get("adaface") is not None and all(m.get("adaface") is not None for m in members):
+                    ac = _l2_normalize(np.mean(np.stack([m["adaface"] for m in members], axis=0), axis=0))
+                    cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(sobs["adaface"], ac)), "adaface-ir101")
+                elif sobs.get("w600k") is not None and all(m.get("w600k") is not None for m in members):
+                    wc = _l2_normalize(np.mean(np.stack([m["w600k"] for m in members], axis=0), axis=0))
+                    cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(sobs["w600k"], wc)), "arcface-w600k")
+                elif (
+                    _is_metric_512_model(sobs.get("aux_model_id"))
+                    and sobs.get("aux_embedding") is not None
+                    and all(m.get("aux_model_id") == sobs.get("aux_model_id") and m.get("aux_embedding") is not None for m in members)
+                ):
+                    ac = _l2_normalize(np.mean(np.stack([m["aux_embedding"] for m in members], axis=0), axis=0))
+                    cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(sobs["aux_embedding"], ac)), str(sobs["aux_model_id"]))
+                scores.append((sim, cent_sim, aid))
+            scores.sort(key=lambda x: x[0], reverse=True)
+            if scores and scores[0][0] >= 0.48 and scores[0][1] >= 0.43:
+                best_sim, _best_cent, best_aid = scores[0]
+                second_sim = scores[1][0] if len(scores) >= 2 else 0.0
+                lead = best_sim - second_sim
+                if (lead >= SHEET_ANCHOR_LEAD_MARGIN) or (len(scores) == 1 and best_sim >= 0.48):
+                    conn.execute(
+                        "UPDATE face_observations SET actress_id = ?, eligible_cross_video = 1, within_video_margin = ? WHERE id = ?",
+                        (best_aid, round(lead, 4), int(sobs["id"])),
+                    )
+                    sobs["actress_id"] = best_aid
+                    sobs["eligible_cross_video"] = 1
+                    by_aid[best_aid].append(sobs)
+                    promoted_sheets += 1
+
+        # B) Merge fragmented UNNAMED SINGLE-VIDEO same-video tracks that bridge via unified video + sheet pool
+        #    (Never merge multi-video or named actresses blindly inside one video's guest appearance!)
+        aids = sorted(by_aid.keys())
+        if len(aids) >= 2:
+            for i in range(len(aids)):
+                for j in range(i + 1, len(aids)):
+                    a_i, a_j = aids[i], aids[j]
+                    if _canon_pair(a_i, a_j) in exclusions:
+                        continue
+                    ar_i, ar_j = actress_by_id.get(a_i), actress_by_id.get(a_j)
+                    if not ar_i or not ar_j:
+                        continue
+                    if ar_i.get("is_named") or ar_j.get("is_named"):
+                        continue
+                    if len(vids_per_actress.get(a_i, ())) > 1 or len(vids_per_actress.get(a_j, ())) > 1:
+                        continue
+                    obs_i = by_aid[a_i]
+                    obs_j = by_aid[a_j]
+                    frames_i = {o["frame_key"] for o in obs_i if o.get("frame_key")}
+                    frames_j = {o["frame_key"] for o in obs_j if o.get("frame_key")}
+                    if frames_i & frames_j:
+                        continue
+                    ci = _l2_normalize(np.mean(np.stack([m["embedding"] for m in obs_i], axis=0), axis=0))
+                    cj = _l2_normalize(np.mean(np.stack([m["embedding"] for m in obs_j], axis=0), axis=0))
+                    cent_sim = float(np.dot(ci, cj))
+                    if all(m.get("adaface") is not None for m in obs_i) and all(m.get("adaface") is not None for m in obs_j):
+                        ai_c = _l2_normalize(np.mean(np.stack([m["adaface"] for m in obs_i], axis=0), axis=0))
+                        aj_c = _l2_normalize(np.mean(np.stack([m["adaface"] for m in obs_j], axis=0), axis=0))
+                        cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(ai_c, aj_c)), "adaface-ir101")
+                    elif all(m.get("w600k") is not None for m in obs_i) and all(m.get("w600k") is not None for m in obs_j):
+                        wi_c = _l2_normalize(np.mean(np.stack([m["w600k"] for m in obs_i], axis=0), axis=0))
+                        wj_c = _l2_normalize(np.mean(np.stack([m["w600k"] for m in obs_j], axis=0), axis=0))
+                        cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(wi_c, wj_c)), "arcface-w600k")
+                    elif (
+                        _is_metric_512_model(obs_i[0].get("aux_model_id"))
+                        and all(m.get("aux_model_id") == obs_i[0].get("aux_model_id") and m.get("aux_embedding") is not None for m in obs_i)
+                        and all(m.get("aux_model_id") == obs_i[0].get("aux_model_id") and m.get("aux_embedding") is not None for m in obs_j)
+                    ):
+                        ai_c = _l2_normalize(np.mean(np.stack([m["aux_embedding"] for m in obs_i], axis=0), axis=0))
+                        aj_c = _l2_normalize(np.mean(np.stack([m["aux_embedding"] for m in obs_j], axis=0), axis=0))
+                        cent_sim = _fuse_metric_512_sim(cent_sim, float(np.dot(ai_c, aj_c)), str(obs_i[0]["aux_model_id"]))
+                    best_sim = max(_obs_dual_sim(mi, mj) for mi in obs_i for mj in obs_j)
+                    if best_sim >= 0.50 and cent_sim >= 0.45:
+                        winner = a_j if (ar_j.get("is_named") and not ar_i.get("is_named")) else a_i
+                        loser = a_i if winner == a_j else a_j
+                        within_merges.append((winner, loser))
+
+    # Apply safe within-video merges sequentially with dynamic exclusion & named-identity propagation
+    parent: dict[int, int] = {}
+    excl_adj_c: dict[int, set[int]] = defaultdict(set)
+    for ea, eb in exclusions:
+        excl_adj_c[ea].add(eb)
+        excl_adj_c[eb].add(ea)
+    is_named_c: dict[int, bool] = {k: bool(v.get("is_named")) for k, v in actress_by_id.items()}
+
+    def _find(x: int) -> int:
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    merged_within = 0
+    for w, ab in within_merges:
+        rw, rab = _find(w), _find(ab)
+        if rw == rab:
+            continue
+        if rab in excl_adj_c.get(rw, ()):
+            continue
+        if is_named_c.get(rw, False) and is_named_c.get(rab, False):
+            continue
+        try:
+            res = merge_actress_records(conn, rw, rab, is_manual=False)
+            if res["merged"]:
+                parent[rab] = rw
+                is_named_c[rw] = bool(is_named_c.get(rw, False) or is_named_c.get(rab, False))
+                # Propagate absorbed node's exclusions to winner node
+                for nb in list(excl_adj_c.pop(rab, ())):
+                    rnb = _find(nb)
+                    if rnb != rw:
+                        excl_adj_c[rw].add(rnb)
+                        excl_adj_c[rnb].add(rw)
+                    excl_adj_c[nb].discard(rab)
+                merged_within += 1
+        except KeyError:
+            continue
+
+    return promoted_sheets + merged_within
+
+
+def _backfill_ensemble_embeddings(
+    *,
+    db: ProfileDatabase,
+    config_store: ConfigStore,
+    face_engine: FaceEngine,
+    profile: str,
+    preview_key: Optional[bytes],
+    progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Compute missing 512-D ensemble embeddings (W600K / AdaFace), FIQA occlusion, and age-free role prior
+    directly from saved face crops (100% offline-capable!).
+    """
+    if not bool(getattr(config_store.config.ai, "face_ensemble_enabled", True)):
+        return {"aux_model_id": None, "aux_backfilled": 0, "w600k_backfilled": 0, "adaface_backfilled": 0}
+    aux_mid, _ = face_engine.active_secondary_model_info() if hasattr(face_engine, "active_secondary_model_info") else (None, None)
+    if not hasattr(face_engine, "embed_ensemble_from_crop"):
+        a_id, cnt = _backfill_secondary_embeddings(
+            db=db, config_store=config_store, face_engine=face_engine,
+            profile=profile, preview_key=preview_key, progress_cb=progress_cb,
+        )
+        return {"aux_model_id": a_id, "aux_backfilled": cnt, "w600k_backfilled": 0, "adaface_backfilled": 0}
+
+    stack = face_engine.active_face_stack_info()
+    if not stack.get("ensemble_enabled", True):
+        return {"aux_model_id": None, "aux_backfilled": 0, "w600k_backfilled": 0, "adaface_backfilled": 0}
+    need_w = bool(stack.get("w600k_ready"))
+    need_a = bool(stack.get("adaface_ready"))
+    need_occ = bool(stack.get("occluder_ready"))
+    need_role = bool(stack.get("role_filter_ready"))
+    if not (need_w or need_a or need_occ or need_role):
+        a_id, cnt = _backfill_secondary_embeddings(
+            db=db, config_store=config_store, face_engine=face_engine,
+            profile=profile, preview_key=preview_key, progress_cb=progress_cb,
+        )
+        return {"aux_model_id": a_id, "aux_backfilled": cnt, "w600k_backfilled": 0, "adaface_backfilled": 0}
+
+    conds: list[str] = []
+    if need_w:
+        conds.append("emb_w600k IS NULL")
+    if need_a:
+        conds.append("emb_adaface IS NULL")
+    if need_occ:
+        conds.append("occlusion_score IS NULL")
+    if need_role:
+        conds.append("female_prob IS NULL")
+    if aux_mid:
+        conds.append("(aux_embedding IS NULL OR aux_model_id IS NULL OR aux_model_id != ?)")
+
+    params: list[Any] = [aux_mid] if aux_mid else []
+    with db.read() as conn:
+        pending_obs = conn.execute(
+            f"""
+            SELECT id, crop_asset_rel, det_score, sharpness, occlusion_score,
+                   emb_w600k IS NULL AS miss_w,
+                   emb_adaface IS NULL AS miss_a,
+                   occlusion_score IS NULL AS miss_occ,
+                   female_prob IS NULL AS miss_role
+            FROM face_observations
+            WHERE actress_id IS NOT NULL
+              AND crop_asset_rel IS NOT NULL
+              AND ({' OR '.join(conds)})
+            ORDER BY id
+            """,
+            params,
+        ).fetchall()
+
+        ref_conds: list[str] = []
+        if need_w:
+            ref_conds.append("ref_emb_w600k IS NULL")
+        if need_a:
+            ref_conds.append("ref_emb_adaface IS NULL")
+        if need_role:
+            ref_conds.append("female_prob IS NULL")
+        pending_refs = (
+            conn.execute(
+                f"""
+                SELECT id, reference_asset_rel,
+                       ref_emb_w600k IS NULL AS miss_w,
+                       ref_emb_adaface IS NULL AS miss_a,
+                       female_prob IS NULL AS miss_role
+                FROM actresses
+                WHERE reference_asset_rel IS NOT NULL AND ({' OR '.join(ref_conds)})
+                ORDER BY id
+                """
+            ).fetchall()
+            if ref_conds
+            else []
+        )
+
+    total_todo = len(pending_obs) + len(pending_refs)
+    if total_todo == 0:
+        return {"aux_model_id": aux_mid, "aux_backfilled": 0, "w600k_backfilled": 0, "adaface_backfilled": 0}
+
+    updated = 0
+    w_cnt = 0
+    a_cnt = 0
+    batch_size = 64
+    for start in range(0, len(pending_obs), batch_size):
+        if cancel_check and cancel_check():
+            break
+        chunk = pending_obs[start : start + batch_size]
+        updates: list[tuple[Any, ...]] = []
+        loaded_rows: list[Any] = []
+        loaded_bgrs: list[np.ndarray] = []
+        for r in chunk:
+            rel = str(r["crop_asset_rel"])
+            p = Path(rel)
+            name = p.name[:-len(".fkenc")] if p.suffix == ".fkenc" else p.name
+            bgr = _load_bgr_from_profile_or_abs(config_store, profile, preview_key, rel, aad_hint=f"crop:{name}")
+            if bgr is None:
+                continue
+            loaded_rows.append(r)
+            loaded_bgrs.append(bgr)
+
+        ens_results: Optional[list[dict[str, Any]]] = None
+        if loaded_bgrs and hasattr(face_engine, "embed_ensemble_batch"):
+            try:
+                ens_results = face_engine.embed_ensemble_batch(
+                    loaded_bgrs,
+                    det_scores=[float(r["det_score"] or 0.85) for r in loaded_rows],
+                    sharpnesses=[float(r["sharpness"] or 40.0) for r in loaded_rows],
+                    need_w600k=[need_w and bool(r["miss_w"]) for r in loaded_rows],
+                    need_adaface=[need_a and bool(r["miss_a"]) for r in loaded_rows],
+                    need_occlusion=[need_occ and bool(r["miss_occ"]) for r in loaded_rows],
+                    need_role=[need_role and bool(r["miss_role"]) for r in loaded_rows],
+                    existing_occlusions=[float(r["occlusion_score"]) if r["occlusion_score"] is not None else None for r in loaded_rows],
+                )
+            except (TypeError, AttributeError):
+                ens_results = None
+
+        if ens_results is None:
+            ens_results = []
+            for r, bgr in zip(loaded_rows, loaded_bgrs):
+                existing_occ = float(r["occlusion_score"]) if r["occlusion_score"] is not None else None
+                try:
+                    ens = face_engine.embed_ensemble_from_crop(
+                        bgr,
+                        det_score=float(r["det_score"] or 0.85),
+                        sharpness=float(r["sharpness"] or 40.0),
+                        need_w600k=need_w and bool(r["miss_w"]),
+                        need_adaface=need_a and bool(r["miss_a"]),
+                        need_occlusion=need_occ and bool(r["miss_occ"]),
+                        need_role=need_role and bool(r["miss_role"]),
+                        existing_occlusion=existing_occ,
+                    )
+                except TypeError:
+                    ens = face_engine.embed_ensemble_from_crop(
+                        bgr,
+                        det_score=float(r["det_score"] or 0.85),
+                        sharpness=float(r["sharpness"] or 40.0),
+                        need_w600k=need_w and bool(r["miss_w"]),
+                        need_adaface=need_a and bool(r["miss_a"]),
+                        need_occlusion=need_occ and bool(r["miss_occ"]),
+                        need_role=need_role and bool(r["miss_role"]),
+                    )
+                ens_results.append(ens)
+
+        for r, ens in zip(loaded_rows, ens_results):
+            w_blob = _emb_to_bytes(ens["w600k"]) if ens.get("w600k") is not None else None
+            a_blob = _emb_to_bytes(ens["adaface"]) if ens.get("adaface") is not None else None
+            aux_blob = _emb_to_bytes(ens["aux_embedding"]) if ens.get("aux_embedding") is not None else None
+            if w_blob is not None:
+                w_cnt += 1
+            if a_blob is not None:
+                a_cnt += 1
+            updates.append(
+                (
+                    w_blob,
+                    a_blob,
+                    ens.get("fiqa_quality"),
+                    ens.get("occlusion_score"),
+                    ens.get("female_prob"),
+                    aux_blob,
+                    ens.get("aux_model_id"),
+                    int(r["id"]),
+                )
+            )
+        if updates:
+            with db.tx() as conn:
+                conn.executemany(
+                    """
+                    UPDATE face_observations
+                    SET emb_w600k = COALESCE(?, emb_w600k),
+                        emb_adaface = COALESCE(?, emb_adaface),
+                        fiqa_quality = COALESCE(?, fiqa_quality),
+                        occlusion_score = COALESCE(?, occlusion_score),
+                        female_prob = COALESCE(?, female_prob),
+                        aux_embedding = COALESCE(?, aux_embedding),
+                        aux_model_id = COALESCE(?, aux_model_id)
+                    WHERE id = ?
+                    """,
+                    updates,
+                )
+            updated += len(updates)
+        if progress_cb:
+            frac = 0.02 + 0.20 * (min(total_todo, start + len(chunk)) / float(max(1, total_todo)))
+            progress_cb(
+                f"Computing 512-D face ensemble ({aux_mid or 'ensemble'})...",
+                frac,
+                {"aux_backfilled": updated, "w600k_backfilled": w_cnt, "adaface_backfilled": a_cnt},
+            )
+
+    if pending_refs:
+        ref_updates: list[tuple[Any, ...]] = []
+        for r in pending_refs:
+            rel = str(r["reference_asset_rel"])
+            p = Path(rel)
+            name = p.name[:-len(".fkenc")] if p.suffix == ".fkenc" else p.name
+            bgr = _load_bgr_from_profile_or_abs(config_store, profile, preview_key, rel, aad_hint=f"crop:{name}")
+            if bgr is None:
+                continue
+            ens = face_engine.embed_ensemble_from_crop(
+                bgr,
+                need_w600k=need_w and bool(r["miss_w"]),
+                need_adaface=need_a and bool(r["miss_a"]),
+                need_occlusion=False,
+                need_role=need_role and bool(r["miss_role"]),
+            )
+            ref_updates.append(
+                (
+                    _emb_to_bytes(ens["w600k"]) if ens.get("w600k") is not None else None,
+                    _emb_to_bytes(ens["adaface"]) if ens.get("adaface") is not None else None,
+                    _emb_to_bytes(ens["aux_embedding"]) if ens.get("aux_embedding") is not None else None,
+                    ens.get("aux_model_id"),
+                    ens.get("female_prob"),
+                    int(r["id"]),
+                )
+            )
+        if ref_updates:
+            with db.tx() as conn:
+                conn.executemany(
+                    """
+                    UPDATE actresses
+                    SET ref_emb_w600k = COALESCE(?, ref_emb_w600k),
+                        ref_emb_adaface = COALESCE(?, ref_emb_adaface),
+                        aux_reference_embedding = COALESCE(?, aux_reference_embedding),
+                        aux_reference_model_id = COALESCE(?, aux_reference_model_id),
+                        female_prob = COALESCE(?, female_prob)
+                    WHERE id = ?
+                    """,
+                    ref_updates,
+                )
+            updated += len(ref_updates)
+
+    return {
+        "aux_model_id": aux_mid,
+        "aux_backfilled": updated,
+        "w600k_backfilled": w_cnt,
+        "adaface_backfilled": a_cnt,
+    }
+
+
+def auto_group_saved_faces(
+    *,
+    db: ProfileDatabase,
+    config_store: ConfigStore,
+    profile: str,
+    preview_key: Optional[bytes],
+    face_engine: Optional[FaceEngine] = None,
+    vision_reviewer: Optional[Any] = None,
+    progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """0.30.1 full visual ensemble + per-backbone AS-Norm + constrained graph clustering. Works 100% offline!"""
+    ai_cfg = config_store.config.ai
+    use_vision = bool(ai_cfg.use_vision_for_faces)
+    review_mode = ai_cfg.review_mode
+    enable_asnorm = bool(getattr(ai_cfg, "enable_asnorm_graph_clustering", True))
+    filter_male_costars = bool(getattr(ai_cfg, "filter_male_costars", True))
+
+    active_aux_id: Optional[str] = None
+    aux_backfilled = 0
+    w600k_backfilled = 0
+    adaface_backfilled = 0
+    stack_info: Optional[dict[str, Any]] = None
+    if face_engine is not None:
+        if hasattr(face_engine, "active_face_stack_info"):
+            stack_info = face_engine.active_face_stack_info()
+        bf = _backfill_ensemble_embeddings(
+            db=db,
+            config_store=config_store,
+            face_engine=face_engine,
+            profile=profile,
+            preview_key=preview_key,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        active_aux_id = bf["aux_model_id"]
+        aux_backfilled = int(bf["aux_backfilled"])
+        w600k_backfilled = int(bf["w600k_backfilled"])
+        adaface_backfilled = int(bf["adaface_backfilled"])
+
+    # Abort cleanly BEFORE _audit_and_separate_misgrouped_videos so cancellation never shatters existing groups!
+    if cancel_check and cancel_check():
+        return {
+            "cancelled": True,
+            "face_detections": 0,
+            "groups_examined": 0,
+            "groups_merged": 0,
+            "groups_split": 0,
+            "videos_rechecked": 0,
+            "named_outliers_ejected": 0,
+            "videos_reassigned": 0,
+            "groups_pruned": 0,
+            "videos_displayed": 0,
+            "passes": 0,
+            "vision_calls": 0,
+            "used_vision_review": False,
+            "secondary_face_model": active_aux_id,
+            "aux_backfilled": aux_backfilled,
+            "w600k_backfilled": w600k_backfilled,
+            "adaface_backfilled": adaface_backfilled,
+            "asnorm_rescued": 0,
+            "asnorm_suppressed": 0,
+            "asnorm_enabled": enable_asnorm,
+            "face_ensemble_stack": stack_info,
+        }
+
+    # Separate any misgrouped unlocked videos/co-stars from prior runs, then consolidate each video's
+    # (face scan + screenshot sheet) total data before pruning & cross-video re-clustering.
+    with db.read() as conn:
+        before_primary = {
+            int(r["id"]): r["primary_actress_id"]
+            for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
+        }
+
+    with db.tx() as conn:
+        audit_res = _audit_and_separate_misgrouped_videos(conn)
+        groups_split = int(audit_res["groups_split"])
+        actress_map = {int(r["id"]): dict(r) for r in conn.execute("SELECT * FROM actresses").fetchall()}
+        excl_init = {_canon_pair(int(r["actress_a"]), int(r["actress_b"])) for r in conn.execute("SELECT actress_a, actress_b FROM actress_exclusions").fetchall()}
+        _consolidate_per_video_saved_evidence(conn, actress_map, excl_init)
+        pruned_count = _prune_noise_and_orphan_actresses(conn)
+
+    with db.read() as conn:
+        actress_rows = conn.execute("SELECT * FROM actresses ORDER BY id").fetchall()
+        excl_rows = conn.execute("SELECT actress_a, actress_b FROM actress_exclusions").fetchall()
+        obs_rows = conn.execute(
+            """
+            SELECT actress_id, embedding, aux_embedding, aux_model_id,
+                   emb_w600k, emb_adaface, fiqa_quality, occlusion_score, female_prob, detector_kind,
+                   det_score, sharpness, pose_yaw, pose_pitch, bbox_json, source_kind, crop_asset_rel
+            FROM face_observations
+            WHERE actress_id IS NOT NULL AND eligible_cross_video = 1
+            """
+        ).fetchall()
+        total_face_detections = int(conn.execute("SELECT COUNT(*) FROM face_observations").fetchone()[0])
+        video_entry_rows = conn.execute(
+            """
+            SELECT DISTINCT fo.actress_id, v.path, v.filename
+            FROM face_observations fo
+            JOIN videos v ON v.id = fo.video_id
+            WHERE fo.actress_id IS NOT NULL AND fo.eligible_cross_video = 1
+            """
+        ).fetchall()
+        alias_rows = conn.execute("SELECT actress_id, alias FROM actress_aliases ORDER BY id").fetchall()
+        source_roots_db: set[str] = {
+            os.path.normcase(os.path.normpath(str(r["path"])))
+            for r in conn.execute("SELECT path FROM sources").fetchall()
+            if r["path"]
+        }
+
+    exclusions: set[tuple[int, int]] = {_canon_pair(int(r["actress_a"]), int(r["actress_b"])) for r in excl_rows}
+    obs_by_actress: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in obs_rows:
+        obs_by_actress[int(r["actress_id"])].append(dict(r))
+
+    entries_by_actress: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    seen_entries_aid: dict[int, set[tuple[str, str]]] = defaultdict(set)
+    for r in video_entry_rows:
+        aid_e = int(r["actress_id"])
+        if len(entries_by_actress[aid_e]) >= 64:
+            continue
+        vp = str(r["path"] or "")
+        fn = str(r["filename"] or Path(vp).name)
+        nd = os.path.normcase(str(Path(vp).parent)) if vp else ""
+        ent = (nd, fn)
+        if ent not in seen_entries_aid[aid_e]:
+            seen_entries_aid[aid_e].add(ent)
+            entries_by_actress[aid_e].append(ent)
+
+    aliases_by_actress: dict[int, list[str]] = defaultdict(list)
+    for r in alias_rows:
+        if r["alias"]:
+            aliases_by_actress[int(r["actress_id"])].append(str(r["alias"]))
+
+    groups: list[GroupProfile] = []
+    for ar in actress_rows:
+        aid = int(ar["id"])
+        raw_obs_list = obs_by_actress.get(aid, [])
+        clean_obs_list = [o for o in raw_obs_list if _is_clean_saved_obs(o)]
+        obs_list = clean_obs_list if clean_obs_list else raw_obs_list
+        embs_list: list[np.ndarray] = []
+        aux_list: list[Optional[np.ndarray]] = []
+        aux_mids: list[Optional[str]] = []
+        w600k_list: list[Optional[np.ndarray]] = []
+        ada_list: list[Optional[np.ndarray]] = []
+        crops_list: list[str] = []
+        fprobs_list: list[float] = []
+        quals_list: list[float] = []
+        srcs_list: list[str] = []
+        best_crop = ar["cover_asset_rel"]
+
+        if ar["reference_embedding"]:
+            embs_list.append(_bytes_to_emb(ar["reference_embedding"]))
+            aux_list.append(_bytes_to_emb(ar["aux_reference_embedding"]) if ar["aux_reference_embedding"] else None)
+            aux_mids.append(ar["aux_reference_model_id"] if ar["aux_reference_embedding"] else None)
+            w600k_list.append(_bytes_to_emb(ar["ref_emb_w600k"]) if ar["ref_emb_w600k"] else None)
+            ada_list.append(_bytes_to_emb(ar["ref_emb_adaface"]) if ar["ref_emb_adaface"] else None)
+            crops_list.append(str(ar["reference_asset_rel"] or best_crop or ""))
+            quals_list.append(10.0)
+            srcs_list.append("reference")
+
+        for o in obs_list:
+            embs_list.append(_bytes_to_emb(o["embedding"]))
+            aux_blob = o.get("aux_embedding")
+            aux_mid = o.get("aux_model_id")
+            aux_list.append(_bytes_to_emb(aux_blob) if aux_blob else None)
+            aux_mids.append(str(aux_mid) if (aux_blob and aux_mid) else None)
+            w_blob = o.get("emb_w600k")
+            a_blob = o.get("emb_adaface")
+            w600k_list.append(_bytes_to_emb(w_blob) if w_blob else None)
+            ada_list.append(_bytes_to_emb(a_blob) if a_blob else None)
+            crops_list.append(str(o.get("crop_asset_rel") or ""))
+            if o.get("female_prob") is not None:
+                fprobs_list.append(float(o["female_prob"]))
+            if o.get("fiqa_quality") is not None and float(o["fiqa_quality"]) > 0.0:
+                q = float(o["fiqa_quality"])
+            else:
+                q = float(o["det_score"]) * (1.0 + math.log1p(max(0.0, float(o["sharpness"]))))
+            if o["source_kind"] in ("thumbnail", "sheet_tile"):
+                q *= 1.15
+            quals_list.append(q)
+            srcs_list.append(str(o["source_kind"]))
+            if not best_crop and o["crop_asset_rel"]:
+                best_crop = o["crop_asset_rel"]
+
+        if not embs_list:
+            continue
+
+        # Only attach aux_embeddings when all exemplars in this unified video/actress pool share one secondary model
+        distinct_mids = {m for m in aux_mids if m}
+        shared_mid: Optional[str] = None
+        aux_stack: Optional[np.ndarray] = None
+        if len(distinct_mids) == 1:
+            cand_mid = next(iter(distinct_mids))
+            if (active_aux_id is None or cand_mid == active_aux_id) and all(v is not None and m == cand_mid for v, m in zip(aux_list, aux_mids)):
+                shared_mid = cand_mid
+                aux_stack = np.stack([v for v in aux_list if v is not None], axis=0)
+
+        w_all_present = all(v is not None for v in w600k_list)
+        w600k_stack = (
+            np.stack([v for v in w600k_list if v is not None], axis=0)
+            if w_all_present
+            else None
+        )
+        a_all_present = all(v is not None for v in ada_list)
+        ada_stack = (
+            np.stack([v for v in ada_list if v is not None], axis=0)
+            if a_all_present
+            else None
+        )
+        g_fprob: Optional[float] = (
+            round(float(np.mean(fprobs_list)), 4)
+            if fprobs_list
+            else (float(ar["female_prob"]) if ar["female_prob"] is not None else None)
+        )
+
+        dedup_e, dedup_q, dedup_s, dedup_aux, dedup_w, dedup_a, dedup_crops = deduplicate_distinct_views_ensemble(
+            np.stack(embs_list, axis=0),
+            np.array(quals_list, dtype=np.float32),
+            srcs_list,
+            aux_embs=aux_stack,
+            w600k_embs=w600k_stack,
+            adaface_embs=ada_stack,
+            crop_refs=crops_list,
+        )
+        dedup_wq: Optional[np.ndarray] = dedup_q if dedup_w is not None else None
+        if (not w_all_present) and any(v is not None for v in w600k_list):
+            w_sub = [v for v in w600k_list if v is not None]
+            wq_sub = [q for v, q in zip(w600k_list, quals_list) if v is not None]
+            ws_sub = [s for v, s in zip(w600k_list, srcs_list) if v is not None]
+            dedup_w, dedup_wq, _ = deduplicate_distinct_views(
+                np.stack(w_sub, axis=0), np.array(wq_sub, dtype=np.float32), ws_sub
+            )
+        dedup_aq: Optional[np.ndarray] = dedup_q if dedup_a is not None else None
+        if (not a_all_present) and any(v is not None for v in ada_list):
+            a_sub = [v for v in ada_list if v is not None]
+            aq_sub = [q for v, q in zip(ada_list, quals_list) if v is not None]
+            as_sub = [s for v, s in zip(ada_list, srcs_list) if v is not None]
+            dedup_a, dedup_aq, _ = deduplicate_distinct_views(
+                np.stack(a_sub, axis=0), np.array(aq_sub, dtype=np.float32), as_sub
+            )
+        groups.append(
+            GroupProfile(
+                group_id=aid,
+                embeddings=dedup_e,
+                qualities=dedup_q,
+                sources=dedup_s,
+                is_named=bool(ar["is_named"]),
+                canonical_name=ar["name"],
+                best_crop_ref=best_crop,
+                aux_embeddings=dedup_aux,
+                aux_model_id=shared_mid if dedup_aux is not None else None,
+                video_entries=tuple(entries_by_actress.get(aid, ())),
+                aliases=tuple(aliases_by_actress.get(aid, ())),
+                w600k_embeddings=dedup_w,
+                adaface_embeddings=dedup_a,
+                female_prob=g_fprob,
+                crop_refs=dedup_crops,
+                w600k_qualities=dedup_wq,
+                adaface_qualities=dedup_aq,
+            )
+        )
+
+    if progress_cb:
+        progress_cb(f"Examining {len(groups)} unified video/actress face profiles...", 0.25, {"groups_examined": len(groups)})
+
+    # Optional vision-model pair review callback (strictly honors use_vision_for_faces & readiness;
+    # uses breadth-first batch review when supported so each GGUF model loads at most once per pass).
+    vision_cb: Optional[Callable[[GroupProfile, GroupProfile, float], dict[str, Any]]] = None
+    vision_batch_cb: Optional[Callable[[list[tuple[GroupProfile, GroupProfile, float]]], list[dict[str, Any]]]] = None
+    vision_warning: Optional[str] = None
+    vision_disabled = False
+    if use_vision and vision_reviewer is not None:
+        readiness = vision_reviewer.registry.check_active_readiness(
+            model_id="multi-model-vision",
+            review_mode=review_mode,
+        )
+        rt_ok = bool(getattr(vision_reviewer, "is_runtime_available", lambda: True)())
+        if readiness["ready"] and rt_ok:
+            cover_src_by_id = {int(ar["id"]): str(ar["cover_source"] or "") for ar in actress_rows}
+
+            def _load_group_crops(g: GroupProfile, cap: int = 4) -> list[np.ndarray]:
+                refs: list[str] = []
+                if g.best_crop_ref and cover_src_by_id.get(g.group_id) != "thumbnail":
+                    refs.append(g.best_crop_ref)
+                for cr in g.crop_refs:
+                    if cr and cr not in refs:
+                        refs.append(cr)
+                    if len(refs) >= cap:
+                        break
+                loaded: list[np.ndarray] = []
+                for ref in refs:
+                    p = Path(ref)
+                    nm = p.name[:-len(".fkenc")] if p.suffix == ".fkenc" else p.name
+                    img = _load_bgr_from_profile_or_abs(config_store, profile, preview_key, ref, aad_hint=f"crop:{nm}")
+                    if img is not None and img.size > 0:
+                        loaded.append(img)
+                return loaded
+
+            def _review_pair(g1: GroupProfile, g2: GroupProfile, cos_sim: float) -> dict[str, Any]:
+                nonlocal vision_disabled, vision_warning
+                if vision_disabled:
+                    return {"verdict": "uncertain", "confidence": 0.5, "vision_calls": 0}
+                crops_a = _load_group_crops(g1, cap=4)
+                crops_b = _load_group_crops(g2, cap=4)
+                if not crops_a or not crops_b:
+                    return {"verdict": "uncertain", "confidence": 0.5, "vision_calls": 0}
+                try:
+                    return vision_reviewer.review_face_pair(
+                        crops_a[0],
+                        crops_b[0],
+                        sface_cosine=cos_sim,
+                        review_mode=review_mode,
+                        crops_a=crops_a,
+                        crops_b=crops_b,
+                    )
+                except TypeError:
+                    return vision_reviewer.review_face_pair(crops_a[0], crops_b[0], sface_cosine=cos_sim, review_mode=review_mode)
+                except Exception as exc:
+                    vision_disabled = True
+                    vision_warning = str(exc)[:240]
+                    return {"verdict": "uncertain", "confidence": 0.5, "vision_calls": 0}
+
+            def _review_pairs_batch(batch_items: list[tuple[GroupProfile, GroupProfile, float]]) -> list[dict[str, Any]]:
+                nonlocal vision_disabled, vision_warning
+                if vision_disabled or not batch_items:
+                    return [{"verdict": "uncertain", "confidence": 0.5, "vision_calls": 0} for _ in batch_items]
+                batch_fn = getattr(vision_reviewer, "review_face_pairs_batch", None)
+                if not callable(batch_fn):
+                    return [_review_pair(g1, g2, cs) for g1, g2, cs in batch_items]
+                out: list[dict[str, Any]] = [{"verdict": "uncertain", "confidence": 0.5, "vision_calls": 0} for _ in batch_items]
+                payload: list[dict[str, Any]] = []
+                payload_idxs: list[int] = []
+                for idx_b, (g1, g2, cos_sim) in enumerate(batch_items):
+                    crops_a = _load_group_crops(g1, cap=4)
+                    crops_b = _load_group_crops(g2, cap=4)
+                    if not crops_a or not crops_b:
+                        continue
+                    payload.append({
+                        "crop_a_bgr": crops_a[0],
+                        "crop_b_bgr": crops_b[0],
+                        "sface_cosine": cos_sim,
+                        "crops_a": crops_a,
+                        "crops_b": crops_b,
+                    })
+                    payload_idxs.append(idx_b)
+                if not payload:
+                    return out
+                try:
+                    bres = batch_fn(payload, review_mode=review_mode)
+                    for idx_b, r_b in zip(payload_idxs, bres):
+                        out[idx_b] = r_b
+                except Exception as exc:
+                    vision_disabled = True
+                    vision_warning = str(exc)[:240]
+                return out
+
+            vision_cb = _review_pair
+            vision_batch_cb = _review_pairs_batch
+        elif not rt_ok:
+            vision_warning = "Ensemble geometric grouping used (llama-server runtime unavailable)."
+
+    result = cluster_face_groups_0153(
+        groups,
+        exclusions=exclusions,
+        vision_pair_reviewer=vision_cb,
+        vision_batch_reviewer=vision_batch_cb,
+        source_roots=source_roots_db,
+        enable_asnorm=enable_asnorm,
+        enable_graph_community=enable_asnorm,
+        cancel_check=cancel_check,
+    )
+
+    if progress_cb:
+        progress_cb(
+            f"Committing {result['groups_merged']} merges in bounded transactions...",
+            0.75,
+            {
+                "face_detections": total_face_detections,
+                "groups_examined": result["groups_examined"],
+                "groups_merged": result["groups_merged"],
+                "vision_calls": result["vision_calls"],
+            },
+        )
+
+    # Commit merges in short bounded transactions (chunks of 150)
+    merges = result["merges"]
+    committed = 0
+    chunk_size = 150
+    for start in range(0, len(merges), chunk_size):
+        if cancel_check and cancel_check():
+            break
+        batch = merges[start : start + chunk_size]
+        with db.tx() as conn:
+            for winner_id, absorbed_id, _score in batch:
+                try:
+                    res = merge_actress_records(conn, winner_id, absorbed_id, is_manual=False)
+                    if res["merged"]:
+                        committed += 1
+                except KeyError:
+                    continue
+
+    with db.tx() as conn:
+        videos_displayed = _recompute_primary_actresses(conn, filter_male_costars=filter_male_costars)
+        pruned_count += _prune_noise_and_orphan_actresses(conn)
+        after_primary = {
+            int(r["id"]): r["primary_actress_id"]
+            for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
+        }
+
+    # Count videos whose actress group membership or primary assignment actually changed after recheck
+    by_before_set: dict[Any, set[int]] = defaultdict(set)
+    for vid, aid_b in before_primary.items():
+        if aid_b is not None:
+            by_before_set[aid_b].add(vid)
+    by_after_set: dict[Any, set[int]] = defaultdict(set)
+    for vid, aid_a in after_primary.items():
+        if aid_a is not None:
+            by_after_set[aid_a].add(vid)
+    videos_reassigned = sum(
+        1
+        for vid, b_aid in before_primary.items()
+        if after_primary.get(vid) is None
+        and b_aid is not None
+        or (
+            b_aid is not None
+            and after_primary.get(vid) is not None
+            and by_before_set.get(b_aid, set()) != by_after_set.get(after_primary.get(vid), set())
+        )
+    )
+
+    summary = {
+        "face_detections": total_face_detections,
+        "groups_examined": result["groups_examined"],
+        "groups_merged": committed,
+        "filename_assisted_merges": int(result.get("filename_assisted_merges", 0)),
+        "folder_assisted_merges": int(result.get("folder_assisted_merges", 0)),
+        "groups_split": groups_split,
+        "videos_rechecked": int(audit_res["videos_rechecked"]),
+        "named_outliers_ejected": int(audit_res["named_ejected"]),
+        "videos_reassigned": videos_reassigned,
+        "groups_pruned": pruned_count,
+        "videos_displayed": videos_displayed,
+        "passes": result["passes"],
+        "vision_calls": result["vision_calls"],
+        "used_vision_review": vision_cb is not None and not vision_disabled,
+        "secondary_face_model": active_aux_id,
+        "aux_backfilled": aux_backfilled,
+        "w600k_backfilled": w600k_backfilled,
+        "adaface_backfilled": adaface_backfilled,
+        "asnorm_rescued": int(result.get("asnorm_rescued", 0)),
+        "asnorm_suppressed": int(result.get("asnorm_suppressed", 0)),
+        "asnorm_enabled": enable_asnorm,
+        "face_ensemble_stack": stack_info,
+    }
+    if vision_warning:
+        summary["vision_warning"] = vision_warning
+    if progress_cb:
+        progress_cb("Completed saved-face grouping", 1.0, summary)
+    return summary
+
+
+def run_face_scan_job(
+    *,
+    db: ProfileDatabase,
+    config_store: ConfigStore,
+    face_engine: FaceEngine,
+    profile: str,
+    preview_key: Optional[bytes],
+    scope: str = "new",  # "new" | "folder"
+    source_id: Optional[int] = None,
+    vision_reviewer: Optional[Any] = None,
+    progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Run 'Scan new videos for faces' or 'Scan all videos in folder for faces', then auto-group."""
+    force = (scope == "folder")
+    where = ["probe_status = 'ok'", "is_missing = 0"]
+    params: list[Any] = []
+    if scope == "folder" and source_id is not None:
+        where.append("source_id = ?")
+        params.append(source_id)
+
+    with db.read() as conn:
+        videos = [dict(r) for r in conn.execute(f"SELECT * FROM videos WHERE {' AND '.join(where)} ORDER BY id", params).fetchall()]
+
+    detections_this_run = 0
+    videos_scanned = 0
+    videos_skipped = 0
+    sheet_errors: list[dict[str, Any]] = []
+    video_errors: list[dict[str, Any]] = []
+    cancelled = False
+
+    for idx, v in enumerate(videos):
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
+        try:
+            res = scan_video_faces(
+                db=db,
+                config_store=config_store,
+                face_engine=face_engine,
+                profile=profile,
+                preview_key=preview_key,
+                video_row=v,
+                force=force,
+                cancel_check=cancel_check,
+            )
+            if res.get("cancelled"):
+                cancelled = True
+                break
+            if res.get("skipped"):
+                videos_skipped += 1
+            else:
+                videos_scanned += 1
+                detections_this_run += int(res.get("face_detections", 0))
+                if res.get("sheet_error"):
+                    sheet_errors.append({"video_id": v["id"], "error": res["sheet_error"]})
+        except Exception as exc:
+            video_errors.append({"video_id": v["id"], "filename": v.get("filename"), "error": str(exc)[:240]})
+
+        if progress_cb:
+            progress_cb(
+                f"Scanned faces {idx + 1}/{len(videos)}",
+                0.65 * ((idx + 1) / float(max(1, len(videos)))),
+                {
+                    "face_detections": detections_this_run,
+                    "videos_scanned": videos_scanned,
+                    "videos_skipped": videos_skipped,
+                    "video_errors": video_errors,
+                },
+            )
+
+    if cancelled:
+        return {
+            "scope": scope,
+            "source_id": source_id,
+            "cancelled": True,
+            "videos_scanned": videos_scanned,
+            "videos_skipped": videos_skipped,
+            "face_detections": detections_this_run,
+            "groups_examined": 0,
+            "groups_merged": 0,
+            "groups_split": 0,
+            "videos_rechecked": 0,
+            "named_outliers_ejected": 0,
+            "videos_reassigned": 0,
+            "groups_pruned": 0,
+            "videos_displayed": 0,
+            "vision_calls": 0,
+            "used_vision_review": False,
+            "secondary_face_model": None,
+            "aux_backfilled": 0,
+            "vision_warning": None,
+            "sheet_errors": sheet_errors,
+            "video_errors": video_errors,
+        }
+
+    group_summary = auto_group_saved_faces(
+        db=db,
+        config_store=config_store,
+        profile=profile,
+        preview_key=preview_key,
+        face_engine=face_engine,
+        vision_reviewer=vision_reviewer,
+        progress_cb=lambda stage, p, data: progress_cb(stage, 0.65 + 0.35 * p, data) if progress_cb else None,
+        cancel_check=cancel_check,
+    )
+    return {
+        "scope": scope,
+        "source_id": source_id,
+        "videos_scanned": videos_scanned,
+        "videos_skipped": videos_skipped,
+        "face_detections": detections_this_run if detections_this_run > 0 else group_summary["face_detections"],
+        "groups_examined": group_summary["groups_examined"],
+        "groups_merged": group_summary["groups_merged"],
+        "groups_split": group_summary.get("groups_split", 0),
+        "videos_rechecked": group_summary.get("videos_rechecked", 0),
+        "named_outliers_ejected": group_summary.get("named_outliers_ejected", 0),
+        "videos_reassigned": group_summary.get("videos_reassigned", 0),
+        "groups_pruned": group_summary.get("groups_pruned", 0),
+        "videos_displayed": group_summary["videos_displayed"],
+        "vision_calls": group_summary["vision_calls"],
+        "used_vision_review": group_summary["used_vision_review"],
+        "secondary_face_model": group_summary.get("secondary_face_model"),
+        "aux_backfilled": group_summary.get("aux_backfilled", 0),
+        "vision_warning": group_summary.get("vision_warning"),
+        "sheet_errors": sheet_errors,
+        "video_errors": video_errors,
+    }
+
+
+def list_portrait_candidates_for_actress(
+    *,
+    db: ProfileDatabase,
+    actress_id: int,
+) -> list[dict[str, Any]]:
+    """Return portrait chooser items combining scan crops AND verified actress faces from catalogue thumbnails."""
+    with db.read() as conn:
+        obs = conn.execute(
+            """
+            SELECT id, video_id, source_kind, crop_asset_rel, det_score, sharpness
+            FROM face_observations
+            WHERE actress_id = ? AND crop_asset_rel IS NOT NULL
+            ORDER BY CASE WHEN source_kind = 'thumbnail' THEN 0 ELSE 1 END, (det_score * sharpness) DESC
+            LIMIT 48
+            """,
+            (actress_id,),
+        ).fetchall()
+        # Also include verified catalogue thumbnails of videos where this actress is primary
+        thumbs = conn.execute(
+            """
+            SELECT id AS video_id, title, thumbnail_rel
+            FROM videos
+            WHERE primary_actress_id = ? AND thumbnail_rel IS NOT NULL AND probe_status = 'ok' AND is_missing = 0
+            ORDER BY added_at DESC
+            LIMIT 24
+            """,
+            (actress_id,),
+        ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in obs:
+        rel = str(r["crop_asset_rel"]).replace("\\", "/")
+        if rel in seen:
+            continue
+        seen.add(rel)
+        items.append({
+            "asset_rel": rel,
+            "source": "thumbnail" if r["source_kind"] == "thumbnail" else "scan",
+            "source_kind": r["source_kind"],
+            "video_id": int(r["video_id"]),
+            "sharpness": float(r["sharpness"]),
+        })
+    for t in thumbs:
+        rel = str(t["thumbnail_rel"]).replace("\\", "/")
+        if rel in seen:
+            continue
+        seen.add(rel)
+        items.append({
+            "asset_rel": rel,
+            "source": "thumbnail",
+            "source_kind": "catalogue_thumbnail",
+            "video_id": int(t["video_id"]),
+            "title": t["title"],
+        })
+    return items

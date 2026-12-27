@@ -1,0 +1,219 @@
+import React, { useEffect, useState } from 'react';
+import { FolderPlus, HardDrive, RefreshCw, RotateCcw, Trash2, WifiOff } from 'lucide-react';
+import { apiRequest, pickFolderNative } from '../api/client';
+import type { ProfileId, SourceFolder } from '../types';
+import type { DeleteTarget } from './Modals';
+
+interface FoldersViewProps {
+  profile: ProfileId;
+  epoch: number;
+  sources: SourceFolder[];
+  onSourcesChanged: () => void;
+  onRequestDelete: (target: DeleteTarget) => void;
+}
+
+export const FoldersView: React.FC<FoldersViewProps> = ({
+  profile, epoch, sources, onSourcesChanged, onRequestDelete,
+}) => {
+  const [newPath, setNewPath] = useState('');
+  const [reconnectDrafts, setReconnectDrafts] = useState<Record<number, string>>({});
+  const [reconnectOpenId, setReconnectOpenId] = useState<number | null>(null);
+  const [unreadable, setUnreadable] = useState<any[]>([]);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+
+  const loadUnreadable = async () => {
+    const res = await apiRequest<{ items: any[] }>('/api/videos/unreadable');
+    setUnreadable(res.items || []);
+  };
+
+  useEffect(() => {
+    loadUnreadable().catch(() => {});
+  }, [profile, epoch, sources]);
+
+  const handleAddSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPath.trim()) return;
+    setError('');
+    try {
+      await apiRequest('/api/sources', { method: 'POST', body: JSON.stringify({ path: newPath.trim() }) });
+      setNewPath('');
+      onSourcesChanged();
+      setNotice('Source folder added. Use Scan for new or changed videos to ingest it.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not add folder');
+    }
+  };
+
+  const handleBrowse = async () => {
+    const picked = await pickFolderNative();
+    if (picked) setNewPath(picked);
+  };
+
+  const handleScan = async (mode: 'incremental' | 'full', sourceId?: number) => {
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(`/api/scan/${mode}`, {
+        method: 'POST',
+        body: JSON.stringify({ source_id: sourceId ?? null, blocking: false }),
+      });
+      setNotice(mode === 'incremental' ? 'Started: Scan for new or changed videos.' : 'Started: Rescan and re-analyze all videos.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not start scan');
+    }
+  };
+
+  const handleReconnect = async (s: SourceFolder, overridePath?: string) => {
+    setError('');
+    setNotice('');
+    try {
+      const targetPath = (overridePath ?? '').trim();
+      await apiRequest(`/api/sources/${s.id}/reconnect`, {
+        method: 'POST',
+        body: JSON.stringify(targetPath ? { new_path: targetPath } : {}),
+      });
+      setReconnectOpenId(null);
+      setReconnectDrafts((prev) => {
+        const next = { ...prev };
+        delete next[s.id];
+        return next;
+      });
+      onSourcesChanged();
+      setNotice(`Reconnected ${s.name}.`);
+    } catch (err: any) {
+      setError(err?.message || 'Source is still offline');
+    }
+  };
+
+  const handleBrowseReconnect = async (sourceId: number) => {
+    const picked = await pickFolderNative();
+    if (picked) {
+      setReconnectDrafts((prev) => ({ ...prev, [sourceId]: picked }));
+    }
+  };
+
+  const handleRetryUnreadable = async () => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<any>('/api/videos/unreadable/retry', { method: 'POST', body: JSON.stringify({}) });
+      setNotice(`Retried ${res.retried} unreadable files: ${res.recovered} recovered, ${res.excluded_short} <120s, ${res.still_unreadable} still unreadable.`);
+      await loadUnreadable();
+      onSourcesChanged();
+    } catch (err: any) {
+      setError(err?.message || 'Retry failed');
+    }
+  };
+
+  return (
+    <div className="content-scroll">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h1>Folders & Scanning</h1>
+          <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+            Videos under 120 seconds are excluded from ingestion and counts; 120 seconds qualifies.
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn-primary" onClick={() => handleScan('incremental')}>
+            <RefreshCw size={14} /> Scan for new or changed videos
+          </button>
+          <button onClick={() => handleScan('full')}>
+            <RotateCcw size={14} /> Rescan and re-analyze all videos
+          </button>
+        </div>
+      </div>
+
+      {notice && <div className="panel panel-notice">{notice}</div>}
+      {error && <div className="panel panel-danger">{error}</div>}
+
+      <div className="panel">
+        <h3 style={{ marginBottom: 8 }}>Add local source folder</h3>
+        <form onSubmit={handleAddSource} style={{ display: 'flex', gap: 8 }}>
+          <input
+            type="text"
+            placeholder="e.g. D:\Videos\Collection"
+            value={newPath}
+            onChange={(e) => setNewPath(e.target.value)}
+            style={{ flex: 1 }}
+          />
+          <button type="button" onClick={handleBrowse}>Browse</button>
+          <button type="submit" className="btn-primary"><FolderPlus size={14} /> Add folder</button>
+        </form>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {sources.length === 0 && (
+          <div className="panel" style={{ color: 'var(--text-muted)' }}>
+            No source folders added yet. Add a local folder above, then run <strong>Scan for new or changed videos</strong>.
+          </div>
+        )}
+        {sources.map((s) => (
+          <div key={s.id} className="panel" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {s.status === 'offline' ? <WifiOff size={16} color="var(--warn-700)" /> : <HardDrive size={16} color="var(--system-green)" />}
+                <strong>{s.name}</strong>
+                <span className={`badge ${s.status === 'offline' ? 'badge-warn' : 'badge-green'}`}>
+                  {s.status === 'offline' ? 'Offline' : 'Online'}
+                </span>
+                <span className="badge">{s.video_count} videos</span>
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{s.path}</div>
+              {s.last_error && <div style={{ fontSize: 12, color: 'var(--warn-700)', marginTop: 2 }}>{s.last_error}</div>}
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {s.status === 'offline' && (
+                <>
+                  <button className="btn-primary" onClick={() => handleReconnect(s)}>Reconnect</button>
+                  <button onClick={() => {
+                    setReconnectOpenId((cur) => (cur === s.id ? null : s.id));
+                    setReconnectDrafts((prev) => (prev[s.id] !== undefined ? prev : { ...prev, [s.id]: s.path }));
+                  }}>Change path</button>
+                </>
+              )}
+              <button onClick={() => handleScan('incremental', s.id)}>Scan new/changed</button>
+              <button onClick={() => handleScan('full', s.id)}>Rescan all</button>
+              <button
+                className="btn-danger"
+                onClick={() => onRequestDelete({ kind: 'folder', sourceId: s.id, title: s.name, pcPath: s.path })}
+              >
+                <Trash2 size={13} /> Delete folder
+              </button>
+            </div>
+            {s.status === 'offline' && reconnectOpenId === s.id && (
+              <div style={{ width: '100%', display: 'flex', gap: 8, marginTop: 6 }}>
+                <input
+                  type="text"
+                  value={reconnectDrafts[s.id] ?? s.path}
+                  onChange={(e) => setReconnectDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))}
+                  placeholder="New path for moved/re-lettered drive"
+                  style={{ flex: 1 }}
+                />
+                <button type="button" onClick={() => handleBrowseReconnect(s.id)}>Browse</button>
+                <button type="button" className="btn-primary" onClick={() => handleReconnect(s, reconnectDrafts[s.id])}>
+                  Apply &amp; Reconnect
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {unreadable.length > 0 && (
+        <div className="panel" style={{ marginTop: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h3>Unreadable / Unknown Duration ({unreadable.length})</h3>
+            <button onClick={handleRetryUnreadable}>Retry probe</button>
+          </div>
+          {unreadable.map((u) => (
+            <div key={u.id} style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '4px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+              <strong>{u.filename}</strong> — {u.probe_error || 'Duration unreadable'}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
