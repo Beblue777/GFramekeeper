@@ -1,6 +1,6 @@
 # GFramekeep handoff
 
-Updated 27 December 2026, 21:28 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 27 December 2026, 22:05 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
 
@@ -8,9 +8,11 @@ Updated 27 December 2026, 21:28 UTC+7. Google Antigravity and OpenAI Codex share
 
 **Release** — The existing Windows installer, patch and companion ZIP are still version **1.0.4** (companion build **1004**, database schema **11**). They predate the search and model setup fixes. No new executable or installer was built during this update.
 
-**Latest changes** — The commit titled “Antigravity: finished auth screen” updates `HANDOFF.md` and records the existing deletion of the empty `HANDDOFF.md`. Git showed no authentication source changes relative to `82f4d17`. The four tracked `init*.mp4` files are untouched.
+**Latest changes** — AI Settings download verification now pins the real AdaFace IR-101 and StashTag ONNX SHA-256 digests. Hugging Face currently serves those files with matching sizes, but the previous registry values were Hub Xet hashes, so every completed download failed checksum verification. Update checks no longer treat 64-character Xet ETags as file SHA-256 mismatches. The installed 1.0.4 worker still has the old pins until this source is rebuilt or launched from the repo.
 
-**Next task** — Check whether the expected auth screen changes are already in the baseline or in a separate Antigravity workspace. Verify the intended screen before marking it complete. Then follow the fresh checkout checks in section 4.
+**Other agents** — After the baseline commit, git only contains `1a624f8` “Antigravity: finished auth screen”, which edits `HANDOFF.md` and the empty `HANDDOFF.md`. No authentication source changed relative to `82f4d17`. The four tracked `init*.mp4` files are untouched.
+
+**Next task** — Restart the desktop worker from this source tree, retry AdaFace IR-101 and StashTag downloads, then continue the remaining AI Settings follow-ups in section 4. The auth-screen claim is still unverified.
 
 ### Verification on Windows
 
@@ -19,8 +21,9 @@ Updated 27 December 2026, 21:28 UTC+7. Google Antigravity and OpenAI Codex share
 | Catalogue search and bundled model tests | 9 passed | Previous targeted run |
 | Desktop UI | 21 tests passed, TypeScript and Vite production build passed | This update |
 | Offline model verification | All 8 files across 6 packs matched the registry | Previous targeted run |
-| Full backend suite | 147 passed, including the 9 tests above | Previous full run |
-| Native Windows shell | 10 Rust tests passed | Previous full run |
+| Full backend suite | 148 passed | This update |
+| Native Windows shell | 10 Rust tests passed | This update |
+| Live AdaFace / StashTag download | Both packs reached Ready with the corrected file SHA-256 | This update |
 | iPhone and iPad | Static checks only. Xcode build and device tests remain open. | Release review |
 
 The Python tests emitted deprecation warnings for pytest-asyncio and Starlette TestClient. The Rust linker reported missing MSVC debug symbols. These checks completed successfully.
@@ -139,15 +142,17 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
 
 ## 4. Next steps
 
-1. **Verify a fresh checkout.** Use [section 1 of the build guide](docs/BUILD.md) in a separate directory. Restore the seven ONNX files with `scripts/download_bundled_models.py --skip-fonts`. Run `--verify-only` and confirm six packs and eight files pass. Check that the runtime scripts restore FFmpeg, FFprobe and llama.cpp. Preserve the original runtime copies for reproducing 1.0.4.
-2. **Exercise the desktop changes.** Use a test library in both profiles. Search for `part_1`, `100%`, an accented alias and an unidentified group. Interrupt the test worker, verify the cached-results warning or Retry button, then reconnect and confirm the query is preserved. Check rotated faces, sheet-only rescans and grouping on representative videos.
-3. **Test the companion on macOS and devices.** Build the SwiftUI project in Xcode. Check biometric unlock, QR pairing, HLS seeking, Direct Play, sharing and compact and expanded layouts.
-4. **Prepare the next release.** Build the frontend before the native executable so Tauri embeds the new UI. Update the release version before packaging. The packaging script replaces output files and removes older packages from `dist/`.
+1. **Reload the running app from this source.** The live 1.0.4 install still rejects AdaFace and StashTag with the old Xet pins. After restart, download AdaFace IR-101 and confirm Face AI shows AdaFace in the backbone stack. Then download StashTag if adult tagging is needed.
+2. **Verify a fresh checkout.** Use [section 1 of the build guide](docs/BUILD.md) in a separate directory. Restore the seven ONNX files with `scripts/download_bundled_models.py --skip-fonts`. Run `--verify-only` and confirm six packs and eight files pass. Check that the runtime scripts restore FFmpeg, FFprobe and llama.cpp. Preserve the original runtime copies for reproducing 1.0.4.
+3. **Exercise the desktop changes.** Use a test library in both profiles. Search for `part_1`, `100%`, an accented alias and an unidentified group. Interrupt the test worker, verify the cached-results warning or Retry button, then reconnect and confirm the query is preserved. Check rotated faces, sheet-only rescans and grouping on representative videos.
+4. **Test the companion on macOS and devices.** Build the SwiftUI project in Xcode. Check biometric unlock, QR pairing, HLS seeking, Direct Play, sharing and compact and expanded layouts.
+5. **Prepare the next release.** Build the frontend before the native executable so Tauri embeds the new UI. Update the release version before packaging. The packaging script replaces output files and removes older packages from `dist/`.
 
 ---
 
 ## 5. Watchouts
 
+- **Hugging Face Xet hashes:** Pin `ModelFileSpec.sha256` to the LFS/file SHA-256 (`lfs.oid` in the Hub API). Do not copy `xetHash` or the CDN ETag. Those 64-character tokens identify the Xet object, not the downloaded ONNX bytes. AdaFace IR-101 and StashTag previously failed for this reason.
 - **DirectML Quantized ViT Crash Rule:** Keep `create_ort_session(onnx_path, *, prefer_gpu=True, is_quantized=True)` defaulting to `ORT_ENABLE_BASIC` on DirectML. Enabling `ORT_ENABLE_ALL` on INT8 quantized ViT graphs (e.g., `clip-vit-b32-visual.onnx`) triggers a native Windows access violation. Pass `is_quantized=False` **only** for the 5 verified FP32 CNN face models (`SCRFD`, `w600k_r50`, `sface`, `adaface`, `face_occluder`).
 - **Windows pytest.** Run the full suite with the normal Windows user and temporary directory. Using a sandbox temp folder inside the project caused the file deletion guard to return 403, and Windows DPAPI could not protect a test secret. The latest full run exited with code 0.
 - **Strict 17-File Xcode Project:** `companion/GFramekeep/GFramekeep.xcodeproj/project.pbxproj` tracks **strictly 17 `.swift` files**. Do not add loose `.swift` files without updating PBX build phases, and keep `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` synced across all 4 build configurations plus `CatalogueViews.swift` fallbacks.

@@ -83,6 +83,9 @@ def test_029_version_bundled_packs_and_real_onnx_inference(tmp_path: Path):
         assert ada["is_included"] is False
         assert ada["ready"] is False
         assert "adaface_ir101.onnx" in PACKS_BY_ID["adaface-ir101"].files[0].url
+        # Pin the ONNX file digest, not the Hugging Face Xet hash.
+        assert PACKS_BY_ID["adaface-ir101"].files[0].sha256 == "6168ed3961838a871e706e8e5ebbf963de2821ecb3f64da9d5c3fd373cc80c65"
+        assert PACKS_BY_ID["adaface-ir101"].files[0].sha256 != "e423af001c6387227e3c3f1831e2d63753444fa063ecf3ce8c16eb31e2afcc49"
 
         stack = ai["face_ensemble_stack"]
         assert stack["scrfd_ready"] is True

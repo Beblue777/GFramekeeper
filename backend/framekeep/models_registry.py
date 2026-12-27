@@ -161,7 +161,8 @@ MODEL_PACKS: tuple[ModelPackSpec, ...] = (
                 filename="adaface_ir101.onnx",
                 url="https://huggingface.co/Evn9172/cvlface_adaface_ir101_webface12m_onnx/resolve/main/adaface_ir101.onnx",
                 size_bytes=260701576,
-                sha256="e423af001c6387227e3c3f1831e2d63753444fa063ecf3ce8c16eb31e2afcc49",
+                # File SHA-256 (HF LFS oid). Do not pin the Hub xetHash; it is not the ONNX digest.
+                sha256="6168ed3961838a871e706e8e5ebbf963de2821ecb3f64da9d5c3fd373cc80c65",
                 role="weights",
                 min_size_bytes=200_000_000,
             ),
@@ -304,7 +305,8 @@ MODEL_PACKS: tuple[ModelPackSpec, ...] = (
                 filename="stashtag_model.onnx",
                 url="https://huggingface.co/spaces/cc1234/stashtag_onnx/resolve/main/stashtag_model.onnx",
                 size_bytes=351548136,
-                sha256="ac4dbc913d032e0d5647a0582c09101f44af602a6d28e2123197fbeb28d24ad8",
+                # File SHA-256 (HF LFS oid). Do not pin the Hub xetHash; it is not the ONNX digest.
+                sha256="816b51e331bb734aedc117b2e6e485843a6656e64469d7432552c5ba53fa1c08",
                 role="weights",
                 min_size_bytes=200_000_000,
             ),
@@ -762,6 +764,7 @@ class ModelRegistry:
             if pack_id in cache:
                 cache[pack_id]["update_available"] = False
                 cache[pack_id]["update_reason"] = None
+                cache[pack_id]["remote_status"] = "up_to_date"
                 cache[pack_id]["remote_checked_at"] = time.time()
                 self.save_update_cache(cache)
 
@@ -1013,6 +1016,7 @@ class ModelRegistry:
                 last_etag = ""
                 remote_available: Optional[bool] = None
                 had_error = False
+                seen_etags: dict[str, str] = {}
 
                 req_files = self._required_files_for_mode(pack, mode)
                 for fspec in req_files:
@@ -1040,6 +1044,7 @@ class ModelRegistry:
                     )
                     if remote_etag:
                         last_etag = remote_etag
+                        seen_etags[fspec.filename] = remote_etag
                     len_hdr = resp.headers.get("Content-Length")
                     remote_size = int(len_hdr) if (len_hdr and len_hdr.isdigit()) else None
                     if remote_size:
@@ -1052,21 +1057,13 @@ class ModelRegistry:
                     local_etag = self._clean_etag(manifest_file.get("etag"))
                     file_info = (info.get("files") or {}).get(fspec.filename) or {}
                     local_size = int(file_info.get("size_bytes") or 0)
-                    local_sha = str(file_info.get("sha256") or "").lower()
 
                     if not pack_update:
+                        # Hugging Face now returns Xet hashes as 64-hex ETags. Those tokens are
+                        # revision IDs, not file SHA-256 digests, so compare stored ETags and sizes.
                         if local_etag and remote_etag and remote_etag != local_etag:
                             pack_update = True
                             reason = f"Updated upstream weights detected for {fspec.filename}"
-                        elif (
-                            remote_etag
-                            and len(remote_etag) == 64
-                            and all(c in "0123456789abcdef" for c in remote_etag.lower())
-                            and local_sha
-                            and remote_etag.lower() != local_sha
-                        ):
-                            pack_update = True
-                            reason = f"New SHA-256 revision detected for {fspec.filename}"
                         elif (
                             remote_size is not None
                             and remote_size > 0
@@ -1096,6 +1093,25 @@ class ModelRegistry:
                 }
                 if pack_update:
                     updated_pack_ids.append(pack.id)
+                elif is_ready and seen_etags:
+                    # Remember the current remote revision token so later checks can
+                    # detect same-size updates without treating Xet hashes as SHA-256.
+                    manifest = self.load_manifest()
+                    entry = dict(manifest.get(pack.id) or {})
+                    files_meta = dict(entry.get("files") or {})
+                    changed = False
+                    for filename, etag in seen_etags.items():
+                        meta = dict(files_meta.get(filename) or {})
+                        if not self._clean_etag(meta.get("etag")):
+                            meta["etag"] = etag
+                            files_meta[filename] = meta
+                            changed = True
+                    if changed:
+                        entry["files"] = files_meta
+                        if not entry.get("version"):
+                            entry["version"] = pack.version
+                        manifest[pack.id] = entry
+                        self.save_manifest(manifest)
 
         self.save_update_cache(cache)
         self.config_store.update_ai(last_model_update_check_at=now)

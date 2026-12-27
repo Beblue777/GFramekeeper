@@ -359,6 +359,60 @@ def test_ai_model_auto_and_manual_update_check_and_apply(tmp_path: Path):
         s3 = client.get("/api/ai/settings").json()
         sq_pack_after = next(p for p in s3["packs"] if p["id"] == "squeezenet")
         assert sq_pack_after["update_available"] is False
+        assert sq_pack_after["remote_status"] == "up_to_date"
     finally:
         mr._sha256_file = real_sha_fn
+        rt.shutdown()
+
+
+def test_huggingface_xet_etag_is_not_treated_as_sha256_update(tmp_path: Path):
+    """HF Xet ETags are 64 hex chars and differ from the installed file SHA-256."""
+    from framekeep.models_registry import PACKS_BY_ID
+
+    spec = PACKS_BY_ID["adaface-ir101"]
+    file_sha = spec.files[0].sha256
+    xet_etag = "e423af001c6387227e3c3f1831e2d63753444fa063ecf3ce8c16eb31e2afcc49"
+    payload_size = spec.files[0].size_bytes
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(
+                200,
+                headers={"ETag": f'"{xet_etag}"', "Content-Length": str(payload_size)},
+            )
+        return httpx.Response(404)
+
+    rt = FramekeepRuntime(data_dir=tmp_path / "xet_etag", download_transport=httpx.MockTransport(_handler))
+    try:
+        pack_dir = rt.config_store.model_dir() / spec.id
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        weight = pack_dir / spec.files[0].filename
+        with weight.open("wb") as handle:
+            handle.truncate(payload_size)
+
+        manifest = rt.registry.load_manifest()
+        manifest[spec.id] = {
+            "version": spec.version,
+            "installed_at": 1.0,
+            "files": {
+                spec.files[0].filename: {
+                    "size": payload_size,
+                    "sha256": file_sha,
+                    "path": str(weight),
+                    "etag": xet_etag,
+                }
+            },
+        }
+        rt.registry.save_manifest(manifest)
+
+        client = TestClient(rt.app)
+        ready = next(p for p in client.get("/api/ai/settings").json()["packs"] if p["id"] == spec.id)
+        assert ready["ready"] is True
+
+        chk = client.post("/api/ai/models/check-updates", json={"pack_ids": [spec.id]}).json()
+        pack = next(p for p in chk["packs"] if p["id"] == spec.id)
+        assert spec.id not in chk["updated_pack_ids"]
+        assert pack["update_available"] is False
+        assert pack["remote_status"] == "up_to_date"
+    finally:
         rt.shutdown()

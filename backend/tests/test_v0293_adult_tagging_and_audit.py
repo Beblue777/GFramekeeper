@@ -94,6 +94,8 @@ def test_stashtag_registry_and_strict_readiness(tmp_path: Path):
     assert spec.bundled_eligible is False
     assert {f.filename for f in spec.files} == {"stashtag_model.onnx", "model_vocab.json"}
     assert all(len(f.sha256) == 64 for f in spec.files)
+    assert spec.files[0].sha256 == "816b51e331bb734aedc117b2e6e485843a6656e64469d7432552c5ba53fa1c08"
+    assert spec.files[0].sha256 != "ac4dbc913d032e0d5647a0582c09101f44af602a6d28e2123197fbeb28d24ad8"
     assert PACKS_BY_ID["clip-vit-b32"].tagger_category == "general"
     assert PACKS_BY_ID["adult-content-vit"].tagger_category == "adult"
     assert PACKS_BY_ID["multi-model-vision"].tagger_category == "adult"
