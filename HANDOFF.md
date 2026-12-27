@@ -1,8 +1,29 @@
-# GFramekeep — Multi-Agent Handoff (`HANDOFF.md`)
+# GFramekeep handoff
 
-> **Shared Context:** Developed collaboratively by **Google Antigravity** and **OpenAI Codex**. See [`AGENTS.md`](AGENTS.md) for session start/end rules.
-> **Last Updated:** `2026-12-27` (Asia/Ho_Chi_Minh)
-> **Release Baseline:** **GFramekeep `1.0.4`** | Companion Build **`1004`** | SQLite Schema **`11`**
+Updated 27 December 2026, 21:28 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+
+## Start here
+
+**Local baseline** — The first commit on `master` was `82f4d17`, “Initial baseline before multi-agent workflow” (145 files). Git has no configured remote. The baseline includes the catalogue search and model setup fixes described in section 3.
+
+**Release** — The existing Windows installer, patch and companion ZIP are still version **1.0.4** (companion build **1004**, database schema **11**). They predate the search and model setup fixes. No new executable or installer was built during this update.
+
+**Latest changes** — The commit titled “Antigravity: finished auth screen” updates `HANDOFF.md` and records the existing deletion of the empty `HANDDOFF.md`. Git showed no authentication source changes relative to `82f4d17`. The four tracked `init*.mp4` files are untouched.
+
+**Next task** — Check whether the expected auth screen changes are already in the baseline or in a separate Antigravity workspace. Verify the intended screen before marking it complete. Then follow the fresh checkout checks in section 4.
+
+### Verification on Windows
+
+| Check | Result | When |
+| --- | --- | --- |
+| Catalogue search and bundled model tests | 9 passed | Previous targeted run |
+| Desktop UI | 21 tests passed, TypeScript and Vite production build passed | This update |
+| Offline model verification | All 8 files across 6 packs matched the registry | Previous targeted run |
+| Full backend suite | 147 passed, including the 9 tests above | Previous full run |
+| Native Windows shell | 10 Rust tests passed | Previous full run |
+| iPhone and iPad | Static checks only. Xcode build and device tests remain open. | Release review |
+
+The Python tests emitted deprecation warnings for pytest-asyncio and Starlette TestClient. The Rust linker reported missing MSVC debug symbols. These checks completed successfully.
 
 ---
 
@@ -99,54 +120,45 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
 
 ---
 
-## 3. Current State & What's In Progress
+## 3. Changes in the local baseline since the packaged release
 
-### Completed on 2026-12-27 after the 1.0.4 release
+### Catalogue search and retry
 
-- `backend/framekeep/db.py` registers Unicode case folding and NFC normalization for SQLite and SQLCipher connections. `backend/framekeep/api.py` uses literal substring matching in both catalogue lists, searches displayed `Unidentified #N` names, and normalizes keyword filters. Schema 11 is unchanged. `backend/tests/test_catalogue_search.py` covers both profiles.
-- `frontend/src/App.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/CatalogueStatus.tsx` and `frontend/src/api/cache.ts` distinguish loading, failed requests, cached results and empty lists. Retry preserves the current query. Changing searches cancels previous work, including prefetch. `frontend/src/test/ui.test.tsx` exercises delayed responses, failures and retry with ETags.
-- Updated `README.md` and `docs/BUILD.md` for 1.0.4. Aligned `backend/pyproject.toml` and the root package entries in `frontend/package-lock.json` with the existing app version. Added generated Python egg metadata to `.gitignore`.
-- `scripts/download_bundled_models.py` now reads all six eligible packs from the backend registry, verifies each file before replacement and writes the manifest atomically. `--verify-only` runs offline. `scripts/package_release.py` checks the bundle before replacing a stage, copies only listed models and checks manifest consistency when reusing a stage. `backend/tests/test_bundled_models.py` covers fresh setup, partial manifests, failed replacements, generated vocabulary and packaging.
-- Updated `docs/BUILD.md` with setup and offline verification commands. `.gitignore` excludes downloaded ONNX files and staged FFmpeg and llama.cpp runtimes. Keep the manifest, CLIP vocabulary NPZ, web fonts and licenses in the initial commit.
+- `backend/framekeep/db.py` and `backend/framekeep/api.py` use Unicode case folding and NFC normalization across SQLite and SQLCipher. Both lists match literal `_` and `%`, names, aliases and displayed labels such as `Unidentified #3`. Keyword filters use the same normalization. Schema 11 is unchanged.
+- `frontend/src/App.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/CatalogueStatus.tsx` and `frontend/src/api/cache.ts` distinguish loading, empty results, failures and cached results. Retry retains the current query. Changing searches cancels prior requests and prefetches.
+- Regression coverage lives in `backend/tests/test_catalogue_search.py` and `frontend/src/test/ui.test.tsx`.
 
-### Current state
+### Model setup and packaging
 
-- The working tree includes the search and model setup fixes. The installer, patch, staging directory and companion ZIP in section 2 still represent the previous 1.0.4 build. All three release checksums matched.
-- The isolated clean-PC staging check returned `CLEAN_PC_RUNTIME_OK`. Both the source and staged copies passed verification of all eight model files. A temporary restore using local copies of the seven ONNX weights repaired a two-pack manifest and reused the cache on the second run. Live downloads from upstream and fresh CLIP vocabulary generation were not exercised.
-- **Verification** on Windows returned exit code 0. Backend pytest passed 147 tests in 138.90 seconds, including five new model setup tests, with one Starlette TestClient deprecation warning. The previous UI verification passed 21 Vitest tests and the TypeScript/Vite production build. Tauri passed 10 unit tests with linker warnings about missing MSVC debug symbols. No new release executable or installer was built.
-- **Git state.** On 2026-12-27, `git init` reinitialized the existing repository on `master`. The initial `git add .` includes the empty `HANDDOFF.md` and four `init*.mp4` files. Review those before the first commit. Offline verification passed for all six model packs.
-- **Platform verification gap:** Build `1004` of the iOS companion has only been statically audited on Windows; native macOS/iOS build and device runtime testing are still pending.
+- `scripts/download_bundled_models.py` verifies replacements against the backend registry and writes the six-pack manifest atomically. `scripts/package_release.py` validates the bundle before replacing a stage and checks the manifest again when reusing a stage. See `backend/tests/test_bundled_models.py`.
+- Git tracks the [model manifest](models_bundled/bundled_manifest.json), CLIP vocabulary NPZ, fonts and licenses. `.gitignore` excludes the seven ONNX weights, staged FFmpeg and llama.cpp runtimes, and generated Python package metadata.
+- The isolated Windows runtime returned `CLEAN_PC_RUNTIME_OK`. A temporary restore using local copies of the real weights repaired a partial manifest. A second run reused the cache. Live downloads and fresh CLIP vocabulary generation remain unverified.
+- `README.md` and `docs/BUILD.md` describe the current setup. `backend/pyproject.toml` and `frontend/package-lock.json` now match the 1.0.4 version used by the app.
 
 ---
 
-## 4. Next Step (Immediate Next Task)
+## 4. Next steps
 
-1. **Repo Hygiene & Initial Git Baseline (ask user before deleting stray files):**
-   - Confirm removal of stray root files: empty `HANDDOFF.md` (typo duplicate of `HANDOFF.md`) and test media artifacts `init.mp4`, `init_4k.mp4`, `init_a.mp4`, `init_hevc.mp4`.
-   - Check a fresh checkout using section 1 of [the build guide](docs/BUILD.md). Confirm the seven ONNX files download with matching hashes and the runtime scripts restore FFmpeg and llama.cpp. Keep the current runtime archives if exact reproduction of the 1.0.4 installer is needed.
-   - Create an initial git commit on `master` (respecting `.gitignore`) so future Antigravity ↔ Codex handoffs can use `git log` and `git diff`.
-2. **Real-World Validation (`1.0.4`):**
-   - Install and smoke-test `dist/GFramekeep-1.0.4-x64-setup.exe` on a real video library (verify face scanning throughput, rotated faces, `sheet_only` rescans, and auto-grouping precision/recall).
-   - Build and test `dist/GFramekeepCompanion-1.0.4-Xcode.zip` on **macOS with Xcode 27 / iOS 27.3 SDK** and a physical iPhone/iPad (Face ID/Touch ID unlock, live QR camera pairing, HLS AV1/HEVC/Direct Play seeking, original-file Share sheet, and iPhone Duo size classes).
-3. **Next desktop release**
-   - Smoke-test literal and Unicode searches in both profiles and verify the Retry flow after interrupting the worker. Build the frontend before the Tauri release binary, then stage and package under the next release version.
+1. **Verify a fresh checkout.** Use [section 1 of the build guide](docs/BUILD.md) in a separate directory. Restore the seven ONNX files with `scripts/download_bundled_models.py --skip-fonts`. Run `--verify-only` and confirm six packs and eight files pass. Check that the runtime scripts restore FFmpeg, FFprobe and llama.cpp. Preserve the original runtime copies for reproducing 1.0.4.
+2. **Exercise the desktop changes.** Use a test library in both profiles. Search for `part_1`, `100%`, an accented alias and an unidentified group. Interrupt the test worker, verify the cached-results warning or Retry button, then reconnect and confirm the query is preserved. Check rotated faces, sheet-only rescans and grouping on representative videos.
+3. **Test the companion on macOS and devices.** Build the SwiftUI project in Xcode. Check biometric unlock, QR pairing, HLS seeking, Direct Play, sharing and compact and expanded layouts.
+4. **Prepare the next release.** Build the frontend before the native executable so Tauri embeds the new UI. Update the release version before packaging. The packaging script replaces output files and removes older packages from `dist/`.
 
 ---
 
 ## 5. Watchouts
 
 - **DirectML Quantized ViT Crash Rule:** Keep `create_ort_session(onnx_path, *, prefer_gpu=True, is_quantized=True)` defaulting to `ORT_ENABLE_BASIC` on DirectML. Enabling `ORT_ENABLE_ALL` on INT8 quantized ViT graphs (e.g., `clip-vit-b32-visual.onnx`) triggers a native Windows access violation. Pass `is_quantized=False` **only** for the 5 verified FP32 CNN face models (`SCRFD`, `w600k_r50`, `sface`, `adaface`, `face_occluder`).
-- **Windows pytest.** The previously observed exit code 1 after a passing suite did not recur on either full run in the normal user environment (138 and 142 tests). In the sandbox, using a temp folder inside the project caused the file deletion guard to return 403, and DPAPI could not protect a test secret. Run the suite with the normal Windows user and temp directory.
+- **Windows pytest.** Run the full suite with the normal Windows user and temporary directory. Using a sandbox temp folder inside the project caused the file deletion guard to return 403, and Windows DPAPI could not protect a test secret. The latest full run exited with code 0.
 - **Strict 17-File Xcode Project:** `companion/GFramekeep/GFramekeep.xcodeproj/project.pbxproj` tracks **strictly 17 `.swift` files**. Do not add loose `.swift` files without updating PBX build phases, and keep `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` synced across all 4 build configurations plus `CatalogueViews.swift` fallbacks.
 - **Windows PowerShell 5.1 & Sandbox Rules:**
   - Shell is PowerShell 5.1 — use `;` + `$LASTEXITCODE`, never `&&` or `||`.
   - Use `F:\FramekeeperG\.venv\Scripts\python.exe` for Python/pytest.
   - Prepend `F:\FramekeeperG\.toolchains\node` to `$env:PATH` and invoke `npm.cmd` for frontend commands.
   - Run `scripts\build_tauri.ps1` via `powershell.exe -ExecutionPolicy Bypass -File ...`.
-  - Run `scripts\package_release.py` (invokes `makensis.exe`) outside the sandbox (`BypassSandbox: true`).
+  - The NSIS packaging step invokes `makensis.exe`. Check the output paths before running it.
   - No 30 MB installer splitting — ship one standalone `GFramekeep-X.Y.Z-x64-setup.exe`.
-- **Root files.** The empty `HANDDOFF.md` and four `init*.mp4` files were left untouched.
-- **No Git Commits Yet:** `git log` fails until the first commit is made.
+- **Root files.** Use `HANDOFF.md` for project notes. Ask the user before removing any of the tracked media files.
 - **App Naming:** Always use **GFramekeep** (never legacy `Framekeep` in UI, installer, or companion copy; legacy migration logic in NSIS/backend intentionally keeps `Framekeep` path references).
 
 ---
@@ -168,7 +180,7 @@ $env:PATH = "F:\FramekeeperG\.toolchains\node;$env:PATH"
 # Tauri Rust unit tests + release binary (GFramekeep.exe)
 powershell.exe -ExecutionPolicy Bypass -File F:\FramekeeperG\scripts\build_tauri.ps1 -RunTests -Release
 
-# Clean-PC staging (sandboxed) + NSIS/patch/Xcode packaging (BypassSandbox: true)
+# Release only. These commands replace staging and packaged outputs.
 F:\FramekeeperG\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'scripts'); import package_release; package_release.stage_clean_pc_bundle()"
 F:\FramekeeperG\.venv\Scripts\python.exe F:\FramekeeperG\scripts\package_release.py --skip-stage
 ```
