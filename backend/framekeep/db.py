@@ -541,6 +541,40 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ALTER TABLE videos ADD COLUMN playback_updated_at REAL",
         ],
     ),
+    (
+        13,
+        "Borderline merge review queue and pinned multi-pose actress anchors",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS borderline_suggestions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actress_a INTEGER NOT NULL,
+                actress_b INTEGER NOT NULL,
+                score REAL NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                crop_a TEXT,
+                crop_b TEXT,
+                created_at REAL NOT NULL,
+                resolved_at REAL,
+                UNIQUE(actress_a, actress_b)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_borderline_status ON borderline_suggestions(status, score DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS actress_anchor_faces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actress_id INTEGER NOT NULL REFERENCES actresses(id) ON DELETE CASCADE,
+                observation_id INTEGER REFERENCES face_observations(id) ON DELETE CASCADE,
+                crop_asset_rel TEXT,
+                pose_hint TEXT,
+                created_at REAL NOT NULL,
+                UNIQUE(actress_id, observation_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_anchor_faces_actress ON actress_anchor_faces(actress_id)",
+        ],
+    ),
 ]
 
 

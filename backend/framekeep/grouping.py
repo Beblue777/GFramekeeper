@@ -137,6 +137,369 @@ def _canon_pair(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
 
 
+PINNED_ANCHOR_QUALITY = 48.0
+MAX_PINNED_ANCHORS = 5
+MAX_BORDERLINE_PAIRS = 80
+BORDERLINE_NEAR_MARGIN = 0.06
+FACE_FIRST_MAX_EXTRA = 8
+FACE_FIRST_OFFSETS = (-1.2, -0.6, 0.6, 1.2)
+
+
+def frame_is_dark_or_blurry(bgr: np.ndarray) -> bool:
+    """Cheap pre-check so Face Scan can skip dark, empty, or blurry dense samples."""
+    if bgr is None or getattr(bgr, "size", 0) == 0:
+        return True
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    if float(np.mean(gray)) < 18.0:
+        return True
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 12.0
+
+
+def observation_is_clear_frontal(obs: dict[str, Any]) -> bool:
+    """True when a coarse Face Scan hit is sharp and close to frontal."""
+    return (
+        float(obs.get("sharpness") or 0.0) >= 18.0
+        and float(obs.get("det_score") or 0.0) >= 0.80
+        and abs(float(obs.get("pose_yaw") or 0.0)) <= 0.35
+        and abs(float(obs.get("pose_pitch") or 0.0)) <= 0.30
+    )
+
+
+def plan_face_first_sample_times(
+    duration: float,
+    quality_times: list[float],
+    already: set[float],
+    *,
+    max_extra: int = FACE_FIRST_MAX_EXTRA,
+) -> list[float]:
+    """Plan denser timestamps around clear frontal windows without repeating coarse samples."""
+    planned: list[float] = []
+    seen = {round(float(t), 2) for t in already}
+    for base in quality_times:
+        for dt in FACE_FIRST_OFFSETS:
+            ts = round(min(max(0.5, float(duration) - 0.5), float(base) + dt), 2)
+            if ts in seen:
+                continue
+            seen.add(ts)
+            planned.append(ts)
+            if len(planned) >= max_extra:
+                return planned
+    return planned
+
+
+def _borderline_hold_reason(
+    ev: dict[str, Any],
+    *,
+    lead: float,
+    suppressed: bool,
+    both_multi: bool,
+) -> Optional[str]:
+    """Return a review reason when a pair is close to a merge floor but was held back."""
+    if lead < -0.02:
+        return None
+    mx = float(ev.get("max_sim") or 0.0)
+    anc = float(ev.get("anchor_sim") or 0.0)
+    second = float(ev.get("second_disjoint") or 0.0)
+    reasons: list[str] = []
+    if (STRONG_SINGLE_MERGE_COS - BORDERLINE_NEAR_MARGIN) <= mx < STRONG_SINGLE_MERGE_COS and anc >= 0.50:
+        reasons.append("near_strong_merge")
+    if (
+        both_multi
+        and mx >= (MULTI_POSE_MIN_BEST - BORDERLINE_NEAR_MARGIN)
+        and second >= (MULTI_POSE_MIN_SECOND - BORDERLINE_NEAR_MARGIN)
+        and anc >= 0.46
+    ):
+        reasons.append("near_multipose")
+    if anc >= (CENTROID_MNN_ANCHOR_MIN - BORDERLINE_NEAR_MARGIN) and mx >= (CENTROID_MNN_MAX_MIN - BORDERLINE_NEAR_MARGIN):
+        reasons.append("near_centroid")
+    if suppressed:
+        reasons.append("asnorm_held")
+    if not reasons:
+        return None
+    return ",".join(reasons)
+
+
+def _table_exists(conn: Any, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> int:
+    """Store pending borderline pairs. Resolved Different/Skip decisions are never reopened."""
+    if not pairs or not _table_exists(conn, "borderline_suggestions"):
+        return 0
+    now = time.time()
+    written = 0
+    ranked = sorted(pairs, key=lambda p: float(p.get("score") or 0.0), reverse=True)[:MAX_BORDERLINE_PAIRS]
+    for pair in ranked:
+        a, b = _canon_pair(int(pair["actress_a"]), int(pair["actress_b"]))
+        if a == b:
+            continue
+        if conn.execute(
+            "SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? LIMIT 1",
+            (a, b),
+        ).fetchone():
+            continue
+        if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (a,)).fetchone():
+            continue
+        if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (b,)).fetchone():
+            continue
+        existing = conn.execute(
+            "SELECT id, status FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
+            (a, b),
+        ).fetchone()
+        if existing and str(existing["status"]) in ("different", "skipped", "same"):
+            continue
+        if existing:
+            conn.execute(
+                """
+                UPDATE borderline_suggestions
+                SET score = ?, reason = ?, crop_a = ?, crop_b = ?, status = 'pending', created_at = ?
+                WHERE id = ?
+                """,
+                (
+                    float(pair.get("score") or 0.0),
+                    str(pair.get("reason") or "near_threshold"),
+                    pair.get("crop_a"),
+                    pair.get("crop_b"),
+                    now,
+                    int(existing["id"]),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO borderline_suggestions
+                    (actress_a, actress_b, score, reason, status, crop_a, crop_b, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+                """,
+                (
+                    a,
+                    b,
+                    float(pair.get("score") or 0.0),
+                    str(pair.get("reason") or "near_threshold"),
+                    pair.get("crop_a"),
+                    pair.get("crop_b"),
+                    now,
+                ),
+            )
+        written += 1
+    return written
+
+
+def remap_borderline_after_merges(conn: Any, merges: list[tuple[int, int, float]], committed: set[int]) -> None:
+    """Point pending suggestions at surviving groups and drop pairs that already merged."""
+    if not committed or not _table_exists(conn, "borderline_suggestions"):
+        return
+    absorbed_to_winner = {int(absorbed): int(winner) for winner, absorbed, _score in merges if int(absorbed) in committed}
+    rows = conn.execute(
+        "SELECT id, actress_a, actress_b, status FROM borderline_suggestions WHERE status = 'pending'"
+    ).fetchall()
+    for row in rows:
+        a = absorbed_to_winner.get(int(row["actress_a"]), int(row["actress_a"]))
+        b = absorbed_to_winner.get(int(row["actress_b"]), int(row["actress_b"]))
+        if a == b or not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (a,)).fetchone() or not conn.execute(
+            "SELECT 1 FROM actresses WHERE id = ?", (b,)
+        ).fetchone():
+            conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
+            continue
+        na, nb = _canon_pair(a, b)
+        if (na, nb) != (int(row["actress_a"]), int(row["actress_b"])):
+            clash = conn.execute(
+                "SELECT id FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ? AND id != ?",
+                (na, nb, int(row["id"])),
+            ).fetchone()
+            if clash:
+                conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
+            else:
+                conn.execute(
+                    "UPDATE borderline_suggestions SET actress_a = ?, actress_b = ? WHERE id = ?",
+                    (na, nb, int(row["id"])),
+                )
+
+
+def list_borderline_suggestions(conn: Any) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "borderline_suggestions"):
+        return []
+    rows = conn.execute(
+        """
+        SELECT s.id, s.actress_a, s.actress_b, s.score, s.reason, s.crop_a, s.crop_b, s.created_at,
+               aa.name AS name_a, ab.name AS name_b,
+               (SELECT COUNT(*) FROM videos v WHERE v.primary_actress_id = s.actress_a AND v.probe_status = 'ok' AND v.is_missing = 0) AS videos_a,
+               (SELECT COUNT(*) FROM videos v WHERE v.primary_actress_id = s.actress_b AND v.probe_status = 'ok' AND v.is_missing = 0) AS videos_b
+        FROM borderline_suggestions s
+        JOIN actresses aa ON aa.id = s.actress_a
+        JOIN actresses ab ON ab.id = s.actress_b
+        WHERE s.status = 'pending'
+        ORDER BY s.score DESC, s.id ASC
+        LIMIT 80
+        """
+    ).fetchall()
+    items = []
+    for r in rows:
+        items.append({
+            "id": int(r["id"]),
+            "actress_a": int(r["actress_a"]),
+            "actress_b": int(r["actress_b"]),
+            "name_a": r["name_a"] or f"Unidentified #{r['actress_a']}",
+            "name_b": r["name_b"] or f"Unidentified #{r['actress_b']}",
+            "videos_a": int(r["videos_a"] or 0),
+            "videos_b": int(r["videos_b"] or 0),
+            "score": float(r["score"]),
+            "reason": r["reason"],
+            "crop_a": r["crop_a"],
+            "crop_b": r["crop_b"],
+            "created_at": r["created_at"],
+        })
+    return items
+
+
+def resolve_borderline_suggestion(conn: Any, suggestion_id: int, action: str) -> dict[str, Any]:
+    """Resolve one suggested merge as same person, different, or skip."""
+    if action not in ("same_person", "different", "skip"):
+        raise ValueError("action must be same_person, different, or skip")
+    row = conn.execute("SELECT * FROM borderline_suggestions WHERE id = ?", (suggestion_id,)).fetchone()
+    if not row:
+        raise KeyError("Suggested merge not found")
+    if str(row["status"]) != "pending":
+        raise ValueError("Suggested merge is already resolved")
+    a = int(row["actress_a"])
+    b = int(row["actress_b"])
+    now = time.time()
+    result: dict[str, Any] = {"id": suggestion_id, "action": action, "actress_a": a, "actress_b": b}
+    if action == "skip":
+        conn.execute(
+            "UPDATE borderline_suggestions SET status = 'skipped', resolved_at = ? WHERE id = ?",
+            (now, suggestion_id),
+        )
+        result["status"] = "skipped"
+        return result
+    if action == "different":
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', 0, ?)",
+            (*_canon_pair(a, b), now),
+        )
+        conn.execute(
+            "UPDATE borderline_suggestions SET status = 'different', resolved_at = ? WHERE id = ?",
+            (now, suggestion_id),
+        )
+        result["status"] = "different"
+        return result
+
+    # Same person: prefer the named or lower id as the surviving record, using the existing safe merge.
+    ra = conn.execute("SELECT id, is_named, name FROM actresses WHERE id = ?", (a,)).fetchone()
+    rb = conn.execute("SELECT id, is_named, name FROM actresses WHERE id = ?", (b,)).fetchone()
+    if not ra or not rb:
+        raise KeyError("Actress not found for merge")
+    if ra["is_named"] and not rb["is_named"]:
+        winner, absorbed = a, b
+    elif rb["is_named"] and not ra["is_named"]:
+        winner, absorbed = b, a
+    else:
+        winner, absorbed = (a, b) if a < b else (b, a)
+    merged = merge_actress_records(conn, winner, absorbed, is_manual=True)
+    conn.execute(
+        "UPDATE borderline_suggestions SET status = 'same', resolved_at = ? WHERE id = ?",
+        (now, suggestion_id),
+    )
+    result["status"] = "same"
+    result["merge"] = merged
+    return result
+
+
+def list_anchor_faces(conn: Any, actress_id: int) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "actress_anchor_faces"):
+        return []
+    rows = conn.execute(
+        """
+        SELECT id, actress_id, observation_id, crop_asset_rel, pose_hint, created_at
+        FROM actress_anchor_faces
+        WHERE actress_id = ?
+        ORDER BY id ASC
+        """,
+        (actress_id,),
+    ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "actress_id": int(r["actress_id"]),
+            "observation_id": int(r["observation_id"]) if r["observation_id"] is not None else None,
+            "crop_asset_rel": r["crop_asset_rel"],
+            "pose_hint": r["pose_hint"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+def pin_anchor_face(
+    conn: Any,
+    actress_id: int,
+    *,
+    observation_id: Optional[int] = None,
+    crop_asset_rel: Optional[str] = None,
+) -> dict[str, Any]:
+    if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (actress_id,)).fetchone():
+        raise KeyError("Actress not found")
+    count = int(conn.execute("SELECT COUNT(*) FROM actress_anchor_faces WHERE actress_id = ?", (actress_id,)).fetchone()[0])
+    if count >= MAX_PINNED_ANCHORS:
+        raise ValueError(f"An actress can pin at most {MAX_PINNED_ANCHORS} anchor faces")
+    obs = None
+    if observation_id is not None:
+        obs = conn.execute(
+            "SELECT id, actress_id, crop_asset_rel, pose_yaw FROM face_observations WHERE id = ?",
+            (observation_id,),
+        ).fetchone()
+    elif crop_asset_rel:
+        obs = conn.execute(
+            """
+            SELECT id, actress_id, crop_asset_rel, pose_yaw
+            FROM face_observations
+            WHERE actress_id = ? AND crop_asset_rel = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (actress_id, crop_asset_rel),
+        ).fetchone()
+    if not obs or int(obs["actress_id"] or 0) != actress_id:
+        raise KeyError("Face crop not found on this actress")
+    yaw = float(obs["pose_yaw"] or 0.0)
+    pose_hint = "profile" if abs(yaw) >= 0.35 else "frontal"
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO actress_anchor_faces
+            (actress_id, observation_id, crop_asset_rel, pose_hint, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (actress_id, int(obs["id"]), obs["crop_asset_rel"], pose_hint, time.time()),
+    )
+    row = conn.execute(
+        "SELECT * FROM actress_anchor_faces WHERE actress_id = ? AND observation_id = ?",
+        (actress_id, int(obs["id"])),
+    ).fetchone()
+    return {
+        "id": int(row["id"]),
+        "actress_id": actress_id,
+        "observation_id": int(obs["id"]),
+        "crop_asset_rel": row["crop_asset_rel"],
+        "pose_hint": row["pose_hint"],
+        "pinned_count": int(conn.execute("SELECT COUNT(*) FROM actress_anchor_faces WHERE actress_id = ?", (actress_id,)).fetchone()[0]),
+    }
+
+
+def unpin_anchor_face(conn: Any, actress_id: int, anchor_id: int) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT id FROM actress_anchor_faces WHERE id = ? AND actress_id = ?",
+        (anchor_id, actress_id),
+    ).fetchone()
+    if not row:
+        raise KeyError("Pinned anchor not found")
+    conn.execute("DELETE FROM actress_anchor_faces WHERE id = ?", (anchor_id,))
+    return {"id": anchor_id, "actress_id": actress_id, "unpinned": True}
+
+
 def _is_distinct_frame(fk: Optional[str]) -> bool:
     # An old sliding sheet window can span multiple shots, unlike a tile or a video frame.
     return bool(fk) and (":sheet:legacy_win_" not in fk or ":f" in fk.split(":sheet:legacy_win_", 1)[1])
@@ -1099,7 +1462,7 @@ def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any
             comp = 0.50 * mx + 0.35 * anc + 0.15 * sym + bonus * 0.5
         return {"anchor_sim": anc, "max_sim": mx, "second_disjoint": sec, "sym_mean": sym, "composite": comp}
 
-    hi_tags = ("thumbnail", "sheet_tile", "reference")
+    hi_tags = ("thumbnail", "sheet_tile", "reference", "anchor")
     strong_sheet_or_thumb = bonus = second_any = 0.0
     sf = _stats(g1.embeddings, g2.embeddings, g1.anchor, g2.anchor, MULTI_POSE_MIN_SECOND, sface=True)
     anchor_sim, max_sim = sf["anchor_sim"], sf["max_sim"]
@@ -1540,6 +1903,28 @@ def cluster_face_groups_0153(
     asnorm_rescued = 0
     asnorm_suppressed = 0
     passes_run = 0
+    borderline_pairs: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def _note_borderline(u: int, v: int, score: float, reason: str) -> None:
+        if pass_num != 1:
+            return
+        ga, gb = active[u], active[v]
+        if _is_forbidden_pair(ga, gb):
+            return
+        key = _canon_pair(int(ga.group_id), int(gb.group_id))
+        prev = borderline_pairs.get(key)
+        if prev is not None and float(prev["score"]) >= float(score):
+            return
+        crop_a = ga.best_crop_ref if key[0] == int(ga.group_id) else gb.best_crop_ref
+        crop_b = gb.best_crop_ref if key[1] == int(gb.group_id) else ga.best_crop_ref
+        borderline_pairs[key] = {
+            "actress_a": key[0],
+            "actress_b": key[1],
+            "score": float(score),
+            "reason": reason,
+            "crop_a": crop_a,
+            "crop_b": crop_b,
+        }
     sig_cache: dict[tuple[str, str], dict[str, Any]] = {}
     has_vlm = (vision_batch_reviewer is not None) or (vision_pair_reviewer is not None)
 
@@ -2001,6 +2386,7 @@ def cluster_face_groups_0153(
             via_filename = False
             via_folder = False
             via_vlm = False
+            held_by_asnorm = False
             if is_strong and lead >= (rival_margin * 0.5):
                 accepted = True
             elif is_ensemble_512d and lead >= (rival_margin * 0.6):
@@ -2080,10 +2466,15 @@ def cluster_face_groups_0153(
             ):
                 accepted = False
                 asnorm_suppressed += 1
+                held_by_asnorm = True
 
             if accepted:
                 edge_score = ev["composite"] + (0.04 if via_filename else 0.0)
                 supported_edges.append((edge_score, u, v, via_filename, via_folder))
+            else:
+                hold = _borderline_hold_reason(ev, lead=lead, suppressed=held_by_asnorm, both_multi=both_multi)
+                if hold:
+                    _note_borderline(u, v, float(ev["composite"]), hold)
 
         # Breadth-first VLM batch evaluation: sorts by descending composite so highest-value pairs are reviewed
         # and each GGUF model loads AT MOST ONCE per clustering pass.
@@ -2111,6 +2502,8 @@ def cluster_face_groups_0153(
 
         if not supported_edges or (cancel_check and cancel_check()):
             break
+
+        # Pass-1 pairs that later fail anti-chaining are recorded after the merge loop.
 
         # Constrained Graph Community Detection helper: track supported edge adjacency so
         # weakly bridged barbell sub-communities (>=3 members each) cannot merge via 1 bridge edge!
@@ -2363,6 +2756,11 @@ def cluster_face_groups_0153(
             if via_folder:
                 folder_assisted_ids.append(active[cv].group_id)
 
+        if pass_num == 1:
+            for score, u, v, _vf, _vfold in supported_edges:
+                if cluster_of[u] != cluster_of[v]:
+                    _note_borderline(u, v, float(score), "held_back_conservatively")
+
         if not pass_merges:
             break
 
@@ -2538,6 +2936,7 @@ def cluster_face_groups_0153(
         "asnorm_rescued": asnorm_rescued,
         "asnorm_suppressed": asnorm_suppressed,
         "vision_calls": total_vision_calls,
+        "borderline_pairs": sorted(borderline_pairs.values(), key=lambda p: float(p["score"]), reverse=True)[:MAX_BORDERLINE_PAIRS],
     }
 
 
@@ -3357,6 +3756,37 @@ def scan_video_faces(
                                 break  # Skip burst follow-ups if anchor frame has no usable face
                             if cur_added:
                                 prev_obs = cur_added
+            # Face-first denser sampling around clear, sharp, frontal coarse hits.
+            quality_times: list[float] = []
+            already_ts: set[float] = set()
+            for obs in observations:
+                if obs.get("source_kind") != "frame":
+                    continue
+                ref = str(obs.get("source_ref") or "")
+                if not ref.endswith("s"):
+                    continue
+                try:
+                    ts_val = round(float(ref[:-1]), 2)
+                except ValueError:
+                    continue
+                already_ts.add(ts_val)
+                if observation_is_clear_frontal(obs) and ts_val not in quality_times:
+                    quality_times.append(ts_val)
+            for eidx, ts in enumerate(plan_face_first_sample_times(duration, quality_times, already_ts)):
+                if cancel_check and cancel_check():
+                    return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                frame = None
+                if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                    ok, f = cap.read()
+                    if ok and f is not None and f.size > 0:
+                        frame = f
+                if frame is None:
+                    frame = _extract_frame_ffmpeg(video_path, ts)
+                if frame is None or frame_is_dark_or_blurry(frame):
+                    continue
+                _collect_from_bgr(frame, "frame", f"{ts:.1f}s", f"v{video_id}:ff{eidx}")
+
             # Adaptive denser sampling when initial thumbnail + 6 distinct timestamps yield < 4 quality faces
             def _distinct_core_ts() -> int:
                 return len({o["frame_key"].split("_b")[0] for o in observations if o["source_kind"] != "sheet_tile"})
@@ -4457,6 +4887,24 @@ def merge_actress_records(
             merged_ref_w600k, merged_ref_ada, merged_fprob, now, winner_id,
         ),
     )
+    if _table_exists(conn, "actress_anchor_faces"):
+        conn.execute(
+            "UPDATE OR IGNORE actress_anchor_faces SET actress_id = ? WHERE actress_id = ?",
+            (winner_id, absorbed_id),
+        )
+        conn.execute("DELETE FROM actress_anchor_faces WHERE actress_id = ?", (absorbed_id,))
+        extra = conn.execute(
+            "SELECT id FROM actress_anchor_faces WHERE actress_id = ? ORDER BY id ASC",
+            (winner_id,),
+        ).fetchall()
+        if len(extra) > MAX_PINNED_ANCHORS:
+            for row in extra[MAX_PINNED_ANCHORS:]:
+                conn.execute("DELETE FROM actress_anchor_faces WHERE id = ?", (int(row["id"]),))
+    if _table_exists(conn, "borderline_suggestions"):
+        conn.execute(
+            "DELETE FROM borderline_suggestions WHERE (actress_a = ? AND actress_b = ?) OR (actress_a = ? AND actress_b = ?)",
+            (*_canon_pair(winner_id, absorbed_id), absorbed_id, winner_id),
+        )
     conn.execute("DELETE FROM actresses WHERE id = ?", (absorbed_id,))
     return {"winner_id": winner_id, "absorbed_id": absorbed_id, "merged": True}
 
@@ -5862,13 +6310,34 @@ def auto_group_saved_faces(
         excl_rows = conn.execute("SELECT actress_a, actress_b FROM actress_exclusions").fetchall()
         obs_rows = conn.execute(
             """
-            SELECT actress_id, embedding, aux_embedding, aux_model_id,
+            SELECT id, actress_id, embedding, aux_embedding, aux_model_id,
                    emb_w600k, emb_adaface, fiqa_quality, occlusion_score, female_prob, detector_kind,
                    det_score, sharpness, pose_yaw, pose_pitch, bbox_json, source_kind, crop_asset_rel
             FROM face_observations
             WHERE actress_id IS NOT NULL AND eligible_cross_video = 1
             """
         ).fetchall()
+        pinned_obs_ids: set[int] = set()
+        pinned_rows = []
+        if _table_exists(conn, "actress_anchor_faces"):
+            pinned_obs_ids = {
+                int(r["observation_id"])
+                for r in conn.execute(
+                    "SELECT observation_id FROM actress_anchor_faces WHERE observation_id IS NOT NULL"
+                ).fetchall()
+            }
+            if pinned_obs_ids:
+                ph = ",".join("?" for _ in pinned_obs_ids)
+                pinned_rows = conn.execute(
+                    f"""
+                    SELECT id, actress_id, embedding, aux_embedding, aux_model_id,
+                           emb_w600k, emb_adaface, fiqa_quality, occlusion_score, female_prob, detector_kind,
+                           det_score, sharpness, pose_yaw, pose_pitch, bbox_json, source_kind, crop_asset_rel
+                    FROM face_observations
+                    WHERE id IN ({ph}) AND actress_id IS NOT NULL
+                    """,
+                    tuple(sorted(pinned_obs_ids)),
+                ).fetchall()
         total_face_detections = int(conn.execute("SELECT COUNT(*) FROM face_observations").fetchone()[0])
         video_entry_rows = conn.execute(
             """
@@ -5887,8 +6356,17 @@ def auto_group_saved_faces(
 
     exclusions: set[tuple[int, int]] = {_canon_pair(int(r["actress_a"]), int(r["actress_b"])) for r in excl_rows}
     obs_by_actress: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    seen_obs_ids: set[int] = set()
     for r in obs_rows:
+        rec = dict(r)
+        obs_by_actress[int(r["actress_id"])].append(rec)
+        seen_obs_ids.add(int(r["id"]))
+    for r in pinned_rows:
+        oid = int(r["id"])
+        if oid in seen_obs_ids:
+            continue
         obs_by_actress[int(r["actress_id"])].append(dict(r))
+        seen_obs_ids.add(oid)
     del obs_rows
 
     entries_by_actress: dict[int, list[tuple[str, str]]] = defaultdict(list)
@@ -5916,6 +6394,12 @@ def auto_group_saved_faces(
         raw_obs_list = obs_by_actress.pop(aid, [])
         clean_obs_list = [o for o in raw_obs_list if _is_clean_saved_obs(o)]
         obs_list = clean_obs_list if clean_obs_list else raw_obs_list
+        present_ids = {int(o["id"]) for o in obs_list if o.get("id") is not None}
+        for o in raw_obs_list:
+            oid = int(o.get("id") or 0)
+            if oid in pinned_obs_ids and oid not in present_ids:
+                obs_list.append(o)
+                present_ids.add(oid)
         embs_list: list[np.ndarray] = []
         aux_list: list[Optional[np.ndarray]] = []
         aux_mids: list[Optional[str]] = []
@@ -5956,8 +6440,10 @@ def auto_group_saved_faces(
                 q = float(o["det_score"]) * (1.0 + math.log1p(max(0.0, float(o["sharpness"]))))
             if o["source_kind"] in ("thumbnail", "sheet_tile"):
                 q *= 1.15
+            if int(o.get("id") or 0) in pinned_obs_ids:
+                q = PINNED_ANCHOR_QUALITY
             quals_list.append(q)
-            srcs_list.append(str(o["source_kind"]))
+            srcs_list.append("anchor" if int(o.get("id") or 0) in pinned_obs_ids else str(o["source_kind"]))
             if not best_crop and o["crop_asset_rel"]:
                 best_crop = o["crop_asset_rel"]
 
@@ -6159,6 +6645,8 @@ def auto_group_saved_faces(
         enable_graph_community=enable_asnorm,
         cancel_check=cancel_check,
     )
+    with db.tx() as conn:
+        persist_borderline_suggestions(conn, list(result.get("borderline_pairs") or []))
 
     if progress_cb and not (cancel_check and cancel_check()):
         progress_cb(
@@ -6188,6 +6676,8 @@ def auto_group_saved_faces(
                         committed_ids.add(absorbed_id)
                 except KeyError:
                     continue
+    with db.tx() as conn:
+        remap_borderline_after_merges(conn, merges, committed_ids)
 
     with db.tx() as conn:
         videos_displayed = _recompute_primary_actresses(conn, filter_male_costars=filter_male_costars)
@@ -6474,6 +6964,7 @@ def list_portrait_candidates_for_actress(
             "source_kind": r["source_kind"],
             "video_id": int(r["video_id"]),
             "sharpness": float(r["sharpness"]),
+            "observation_id": int(r["id"]),
         })
     for t in thumbs:
         rel = str(t["thumbnail_rel"]).replace("\\", "/")

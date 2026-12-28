@@ -4,6 +4,24 @@ Updated 28 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Face review queue, pinned anchors, and Videos tab catalogue UX
+
+**Completed** — Auto Grouping now keeps a review queue of borderline pairs, named actresses can pin up to 5 anchor face crops, Face Scan samples more densely around clear frontal windows, and the Videos tab has filter counts, hover scrubbing, multi-select, keyboard navigation, and a quick-view drawer. Schema is 13. Version pins stay 1.0.7 / companion build 1007. No installer, patch, or Xcode package was built.
+
+- Schema 13 adds `borderline_suggestions` and `actress_anchor_faces`. Auto Grouping records near-threshold or conservatively held pairs that are not hard exclusions. `GET /api/actresses/suggested-merges` lists pending pairs with crops, names, video counts, score, and reason. Resolving **Same person** uses the existing manual merge, **Different** writes a `manual_separation`, and **Skip** hides the pair so a later run does not reopen it.
+- Pinned anchors are stored per actress and weighted highest when Auto Grouping builds the centroid. Locked portraits and manual separations are unchanged. The portrait chooser in Actresses can pin or unpin a scan crop, capped at 5.
+- Face Scan still covers the coarse timeline, then samples up to 8 extra frames around sharp frontal hits and skips dark or blurry frames. The `sheet_only` path, `cancel_check`, and the 16-exemplar cap are unchanged.
+- `scripts/eval_grouping_golden.py` copies a catalogue DB, optionally runs Auto Grouping on the copy, and reports pairwise precision, recall, F1, false merges, and missed pairs from a JSON or CSV golden set. Example: `python scripts/eval_grouping_golden.py --db path/to/catalogue.db --golden labels.json`.
+- Videos tab: sort direction sits inside the sort control, active filter chips show a live result count, cards scrub across generated preview frames, hover actions cover Play / Sheet / Watched / rating, multi-select has a bottom batch bar, and arrow keys plus Enter / Space / S / 1–5 work when focus is not in a field. Enter opens a quick-view drawer that can expand to full Video Details.
+
+Touched: `backend/framekeep/__init__.py`, `backend/framekeep/db.py`, `backend/framekeep/grouping.py`, `backend/framekeep/api.py`, `backend/tests/test_v109_grouping_review_and_catalogue_ux.py`, schema assertions in `backend/tests/test_v029_visual_ensemble_and_graph.py`, `backend/tests/test_v102_whole_app_integration_audit.py`, `backend/tests/test_v103_round2_audit_fixes.py`, `backend/tests/test_v104_face_scan_and_grouping_audit.py`, `scripts/eval_grouping_golden.py`, `frontend/src/App.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/Modals.tsx`, `frontend/src/components/VideoHoverThumb.tsx`, `frontend/src/components/VideoQuickDrawer.tsx`, `frontend/src/styles/theme.css`, `frontend/src/types/index.ts`, `frontend/src/test/catalogue-ux.test.tsx`, `README.md`, `HANDOFF.md`.
+
+**Current state** — New backend tests in `test_v109_grouping_review_and_catalogue_ux.py` passed (6), along with schema checks and the HLS/Continue Watching tests. Frontend Vitest passed 30 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 190 passed, 21 failed, 1 skipped. The failures match the previous VM limits: missing gitignored ONNX weights, HLS tests that call `h264_nvenc` without `libcuda.so.1`, plus two folder-homogeneity grouping checks that also fail on the pre-change grouping module here. Rust and Xcode were not built.
+
+**Next step** — On Windows, run Auto-group saved faces, open **Review suggested merges**, and confirm Same person / Different / Skip. Pin two crops on a named actress and rerun grouping. Hover a video card, multi-select, and use the batch bar. Run the golden eval script against a disposable copy of a real catalogue. Re-run the full backend suite on the Windows machine that has the ONNX weights and NVENC. Package only if the user asks.
+
+**Watchouts** — This Linux VM cannot load the gitignored ONNX packs, cannot encode with NVENC, and is not a Windows Tauri or macOS Xcode build machine. Do not add a `.swift` file. Keyboard ratings map 1 Kinda Bad, 2 Decent, 3 Pretty Good, and 4 or 5 Best, because the catalogue has four named ratings. The golden eval script copies the database and never writes the source file. No version bump and no packaging scripts were run.
+
 ### PC HLS fallback, Continue Watching, and folder/actress thumbnail refresh
 
 **Completed** — Three catalogue improvements on top of 1.0.7. Version pins stay 1.0.7 / companion build 1007 / schema 12. No installer, patch, or Xcode package was built.

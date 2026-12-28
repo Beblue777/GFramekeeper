@@ -152,6 +152,32 @@ export interface PortraitCandidate {
   video_id: number;
   sharpness?: number;
   title?: string;
+  observation_id?: number;
+  pinned?: boolean;
+  anchor_id?: number | null;
+}
+
+export interface AnchorFace {
+  id: number;
+  actress_id: number;
+  observation_id: number | null;
+  crop_asset_rel: string | null;
+  pose_hint: string | null;
+  created_at: number;
+}
+
+export interface SuggestedMerge {
+  id: number;
+  actress_a: number;
+  actress_b: number;
+  name_a: string;
+  name_b: string;
+  videos_a: number;
+  videos_b: number;
+  score: number;
+  reason: string;
+  crop_a: string | null;
+  crop_b: string | null;
 }
 
 export interface SavedCollection {
