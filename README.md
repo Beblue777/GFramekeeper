@@ -1,9 +1,9 @@
-# GFramekeep 1.0.4
+# GFramekeep 1.0.5
 
 GFramekeep is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
 
-**Source changes since 1.0.4**  
-Catalogue searches now treat `_` and `%` literally, match Unicode names and aliases across case and accent composition, and find videos by labels such as `Unidentified #3`. The desktop shows a Retry button when a search fails and labels cached results if it cannot refresh them. These changes are in the source tree. The existing 1.0.4 installer and patch predate them.
+**What's new in 1.0.5**  
+Catalogue searches treat `_` and `%` literally, match Unicode names and aliases, and find labels such as `Unidentified #3`. AdaFace IR-101 and StashTag downloads verify the real file SHA-256. Actress Auto Grouping keeps FC2 multipart titles together and no longer splits unnamed folder-matched groups on the next auto-group pass. Folder Scanning keeps the same catalogue entry when a video is renamed or moved, Auto Tagging defaults to CLIP and cleans up stale tags, and AI Settings explains how each feature uses the installed models.
 
 ## Get started
 
@@ -17,8 +17,8 @@ Catalogue searches now treat `_` and `%` literally, match Unicode names and alia
 - **Profiles.** The Default profile opens without a password. Super User uses Argon2id, a SQLCipher database, and AES-GCM encrypted private previews. Press `Ctrl+Shift+L` to lock Super User.
 - **Browsing.** Videos and Actresses support small, medium, large, and list layouts. Track watch status and rate videos as Best, Pretty Good, Decent, or Kinda Bad. Reconnect an offline source when its drive letter changes.
 - **Previews.** Use an existing cover, choose a thumbnail, or generate a cover from a scene. Screenshot sheets sample every 90 seconds below 40 minutes and every 120 seconds for longer videos. The Windows viewer switches between Fit and 100% at native pixel size.
-- **Grouping.** Face scans combine video frames and screenshot tiles. Version 1.0.4 adds rotated face detection, improves rescans of named and locked groups, and keeps manual separations distinct from same-frame exclusions. Review, rename, and merge groups under Actresses.
-- **AI settings.** Bundled models include SCRFD, YuNet, SFace, ArcFace W600K, Face Occluder, a performer role model, and CLIP ViT-B/32. Optional model packs support additional tagging and vision review. Manage downloads and updates in AI Settings. Online performer lookup through Google Cloud Vision and Wikidata is opt-in.
+- **Grouping.** Face scans combine video frames and screenshot tiles. Version 1.0.4 adds rotated face detection, improves rescans of named and locked groups, and keeps manual separations distinct from same-frame exclusions. Version 1.0.5 keeps FC2 multipart titles together and preserves unnamed folder-matched groups across a second auto-group. Review, rename, and merge groups under Actresses.
+- **AI settings.** Bundled models include SCRFD, YuNet, SFace, ArcFace W600K, Face Occluder, a performer role model, and CLIP ViT-B/32. Folder Scanning does not run AI models. Incremental scan relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Face Scanning stores embeddings and does not call Vision Review; if no video needed a new scan, grouping is left to Auto-Group. Default tagging uses CLIP, or StashTag plus CLIP for adult acts. The optional 3-step vision pack reviews borderline Auto Grouping pairs. Apply recommended setup turns that review on only when the pack, llama-server runtime, and 10+ GB VRAM are all available. Manage downloads and updates in AI Settings. Online performer lookup through Google Cloud Vision and Wikidata is opt-in.
 - **Duplicates.** Review byte-identical files first, then likely re-encodes with quality comparisons. Removing a catalogue entry and deleting the original file are separate actions.
 
 ## Architecture
@@ -28,7 +28,7 @@ Catalogue searches now treat `_` and `%` literally, match Unicode names and alia
 | Windows desktop | [Tauri v2 and Rust](src-tauri/src/) | Starts and supervises the local worker, handles native windows and tray mode |
 | Catalogue interface | [React and TypeScript](frontend/src/) | Search, filters, saved collections, AI controls, background job status |
 | Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 11, media scanning, model inference, LAN API and streaming |
-| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1004, TLS pinning, encrypted local cache, Direct Play and HLS |
+| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1005, TLS pinning, encrypted local cache, Direct Play and HLS |
 
 ## Development
 

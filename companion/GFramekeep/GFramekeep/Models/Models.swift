@@ -720,6 +720,7 @@ struct HardwareSummaryDTO: Codable, Sendable {
     let model_disk_free_mb: Int?
     let recommended_pack: String?
     let recommended_review_mode: String?
+    let recommended_use_vision_for_faces: Bool?
     let recommendation_note: String?
 }
 

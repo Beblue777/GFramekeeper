@@ -3166,14 +3166,20 @@ struct CompanionAISettingsView: View {
                         Button("Apply Recommended Setup") {
                             let recMode = full.hardware?.recommended_review_mode ?? "selective"
                             let hasGpu = !(full.hardware?.gpus ?? []).isEmpty
+                            let recVision = full.hardware?.recommended_use_vision_for_faces
+                                ?? (multiModelReady && ((full.hardware?.gpus?.first?.vram_total_mb ?? 0) >= 10000))
                             selectedTagger = recPack
                             reviewMode = recMode
                             preferGpu = hasGpu
+                            useVisionForFaces = recVision
+                            combineAdultWithClip = true
                             Task {
                                 await saveAI([
                                     "selected_tagger": recPack,
                                     "review_mode": recMode,
-                                    "prefer_gpu": hasGpu
+                                    "prefer_gpu": hasGpu,
+                                    "use_vision_for_faces": recVision,
+                                    "combine_adult_with_clip": true
                                 ])
                             }
                         }
@@ -3213,36 +3219,58 @@ struct CompanionAISettingsView: View {
                     }
                 }
 
-                Section("Video Auto-Tagging & Multi-Model Vision") {
+                Section("How PC jobs use these settings") {
+                    Text("Folder Scanning does not run AI models. Incremental scan adds new or changed videos and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full rescan then re-analyzes tags.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Face Scanning detects faces and stores embeddings. It does not call Vision Review. If no video needed a new scan, grouping is left to Auto-Group.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Actress Auto Grouping clusters saved faces. Vision Review, when enabled and ready, checks borderline pairs only.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Auto Tagging uses the active tagger. CLIP ViT-B/32 is the default. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT if StashTag is not installed.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Video Auto-Tagging") {
                     let taggerPacks = full.packs.filter { $0.family != "face" }
                     let isAdultSelected = selectedTagger == "stashtag-adult-onnx"
                         || selectedTagger == "adult-content-vit"
-                        || selectedTagger == "multi-model-vision"
                         || (taggerPacks.first(where: { $0.id == selectedTagger })?.tagger_category == "adult")
                     let isAdultOnnx = selectedTagger == "stashtag-adult-onnx" || selectedTagger == "adult-content-vit"
-                    let showReviewMode = selectedTagger == "multi-model-vision" || useVisionForFaces
 
                     Picker("Tagging Style", selection: Binding(
-                        get: { isAdultSelected ? "adult" : "general" },
+                        get: {
+                            if isAdultSelected { return "adult" }
+                            if selectedTagger == "multi-model-vision" { return "review" }
+                            return "general"
+                        },
                         set: { style in
-                            let target = (style == "adult")
-                                ? (taggerPacks.first(where: { $0.id == "stashtag-adult-onnx" && $0.ready })?.id
-                                    ?? taggerPacks.first(where: { $0.id == "multi-model-vision" && $0.ready })?.id
+                            let target: String
+                            if style == "adult" {
+                                target = taggerPacks.first(where: { $0.id == "stashtag-adult-onnx" && $0.ready })?.id
                                     ?? taggerPacks.first(where: { $0.id == "adult-content-vit" && $0.ready })?.id
-                                    ?? "stashtag-adult-onnx")
-                                : "clip-vit-b32"
+                                    ?? "stashtag-adult-onnx"
+                            } else if style == "review" {
+                                target = "multi-model-vision"
+                            } else {
+                                target = "clip-vit-b32"
+                            }
                             selectedTagger = target
                             if initialized { Task { await saveAI(["selected_tagger": target]) } }
                         }
                     )) {
                         Text("Standard CLIP").tag("general")
                         Text("Adult Movie Models").tag("adult")
+                        Text("Vision Review").tag("review")
                     }
                     .pickerStyle(.segmented)
 
                     Picker("Active Tagging Model", selection: $selectedTagger) {
                         ForEach(taggerPacks) { p in
-                            let cat = (p.tagger_category == "adult") ? " [Adult]" : ""
+                            let cat = (p.tagger_category == "adult") ? " [Adult]" : ((p.id == "multi-model-vision" || p.tagger_category == "review") ? " [Review]" : "")
                             Text("\(p.name)\(cat) (\(p.ready ? "Ready" : p.state))").tag(p.id)
                         }
                     }
@@ -3261,26 +3289,8 @@ struct CompanionAISettingsView: View {
                             }
                     }
 
-                    if showReviewMode {
-                        Picker("Vision Review Mode", selection: $reviewMode) {
-                            Text("Selective review (Default)").tag("selective")
-                            Text("Qwen-only (~6 GB)").tag("qwen_only")
-                            Text("Full review (All 3 models)").tag("full_review")
-                        }
-                        .onChange(of: reviewMode) { _, val in
-                            if initialized { Task { await saveAI(["review_mode": val]) } }
-                        }
-                        if !multiModelReady {
-                            Text(visionRtOk
-                                ? "Multi-model weights not installed yet — download the pack below to enable VLM review."
-                                : "llama-server runtime is missing on PC.")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-
                     DisclosureGroup("About Multi-Model Vision Review") {
-                        Text("Runs Qwen2.5-VL 7B → MiniCPM-V 4.5 → Qwen3.5-9B sequentially via llama-server (one model in VRAM at a time, ~10.5 GB peak VRAM). Best on 20–32 GB GPUs in Selective mode for tricky 2×2 face verification or nuanced scene tagging. For fast bulk tagging, use StashTag or CLIP ViT-B/32.")
+                        Text("Runs Qwen2.5-VL 7B → MiniCPM-V 4.5 → Qwen3.5-9B sequentially via llama-server (one model in VRAM at a time, ~10.5 GB peak VRAM). Best on 20–32 GB GPUs in Selective mode as a second opinion for borderline Auto Grouping pairs. Face Scan does not use these models. For bulk tagging, use StashTag plus CLIP, or CLIP ViT-B/32.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)
@@ -3325,6 +3335,23 @@ struct CompanionAISettingsView: View {
                         .onChange(of: useVisionForFaces) { _, val in
                             if initialized { Task { await saveAI(["use_vision_for_faces": val]) } }
                         }
+                    if selectedTagger == "multi-model-vision" || useVisionForFaces {
+                        Picker("Grouping Vision Review Mode", selection: $reviewMode) {
+                            Text("Selective review (Default)").tag("selective")
+                            Text("Qwen-only (~6 GB)").tag("qwen_only")
+                            Text("Full review (All 3 models)").tag("full_review")
+                        }
+                        .onChange(of: reviewMode) { _, val in
+                            if initialized { Task { await saveAI(["review_mode": val]) } }
+                        }
+                        if !multiModelReady {
+                            Text(visionRtOk
+                                ? "Multi-model weights not installed yet — download the pack below to enable VLM review."
+                                : "llama-server runtime is missing on PC.")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
 
                     DisclosureGroup("Advanced Face & Hardware Pipeline", isExpanded: $showAdvancedPipeline) {
                         Toggle("SCRFD-10GF + 512-D Face Ensemble", isOn: $faceEnsembleEnabled)
@@ -3923,6 +3950,17 @@ struct CompanionJobsView: View {
                         if let gen = sum["generated"]?.intValue { summaryChip("Generated: \(gen)") }
                         if let added = sum["added"]?.intValue { summaryChip("Added: \(added)") }
                         if let up = sum["updated"]?.intValue { summaryChip("Updated: \(up)") }
+                        if let relinked = sum["relinked"]?.intValue, relinked > 0 { summaryChip("Relinked: \(relinked)") }
+                        if let analyzed = sum["analyzed"]?.intValue { summaryChip("Analyzed: \(analyzed)") }
+                        if let aiAnalyzed = sum["ai_analyzed"]?.intValue { summaryChip("AI analyzed: \(aiAnalyzed)") }
+                        if sum["ai_failed"] == nil, let failed = sum["failed"]?.intValue, failed > 0 { summaryChip("Failed: \(failed)") }
+                        if let aiFailed = sum["ai_failed"]?.intValue, aiFailed > 0 { summaryChip("AI failed: \(aiFailed)") }
+                        if let skipped = sum["videos_skipped"]?.intValue, skipped > 0 { summaryChip("Skipped: \(skipped)") }
+                        if case let .array(errors)? = sum["errors"], !errors.isEmpty { summaryChip("Analysis errors: \(errors.count)") }
+                        if case let .array(warnings)? = sum["warnings"], !warnings.isEmpty { summaryChip("Scan warnings: \(warnings.count)") }
+                        if let visionWarning = sum["vision_warning"]?.stringValue, !visionWarning.isEmpty { summaryChip(visionWarning) }
+                        if let analysisWarning = sum["analysis_warning"]?.stringValue, !analysisWarning.isEmpty { summaryChip(analysisWarning) }
+                        if sum["grouping_skipped"]?.boolValue == true { summaryChip("Grouping skipped") }
                     }
                 }
             }
@@ -4244,8 +4282,8 @@ struct CompanionSecuritySettingsView: View {
                         .font(.caption)
                     }
                 }
-                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
-                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1004"
+                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
+                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1005"
                 Text("GFramekeep \(ver) (Build \(build))").font(.caption2).foregroundStyle(.secondary)
                 Button("Sign Out (Keep Trusted Pairing)") {
                     Task { await appState.signOut() }

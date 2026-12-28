@@ -1141,6 +1141,9 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                         cancel_check=cancel,
                     )
                     summary["ai_analyzed"] = int(ares.get("analyzed", 0))
+                    summary["ai_failed"] = int(ares.get("failed", 0))
+                    summary["failed"] = int(ares.get("failed", 0))
+                    summary["errors"] = list(ares.get("errors") or [])[:20]
                     summary["models_used"] = ares.get("models_used", [])
                     summary["vision_calls"] = int(ares.get("vision_calls", 0))
                 else:
@@ -3062,6 +3065,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             else None
         )
         packs = rt.registry.list_packs(review_mode=ai.review_mode)
+        hardware = detect_hardware(model_dir)
+        mm_pack = next((p for p in packs if p.get("id") == "multi-model-vision"), None)
+        hardware["recommended_use_vision_for_faces"] = bool(
+            mm_pack
+            and mm_pack.get("ready")
+            and vision_rt_ok
+            and int(hardware.get("max_vram_mb") or 0) >= 10000
+        )
         updates_available_count = sum(1 for p in packs if p.get("update_available"))
         interval_sec = max(1, int(getattr(ai, "model_update_check_interval_hours", 24) or 24)) * 3600
         last_check = getattr(ai, "last_model_update_check_at", None)
@@ -3094,7 +3105,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             "vision_runtime_available": vision_rt_ok,
             "installed_models_bytes": compute_installed_models_bytes(model_dir),
             "default_model_folder": str(rt.config_store.default_model_dir),
-            "hardware": detect_hardware(model_dir),
+            "hardware": hardware,
             "packs": packs,
             "downloads": rt.downloads.list_statuses(),
             "active_readiness": readiness,

@@ -282,7 +282,8 @@ _VIDEO_EXTS_FOR_STEM: frozenset[str] = frozenset({
     ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mpeg", ".mpg", ".ts", ".mts", ".wmv", ".flv",
 })
 
-_FC2_RE = re.compile(r"(?i)\bfc2[-_\s]?ppv[-_\s]?(\d{5,8})\b")
+# Allow part suffixes such as FC2-PPV-1234567_7; '_' is a word char so a trailing \b would miss them.
+_FC2_RE = re.compile(r"(?i)(?:^|[^a-z0-9])fc2[-_\s]?ppv[-_\s]?(\d{5,8})(?!\d)")
 _STUDIO_CODE_RE = re.compile(r"(?i)(?:^|[^a-z0-9])(?:([a-z]{2,6})-(\d{3,5})|([a-z]{2,6})_?(\d{3,5}))(?=$|[^0-9])")
 _BRACKET_PART_RE = re.compile(r"(?i)[\(\[]\s*(?:(?:part|pt|cd|disc|disk|scene|sc|ep|vol)\s*[-_.]?\s*)?(?:\d{1,3}|[a-f])\s*[\)\]]")
 _DATE_TOKEN_RE = re.compile(r"\b(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}\b")
@@ -4768,14 +4769,106 @@ def _is_clean_saved_obs(o: dict[str, Any]) -> bool:
     return True
 
 
+def _stack_obs_key(ovs: list[dict[str, Any]], key: str) -> Optional[np.ndarray]:
+    vecs = [o[key] for o in ovs if o.get(key) is not None]
+    if not vecs:
+        return None
+    return np.stack(vecs, axis=0).astype(np.float32)
+
+
+def _max_cross_sim(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> Optional[float]:
+    if a is None or b is None or len(a) == 0 or len(b) == 0:
+        return None
+    return float(np.max(a @ b.T))
+
+
+def _anchor_cross_sim(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> Optional[float]:
+    if a is None or b is None or len(a) == 0 or len(b) == 0:
+        return None
+    return float(np.dot(_l2_normalize(np.mean(a, axis=0)), _l2_normalize(np.mean(b, axis=0))))
+
+
+def _step_b_filename_corroborated(
+    obs_a: list[dict[str, Any]],
+    obs_b: list[dict[str, Any]],
+    meta_a: tuple[str, str],
+    meta_b: tuple[str, str],
+    *,
+    source_roots: Optional[set[str]] = None,
+    sig_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+) -> bool:
+    """Keep unnamed multi-video pairs that clustering would merge via filename/folder corroboration."""
+    sf_a = _stack_obs_key(obs_a, "emb_vec")
+    sf_b = _stack_obs_key(obs_b, "emb_vec")
+    if sf_a is None or sf_b is None:
+        return False
+    sf_max = float(np.max(sf_a @ sf_b.T))
+    sf_anc = float(np.dot(_l2_normalize(np.mean(sf_a, axis=0)), _l2_normalize(np.mean(sf_b, axis=0))))
+
+    w_a = _stack_obs_key(obs_a, "w600k")
+    w_b = _stack_obs_key(obs_b, "w600k")
+    ada_a = _stack_obs_key(obs_a, "adaface")
+    ada_b = _stack_obs_key(obs_b, "adaface")
+    w_max = _max_cross_sim(w_a, w_b)
+    w_anc = _anchor_cross_sim(w_a, w_b)
+    ada_max = _max_cross_sim(ada_a, ada_b)
+    ada_anc = _anchor_cross_sim(ada_a, ada_b)
+
+    if ada_max is not None and ada_anc is not None and ada_anc < 0.22 and sf_max < 0.72:
+        return False
+    if w_max is not None and w_anc is not None and w_anc < 0.24 and sf_max < 0.72:
+        return False
+
+    eff_max = sf_max
+    eff_anc = sf_anc
+    if w_max is not None and w_anc is not None:
+        eff_max = max(eff_max, float(w_max) + 0.04)
+        eff_anc = max(eff_anc, float(w_anc) + 0.04)
+    if ada_max is not None and ada_anc is not None:
+        eff_max = max(eff_max, float(ada_max) + 0.05)
+        eff_anc = max(eff_anc, float(ada_anc) + 0.05)
+
+    g1 = GroupProfile(
+        group_id=1,
+        embeddings=sf_a,
+        qualities=np.ones(len(sf_a), dtype=np.float32),
+        video_entries=(meta_a,),
+        w600k_embeddings=w_a,
+        adaface_embeddings=ada_a,
+    )
+    g2 = GroupProfile(
+        group_id=2,
+        embeddings=sf_b,
+        qualities=np.ones(len(sf_b), dtype=np.float32),
+        video_entries=(meta_b,),
+        w600k_embeddings=w_b,
+        adaface_embeddings=ada_b,
+    )
+    clue = compute_filename_pair_clue(g1, g2, sig_cache, source_roots=source_roots)
+    if clue["seq_score"] >= 0.95 and eff_max >= SEQ_EXACT_MAX_MIN and eff_anc >= SEQ_EXACT_ANCHOR_MIN:
+        return True
+    if 0.85 <= float(clue["seq_score"]) < 0.95 and eff_max >= SEQ_SIMILAR_MAX_MIN and eff_anc >= SEQ_SIMILAR_ANCHOR_MIN:
+        return True
+    if clue["folder_score"] >= 0.90 and eff_max >= FOLDER_COHERENT_MAX_MIN and eff_anc >= FOLDER_COHERENT_ANCHOR_MIN:
+        return True
+    if float(clue["pattern_score"]) >= 0.85:
+        if clue["pattern_same_dir"] and eff_max >= PATTERN_SLOT_SAME_DIR_MAX_MIN and eff_anc >= PATTERN_SLOT_SAME_DIR_ANCHOR_MIN:
+            return True
+        if (not clue["pattern_same_dir"]) and eff_max >= PATTERN_SLOT_CROSS_DIR_MAX_MIN and eff_anc >= PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN:
+            return True
+    if clue["cross_folder_label"] and eff_max >= CROSS_FOLDER_LABEL_MAX_MIN and eff_anc >= CROSS_FOLDER_LABEL_ANCHOR_MIN:
+        return True
+    return False
+
+
 def _audit_and_separate_misgrouped_videos(conn: Any) -> dict[str, int]:
     """0.24.0 Self-healing audit: separate misgrouped unlocked videos & co-stars BEFORE re-clustering.
 
     Handles:
     A) Within-video cross-costar decontamination on unlocked videos where old relaxed tracking merged
        distinct faces from separate frames under one actress_id.
-    B) Unnamed, unfavorited, non-reference multi-video groups: decomposes all non-seed unlocked videos
-       back into individual per-video groups so previous false merges are rechecked cleanly from scratch.
+    B) Unnamed, unfavorited, non-reference multi-video groups: ejects visual outliers, while keeping
+       filename/folder-corroborated pairs that clustering is allowed to merge.
     C) Named, favorited, or reference-faced actresses: checks unlocked videos against a fixed ground-truth
        anchor (reference face -> locked videos -> cover seed) and ejects mismatched videos into separate
        unnamed groups so they can re-group with their real actress (while preserving manual locks).
@@ -5118,8 +5211,31 @@ def _audit_and_separate_misgrouped_videos(conn: Any) -> dict[str, int]:
                 compat_mat = ok_mat & (~veto_mat)
                 np.fill_diagonal(compat_mat, True)
                 np.fill_diagonal(veto_mat, False)
+                # Filename/folder corroboration uses lower visual floors than raw purity.
+                # Without this, Step B splits the same unnamed pairs that clustering just merged.
+                step_b_sig_cache: dict[tuple[str, str], dict[str, Any]] = {}
+                for i_b in range(nv):
+                    for j_b in range(i_b + 1, nv):
+                        if bool(compat_mat[i_b, j_b]) or bool(veto_mat[i_b, j_b]):
+                            continue
+                        vid_i = all_vids_b[i_b]
+                        vid_j = all_vids_b[j_b]
+                        meta_i = video_meta.get(vid_i)
+                        meta_j = video_meta.get(vid_j)
+                        if not meta_i or not meta_j:
+                            continue
+                        if _step_b_filename_corroborated(
+                            by_video[vid_i],
+                            by_video[vid_j],
+                            meta_i,
+                            meta_j,
+                            source_roots=source_roots,
+                            sig_cache=step_b_sig_cache,
+                        ):
+                            compat_mat[i_b, j_b] = True
+                            compat_mat[j_b, i_b] = True
                 if bool(np.all(compat_mat)):
-                    continue  # Completely pure group: zero split/merge churn!
+                    continue  # Completely pure or corroborated group: zero split/merge churn!
 
                 if locked_videos:
                     kept_vid = sorted(locked_videos)[0]
@@ -6213,9 +6329,17 @@ def auto_group_saved_faces(
                 if not payload:
                     return out
                 try:
-                    bres = batch_fn(payload, review_mode=review_mode)
+                    try:
+                        bres = batch_fn(payload, review_mode=review_mode, cancel_check=cancel_check)
+                    except TypeError:
+                        bres = batch_fn(payload, review_mode=review_mode)
                     for idx_b, r_b in zip(payload_idxs, bres):
                         out[idx_b] = r_b
+                    batch_warning = getattr(vision_reviewer, "last_batch_warning", None)
+                    if batch_warning:
+                        vision_warning = str(batch_warning)[:240]
+                    if getattr(vision_reviewer, "last_batch_all_failed", False):
+                        vision_disabled = True
                 except Exception as exc:
                     vision_disabled = True
                     vision_warning = str(exc)[:240]
@@ -6225,6 +6349,9 @@ def auto_group_saved_faces(
             vision_batch_cb = _review_pairs_batch
         elif not rt_ok:
             vision_warning = "Ensemble geometric grouping used (llama-server runtime unavailable)."
+        else:
+            reasons = "; ".join(readiness.get("reasons") or []) or "pack is not ready"
+            vision_warning = f"Ensemble geometric grouping used (Multi-model Vision Review is not ready: {reasons})."
 
     result = cluster_face_groups_0153(
         groups,
@@ -6274,25 +6401,16 @@ def auto_group_saved_faces(
             for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
         }
 
-    # Count videos whose actress group membership or primary assignment actually changed after recheck
-    by_before_set: dict[Any, set[int]] = defaultdict(set)
-    for vid, aid_b in before_primary.items():
-        if aid_b is not None:
-            by_before_set[aid_b].add(vid)
-    by_after_set: dict[Any, set[int]] = defaultdict(set)
-    for vid, aid_a in after_primary.items():
-        if aid_a is not None:
-            by_after_set[aid_a].add(vid)
+    # Count videos whose primary actress assignment actually changed after recheck.
     videos_reassigned = sum(
         1
         for vid, b_aid in before_primary.items()
-        if after_primary.get(vid) is None
-        and b_aid is not None
-        or (
-            b_aid is not None
-            and after_primary.get(vid) is not None
-            and by_before_set.get(b_aid, set()) != by_after_set.get(after_primary.get(vid), set())
-        )
+        if b_aid != after_primary.get(vid)
+    )
+    videos_reassigned += sum(
+        1
+        for vid, a_aid in after_primary.items()
+        if vid not in before_primary and a_aid is not None
     )
 
     summary = {
@@ -6418,6 +6536,46 @@ def run_face_scan_job(
             "secondary_face_model": None,
             "aux_backfilled": 0,
             "vision_warning": None,
+            "grouping_skipped": True,
+            "sheet_errors": sheet_errors,
+            "video_errors": video_errors,
+        }
+
+    skip_grouping = videos_scanned == 0
+    if skip_grouping:
+        # Finish grouping left behind by a cancelled or failed face job.
+        with db.read() as conn:
+            last_face_job = conn.execute(
+                """
+                SELECT status FROM job_history
+                WHERE job_type IN ('face_scan_new', 'face_scan_folder', 'face_auto_group')
+                  AND status NOT IN ('running', 'queued')
+                ORDER BY started_at DESC LIMIT 1
+                """
+            ).fetchone()
+        if last_face_job is not None and str(last_face_job["status"]) != "completed":
+            skip_grouping = False
+    if skip_grouping:
+        return {
+            "scope": scope,
+            "source_id": source_id,
+            "videos_scanned": 0,
+            "videos_skipped": videos_skipped,
+            "face_detections": detections_this_run,
+            "groups_examined": 0,
+            "groups_merged": 0,
+            "groups_split": 0,
+            "videos_rechecked": 0,
+            "named_outliers_ejected": 0,
+            "videos_reassigned": 0,
+            "groups_pruned": 0,
+            "videos_displayed": 0,
+            "vision_calls": 0,
+            "used_vision_review": False,
+            "secondary_face_model": None,
+            "aux_backfilled": 0,
+            "vision_warning": None,
+            "grouping_skipped": True,
             "sheet_errors": sheet_errors,
             "video_errors": video_errors,
         }
@@ -6429,7 +6587,11 @@ def run_face_scan_job(
         preview_key=preview_key,
         face_engine=face_engine,
         vision_reviewer=vision_reviewer,
-        progress_cb=lambda stage, p, data: progress_cb(stage, 0.65 + 0.35 * p, data) if progress_cb else None,
+        progress_cb=lambda stage, p, data: progress_cb(
+            stage,
+            0.65 + 0.35 * p,
+            {**data, "face_detections": detections_this_run, "videos_scanned": videos_scanned, "videos_skipped": videos_skipped},
+        ) if progress_cb else None,
         cancel_check=cancel_check,
     )
     return {
@@ -6437,9 +6599,11 @@ def run_face_scan_job(
         "source_id": source_id,
         "videos_scanned": videos_scanned,
         "videos_skipped": videos_skipped,
-        "face_detections": detections_this_run if detections_this_run > 0 else group_summary["face_detections"],
+        "face_detections": detections_this_run,
         "groups_examined": group_summary["groups_examined"],
         "groups_merged": group_summary["groups_merged"],
+        "filename_assisted_merges": group_summary.get("filename_assisted_merges", 0),
+        "folder_assisted_merges": group_summary.get("folder_assisted_merges", 0),
         "groups_split": group_summary.get("groups_split", 0),
         "videos_rechecked": group_summary.get("videos_rechecked", 0),
         "named_outliers_ejected": group_summary.get("named_outliers_ejected", 0),
@@ -6451,6 +6615,7 @@ def run_face_scan_job(
         "secondary_face_model": group_summary.get("secondary_face_model"),
         "aux_backfilled": group_summary.get("aux_backfilled", 0),
         "vision_warning": group_summary.get("vision_warning"),
+        "grouping_skipped": False,
         "sheet_errors": sheet_errors,
         "video_errors": video_errors,
     }

@@ -1,29 +1,30 @@
 # GFramekeep handoff
 
-Updated 27 December 2026, 22:05 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 28 December 2026, 11:55 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
 
 **Local baseline** — The first commit on `master` was `82f4d17`, “Initial baseline before multi-agent workflow” (145 files). Git has no configured remote. The baseline includes the catalogue search and model setup fixes described in section 3.
 
-**Release** — The existing Windows installer, patch and companion ZIP are still version **1.0.4** (companion build **1004**, database schema **11**). They predate the search and model setup fixes. No new executable or installer was built during this update.
+**Release** — Packaged artifacts in `dist/` are version **1.0.5** (companion build **1005**, database schema **11**). The currently installed PC app is still **1.0.4** at `%LOCALAPPDATA%\Programs\GFramekeep` and was left unchanged. Apply `dist/GFramekeep-1.0.5-patch.zip` or run `dist/GFramekeep-1.0.5-x64-setup.exe` after quitting that app.
 
-**Latest changes** — AI Settings download verification now pins the real AdaFace IR-101 and StashTag ONNX SHA-256 digests. Hugging Face currently serves those files with matching sizes, but the previous registry values were Hub Xet hashes, so every completed download failed checksum verification. Update checks no longer treat 64-character Xet ETags as file SHA-256 mismatches. The installed 1.0.4 worker still has the old pins until this source is rebuilt or launched from the repo.
+**Latest changes** — Version pins are 1.0.5 / 1005. Actress Auto Grouping keeps FC2 multipart IDs when a part suffix follows the catalog number, keeps unnamed folder/filename-corroborated groups across a second auto-group, and counts `videos_reassigned` from actual primary-actress changes. After the folder/face/grouping/tagging audit and a second optimization pass, Folder Scanning relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash, metadata tags ignore generic filename tokens such as `pro` and `finish`, analysis prunes stale metadata tags, CLIP scores every sampled frame, Face Scan skips regrouping when no video needed a new scan, and iOS Job Status shows analysis failures and scan warnings. Config schema 3 still migrates an existing `multi-model-vision` tagger to CLIP once.
 
-**Other agents** — After the baseline commit, git only contains `1a624f8` “Antigravity: finished auth screen”, which edits `HANDOFF.md` and the empty `HANDDOFF.md`. No authentication source changed relative to `82f4d17`. The four tracked `init*.mp4` files are untouched.
+**Other agents** — After the baseline commit, git contains `1a624f8` “Antigravity: finished auth screen” (`HANDOFF.md` only) and `de4a001` AdaFace/StashTag SHA-256 pin fix. The four tracked `init*.mp4` files are untouched. The 1.0.5 version bump, grouping audit, packaging edits, tagging-default changes, and both feature audits are committed on `master` and included in the `dist/` packages.
 
-**Next task** — Restart the desktop worker from this source tree, retry AdaFace IR-101 and StashTag downloads, then continue the remaining AI Settings follow-ups in section 4. The auth-screen claim is still unverified.
+**Next task** — The user can install the rebuilt 1.0.5 package or apply the patch. Live `config.json` still has `selected_tagger=multi-model-vision` until the updated worker starts and runs the schema 3 migration. The auth-screen claim is still unverified.
 
 ### Verification on Windows
 
 | Check | Result | When |
 | --- | --- | --- |
-| Catalogue search and bundled model tests | 9 passed | Previous targeted run |
-| Desktop UI | 21 tests passed, TypeScript and Vite production build passed | This update |
-| Offline model verification | All 8 files across 6 packs matched the registry | Previous targeted run |
-| Full backend suite | 148 passed | This update |
-| Native Windows shell | 10 Rust tests passed | This update |
-| Live AdaFace / StashTag download | Both packs reached Ready with the corrected file SHA-256 | This update |
+| Full backend suite | 172 passed | This 1.0.5 package |
+| Desktop UI | 22 tests passed, TypeScript and Vite production build passed | This 1.0.5 package |
+| Native Windows shell | 10 Rust tests passed; release `GFramekeep.exe` is 1.0.5 | This 1.0.5 package |
+| Clean-PC staging | `CLEAN_PC_RUNTIME_OK`; staged worker `/api/health` returned `1.0.5` | This 1.0.5 package |
+| Patch against a copy of the installed 1.0.4 tree | Applied to 1.0.5, then reported already applied on the second run | This 1.0.5 package |
+| Live AdaFace / StashTag download | Both packs reached Ready with the corrected file SHA-256 | Previous update |
+| Live Super User grouping | 1,034 videos; last auto-group examined 3,449 groups in ~3 minutes, then split 953 and merged 600 | Installed 1.0.4 worker, before this package |
 | iPhone and iPad | Static checks only. Xcode build and device tests remain open. | Release review |
 
 The Python tests emitted deprecation warnings for pytest-asyncio and Starlette TestClient. The Rust linker reported missing MSVC debug symbols. These checks completed successfully.
@@ -42,7 +43,7 @@ F:\FramekeeperG\
 ├── backend\tests\                Pytest suite (unit, integration, benchmarks)
 ├── companion\GFramekeep\         Universal SwiftUI iOS/iPadOS Xcode project (17 .swift files)
 ├── models_bundled\               Verified baseline ONNX models + bundled_manifest.json
-├── packaging\staging\            Self-contained clean-PC staging dir (GFramekeep-1.0.4)
+├── packaging\staging\            Self-contained clean-PC staging dir (GFramekeep-1.0.5)
 ├── scripts\                      Build, toolchain, staging, patch, NSIS & benchmark scripts
 ├── docs\                         BUILD.md, INSTALL_AND_UPDATE.md, benchmark JSONs
 ├── dist\                         Packaged release artifacts + checksums/manifest
@@ -85,6 +86,7 @@ F:\FramekeeperG\
   - Sequential `cap.grab()` micro-bursts with FFmpeg fallback, `online_sig` preservation on offline videos, centroid-matched named/favorited/locked rescans, complete `sheet_only` fast path, scan-time `SFace >= 0.96` dedup/cap (`16`/group), `cancel_check` staged-crop cleanup, and batched `IN (...)` crop pruning.
   - `_recompute_primary_actresses` uses `INSTR(fo.frame_key, '_b') > 0` (fixing the SQLite `LIKE '%_b%'` wildcard bug that penalized `thumb` frame keys), scoped `video_ids`/`actress_ids` bulk aggregation, `eligible_cross_video = 0` exclusion when `= 1` exists, and a `weight >= 0.50` floor for `has_female` role tiering.
   - Engineered for 15,000+ groups: cached `GroupProfile` anchors, backwards-compatible 3-tuple/5-tuple `_unpack_centroid_pack`, 16-exemplar self-owner masking in exact & contiguous BLAS-3 GEMM IVF retrieval (5 k-means iters, `nprobe=24`), $O(1)$ `excl_union` checks, connected-component `_is_bucket_coherent` (rejects multi-actress studio folders), single-video unknown-studio `cross_folder_label` guard, `_STUDIO_CODE_RE` date stripping (`>= 3` digits), diverse medoid AS-Norm cohort (`ada_sf` priority + hub exemptions), constrained graph community anti-chaining, vectorized Step B `A @ A.T` outlier-only splitting (with bad-cover core-degree fallback), Step C `clone_manual_seps=False`, single-video-restricted `_consolidate_per_video_saved_evidence` with dynamic exclusions, and `cover_locked` preservation in `merge_actress_records`.
+  - `_FC2_RE` accepts part suffixes such as `FC2-PPV-1234567_7`. Step B keeps unnamed pairs that clustering would merge by filename or folder corroboration. `videos_reassigned` counts videos whose primary actress actually changed.
 - **Companion LAN & Streaming (`lan_server.py`, `streaming.py`):**
   - Persistent remote-access on/off preference across relaunches/forced kills, 730-day TLS cert auto-renewal preserving SPKI pin, Bonjour TXT `port` advertisement, Windows Firewall helper, single active session per companion device, sliding-window auth rate limiting (`429`).
   - HLS v7 fMP4 continuous-window **AV1 (NVENC)** / **HEVC (`hvc1`)** / **H.264** + zero-transcode **Direct Play** (`mp4`/`m4v`/`mov`), revocable/expiring stream URLs, and full-speed `for_share=true` original-file download/share.
@@ -99,31 +101,43 @@ F:\FramekeeperG\
 
 ---
 
-## 2. Completed & What's Working (`GFramekeep 1.0.4` / Build `1004` / Schema `11`)
+## 2. Completed & What's Working (`GFramekeep 1.0.5` / Build `1005` / Schema `11`)
 
-All `1.0.4` Face Scanning & Actress Auto-Grouping audit fixes, version bumps, tests, staging, live probe, and release packaging are complete.
+Version 1.0.5 packaging is complete: Windows installer, cumulative patch for the installed 1.0.4 app, and ready-to-compile Xcode project ZIP. These packages include the tagging defaults and both feature audits.
 
-### Packaged 1.0.4 verification results
+### Packaged 1.0.5 verification results
 | Suite / Check | Result | Notes |
 | --- | --- | --- |
-| **Backend pytest** (`backend/tests`) | **138 passed, 1 warning** (`150.59s`) | Includes new 14-test `test_v104_face_scan_and_grouping_audit.py`, `test_patcher.py` vs `1.0.4` patch ZIP, Olivetti 400-face, 160-video sheet, and 15,024-group scalability benchmarks. Zero failed tests. |
-| **Frontend Vitest + Vite build** | **18/18 passed** (`4.79s`), build OK (`1.95s`) | `tsc && vite build` produced clean `frontend/dist/`. |
-| **Tauri Rust** (`build_tauri.ps1 -RunTests -Release`) | **Passed**, `GFramekeep.exe` **3.59 MB** (`51.40s`) | Zero new Cargo crates. |
-| **iOS Companion Static Audit** | **`files=17 ver=['1.0.4'] build=['1004'] issues=0`** | All 4 `project.pbxproj` configs + `CatalogueViews.swift` fallback strings aligned, delimiters balanced. |
-| **Clean-PC Staging & Live Probe** | **`CLEAN_PC_RUNTIME_OK`** & **`LIVE_STAGED_PROBE_OK`** | Isolated `packaging\staging\GFramekeep-1.0.4\runtime\python\python.exe` (zero `.venv`) served `/api/health` (`version: "1.0.4"`), `/api/ai/settings` (`200`), and shut down cleanly (`rc=0`). |
+| **Backend pytest** (`backend/tests`) | **172 passed, 1 warning** (`158.18s`) | Includes `test_v105_feature_audit_fixes.py` and `test_v105_round2_audit_fixes.py`. |
+| **Frontend Vitest + Vite build** | **22/22 passed**, build OK | `tsc && vite build` produced `frontend/dist/` with `index-DOEj7pex.js`. |
+| **Tauri Rust** (`build_tauri.ps1 -RunTests -Release`) | **10 passed**, `GFramekeep.exe` **3.59 MB**, FileVersion **1.0.5** | Embeds `index-DOEj7pex.js`. |
+| **iOS Companion static check** | **MARKETING_VERSION 1.0.5 / CURRENT_PROJECT_VERSION 1005** in all 4 configs | ZIP contains the 17 Swift files and the new activity chips. |
+| **Clean-PC staging and live launch** | **`CLEAN_PC_RUNTIME_OK`** and **`LIVE_EXE_WORKER_OK` version `1.0.5`** | Isolated staged runtime; installer was not split into 30 MB parts. |
+| **Patch simulation** | Copy of installed 1.0.4 files updated 10 files and reported `already_applied` on the second run | Patch payload matches the staged bundle. Live install was not modified. |
+| **Generated-media scan / tag / face** | Cross-source move kept the same video id; duplicate survivor relinked; stale `Hardcore` metadata was pruned; empty face scan skipped grouping | Isolated temp library |
+| **Live Vision Review** | Qwen2.5-VL, MiniCPM-V 4.5, and Qwen3.5-9B returned usable match / no_match JSON on Olivetti pairs | Round-1 live check; MiniCPM product path still disables thinking, allows 1024 tokens, and falls back to reasoning JSON |
 
 ### Packaged Release Artifacts (`F:\FramekeeperG\dist\`)
 Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and [`dist/RELEASE_MANIFEST.json`](dist/RELEASE_MANIFEST.json):
 
 | Artifact | Size | SHA-256 |
 | --- | --- | --- |
-| `dist/GFramekeep-1.0.4-x64-setup.exe` | `518,368,755` B (494.35 MB) | `b9d3bc66fc4baa9dcc597805d5b779ca0f3df30bba87680e6de98b2d827467fa` |
-| `dist/GFramekeep-1.0.4-patch.zip` | `2,059,895` B (24 files) | `23cf4b2bfc31dd9662810c25117ce8732e3cf235cc06a79ef22eb1eec866a12f` |
-| `dist/GFramekeepCompanion-1.0.4-Xcode.zip` | `795,608` B | `7f51c5bb0dda107a9db184702b8c6f1cfa38c32c153f9a4b0c4fd08875934aae` |
+| `dist/GFramekeep-1.0.5-x64-setup.exe` | `518,364,332` B (494.35 MB) | `e5ac61e3886d39ca2c099a29de95523c8d320dd122db8a27a92cd5bd3d7b14b9` |
+| `dist/GFramekeep-1.0.5-patch.zip` | `2,066,868` B (24 files) | `26f97210a39bd2938d6d3e86c91b37925c93391ba0f444382350f7563b80dd61` |
+| `dist/GFramekeepCompanion-1.0.5-Xcode.zip` | `797,309` B | `71583de3f1a1db1f2e9a5b4ad6a603259e384b07a74f4bb9751d882415cbe307` |
 
 ---
 
-## 3. Changes in the local baseline since the packaged release
+## 3. Changes included in 1.0.5
+
+### Actress Auto Grouping audit
+
+- Live Super User grouping on the installed 1.0.4 worker was functional but unstable: consecutive auto-group runs kept splitting about 900 groups and merging about 600, with 0 named actresses and heavy singleton fragmentation. A folder face scan of the 1,034-video library was in progress during the audit.
+- `backend/framekeep/grouping.py` treated `FC2-PPV-1234567_7` as release `hhd-800` because the FC2 regex required a trailing word boundary and the downloader prefix matched the studio-code pattern. Unsuffixed and part files of the same title therefore failed multipart matching, while different FC2 part files in one folder could look like the same release.
+- Unnamed folder-assisted merges were split by Step B on the next auto-group, then merged again. A throwaway 3-video folder fixture reproduced that churn; after the Step B corroboration keep, the second run reported `groups_split=0` and `groups_merged=0`.
+- `videos_reassigned` counted every video in a changed group. It now counts primary-actress changes only.
+- Last live auto-group had Vision Review enabled, but llama-server returned an empty body (`Expecting value: line 1 column 1`) and grouping continued without VLM help. AdaFace was not in the live face stack.
+- Regression coverage is in `backend/tests/test_grouping_and_benchmarks.py` and `backend/tests/test_v0301_grouping_audit_fixes.py`.
 
 ### Catalogue search and retry
 
@@ -136,23 +150,59 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
 - `scripts/download_bundled_models.py` verifies replacements against the backend registry and writes the six-pack manifest atomically. `scripts/package_release.py` validates the bundle before replacing a stage and checks the manifest again when reusing a stage. See `backend/tests/test_bundled_models.py`.
 - Git tracks the [model manifest](models_bundled/bundled_manifest.json), CLIP vocabulary NPZ, fonts and licenses. `.gitignore` excludes the seven ONNX weights, staged FFmpeg and llama.cpp runtimes, and generated Python package metadata.
 - The isolated Windows runtime returned `CLEAN_PC_RUNTIME_OK`. A temporary restore using local copies of the real weights repaired a partial manifest. A second run reused the cache. Live downloads and fresh CLIP vocabulary generation remain unverified.
-- `README.md` and `docs/BUILD.md` describe the current setup. `backend/pyproject.toml` and `frontend/package-lock.json` now match the 1.0.4 version used by the app.
+- `README.md`, `docs/BUILD.md`, and `docs/INSTALL_AND_UPDATE.md` describe 1.0.5. Version pins in the backend, frontend, Tauri shell, NSIS script, companion project, and packaging scripts match 1.0.5 / 1005.
+
+### Multi-LLM tagging defaults
+
+- Live AI Settings on this PC still use `selected_tagger=multi-model-vision`, `review_mode=selective`, and `use_vision_for_faces=true` because the installed 1.0.4 worker has not been replaced. All six VLM files remain in `F:\Offline AI LLM Models\multi-model-vision` (~17.5 GB). StashTag and AdaFace are not installed. CLIP and Adult-content ViT are installed.
+- Source now treats the 3-step pack as grouping review. `detect_hardware()` recommends `clip-vit-b32` on every VRAM tier. Apply recommended setup also enables `use_vision_for_faces` and `combine_adult_with_clip`. Adult style prefers StashTag, then Adult-content ViT. The VLM pack remains selectable under optional review tagging.
+- Config schema 3 migrates `selected_tagger=multi-model-vision` to `clip-vit-b32` once, then leaves a later manual VLM tagging choice in place. Face Scan still does not call llama-server. Auto Grouping still reviews at most 40 borderline pairs and only adds merges on `match` ≥ 0.72.
+- PC copy lives in `frontend/src/components/AISettingsView.tsx`. Companion copy lives in `companion/GFramekeep/GFramekeep/Views/CatalogueViews.swift`. Regression coverage is in `backend/tests/test_v100_ai_settings_audit_fixes.py`, `backend/tests/test_v0293_adult_tagging_and_audit.py`, and `frontend/src/test/ui.test.tsx`.
+
+### Folder scan, face scan, grouping, and tagging audit
+
+- Folder Scanning ingested generated 122-second videos, skipped nothing unexpected, and refreshed sidecars. A renamed file previously became a new row while the old path was marked missing. Scan now relinks when exactly one vanished catalogue row shares size and quick hash, and Job Status shows the relink count.
+- Metadata tagging previously matched the source-root path, so a library under `Adult Videos\Studio\General` tagged every file Explicit, Professional, and General. Matching now uses the filename plus folders relative to the source root. Canonical labels such as `Explicit` no longer collapse to `Hardcore`.
+- Face Scanning on Olivetti stills found faces and stored embeddings. A second scan of already scanned videos now reports this-run detections (`0`) instead of the catalogue-wide total. Face Scan still does not call llama-server.
+- Auto Grouping merged the two same-identity Olivetti videos and left the other identity separate. Live Vision Review on this PC works: Qwen2.5-VL and Qwen3.5 returned JSON in `content`; MiniCPM-V 4.5 sometimes spent `max_tokens=512` on `reasoning_content` and left `content` empty. `query_vision` now turns thinking off, raises the budget to 1024, and parses reasoning JSON if needed. Failed review batches now set `vision_warning` instead of reporting a successful unused review. If Vision Review is enabled but the pack is not ready, grouping records that warning.
+- Auto Tagging with CLIP analyzed the generated catalogue. Switching taggers now replaces leftover visual tags while keeping manual tags. CLIP pairing for StashTag / Adult-content ViT samples frames across the clip instead of only the first five. Lightweight ImageNet taggers no longer default unmapped classes to Indoor.
+- AI Settings on PC and iOS now explain the four features, keep Grouping Vision Review Mode in the grouping panel, and make Apply recommended setup enable Vision Review only when the pack, runtime, and 10+ GB VRAM are available.
+- Live installed config is still schema 2 with `selected_tagger=multi-model-vision`. `F:\Offline AI LLM Models\Framekeep-weights` still holds six hash-named GGUF files whose sizes match the VLM pack; they were left untouched. Regression coverage is in `backend/tests/test_v105_feature_audit_fixes.py` and `frontend/src/test/ui.test.tsx`.
+
+### Round-2 optimization and bug-fix audit
+
+- Generic filename tokens were tagging ordinary clips: `pro_res_clip.mp4` became Professional, `finish_clip.mp4` became Cumshot, `cam_001.mp4` became Webcam, and similar short synonyms. Those synonyms were removed. Metadata matching now uses precompiled patterns, and incremental scan skips metadata writes when the stored filename tags already match.
+- Analysis previously left stale metadata tags in place and could rewrite a filename tag as visual. Re-analyze now prunes metadata that no longer matches the current path and keeps filename provenance when CLIP agrees.
+- CLIP previously averaged frames before scoring. It now scores each sampled frame and keeps the top 5 labels above threshold. StashTag / Adult-content ViT pairing uses 5 evenly spaced frames. Multi-model review tagging sends 4 evenly spaced frames and normalizes percentage or word confidence values.
+- Metadata matching normalizes hyphens and underscores in both filenames and vocabulary terms, and lets the longest phrase win. `non-explicit` now maps to General. Bare numbers such as `69` are ignored in filenames.
+- Moving a file to another source folder created a new row and marked the old one missing. Deleting one duplicate and renaming the survivor also created a new row. Scan now relinks when exactly one unmatched on-disk file shares size and quick hash with one or more confirmed-missing rows, including across sources. Rows on offline or inaccessible sources are never relinked.
+- Face Scan of already scanned videos still ran a full Auto Grouping pass. If no video needed a new scan, grouping is skipped and Job Status shows that, unless the previous face job was cancelled or failed. iOS activity chips now include relinked, analyzed, failed, analysis errors, and scan warnings.
+- Regression coverage is in `backend/tests/test_v105_round2_audit_fixes.py`.
 
 ---
 
 ## 4. Next steps
 
-1. **Reload the running app from this source.** The live 1.0.4 install still rejects AdaFace and StashTag with the old Xet pins. After restart, download AdaFace IR-101 and confirm Face AI shows AdaFace in the backbone stack. Then download StashTag if adult tagging is needed.
-2. **Verify a fresh checkout.** Use [section 1 of the build guide](docs/BUILD.md) in a separate directory. Restore the seven ONNX files with `scripts/download_bundled_models.py --skip-fonts`. Run `--verify-only` and confirm six packs and eight files pass. Check that the runtime scripts restore FFmpeg, FFprobe and llama.cpp. Preserve the original runtime copies for reproducing 1.0.4.
-3. **Exercise the desktop changes.** Use a test library in both profiles. Search for `part_1`, `100%`, an accented alias and an unidentified group. Interrupt the test worker, verify the cached-results warning or Retry button, then reconnect and confirm the query is preserved. Check rotated faces, sheet-only rescans and grouping on representative videos.
-4. **Test the companion on macOS and devices.** Build the SwiftUI project in Xcode. Check biometric unlock, QR pairing, HLS seeking, Direct Play, sharing and compact and expanded layouts.
-5. **Prepare the next release.** Build the frontend before the native executable so Tauri embeds the new UI. Update the release version before packaging. The packaging script replaces output files and removes older packages from `dist/`.
+1. **Leave installation to the user.** The 1.0.5 source is committed and the `dist/` packages match it. Do not push or install unless asked.
+2. **Update the installed PC app.** Quit GFramekeep, then either run `dist/GFramekeep-1.0.5-x64-setup.exe` or apply the patch:
+   ```powershell
+   $install = "$env:LOCALAPPDATA\Programs\GFramekeep"
+   & "$install\runtime\python\python.exe" -c "import zipfile; zipfile.ZipFile(r'F:\FramekeeperG\dist\GFramekeep-1.0.5-patch.zip').extract('apply_patch.py', r'F:\FramekeeperG\dist')"
+   & "$install\runtime\python\python.exe" F:\FramekeeperG\dist\apply_patch.py F:\FramekeeperG\dist\GFramekeep-1.0.5-patch.zip $install
+   ```
+   Confirm health reports `1.0.5`. Then retry AdaFace IR-101 and StashTag, and rerun Auto-group saved faces twice.
+3. **Verify a fresh checkout.** Use [section 1 of the build guide](docs/BUILD.md) in a separate directory. Restore the seven ONNX files with `scripts/download_bundled_models.py --skip-fonts`. Run `--verify-only` and confirm six packs and eight files pass. Check that the runtime scripts restore FFmpeg, FFprobe and llama.cpp. Preserve the original runtime copies for reproducing 1.0.5.
+4. **Exercise the desktop changes.** Use a test library in both profiles. Search for `part_1`, `100%`, an accented alias and an unidentified group. Interrupt the test worker, verify the cached-results warning or Retry button, then reconnect and confirm the query is preserved. Check rotated faces, sheet-only rescans, FC2 multipart grouping, and a second Auto-group pass on representative videos.
+5. **Test the companion on macOS and devices.** Extract `dist/GFramekeepCompanion-1.0.5-Xcode.zip` and build in Xcode. Check biometric unlock, QR pairing, HLS seeking, Direct Play, sharing and compact and expanded layouts.
+6. **Prepare the next release.** Build the frontend before the native executable so Tauri embeds the new UI. If `CARGO_TARGET_DIR` is set, copy the newly built `GFramekeep.exe` into `src-tauri\target\release\` before packaging. The packaging script replaces output files and removes older packages from `dist/`.
 
 ---
 
 ## 5. Watchouts
 
 - **Hugging Face Xet hashes:** Pin `ModelFileSpec.sha256` to the LFS/file SHA-256 (`lfs.oid` in the Hub API). Do not copy `xetHash` or the CDN ETag. Those 64-character tokens identify the Xet object, not the downloaded ONNX bytes. AdaFace IR-101 and StashTag previously failed for this reason.
+- **FC2 part filenames:** Keep `_FC2_RE` matching `FC2-PPV-1234567_7`. A trailing `\b` misses the part suffix because `_` is a word character, and the leftover `hhd800.com@` prefix is then parsed as studio code `hhd-800`.
+- **Step B vs clustering floors:** Unnamed groups merged by filename or folder corroboration must stay together on the next auto-group. Step B visual purity floors are stricter than those corroboration floors.
 - **DirectML Quantized ViT Crash Rule:** Keep `create_ort_session(onnx_path, *, prefer_gpu=True, is_quantized=True)` defaulting to `ORT_ENABLE_BASIC` on DirectML. Enabling `ORT_ENABLE_ALL` on INT8 quantized ViT graphs (e.g., `clip-vit-b32-visual.onnx`) triggers a native Windows access violation. Pass `is_quantized=False` **only** for the 5 verified FP32 CNN face models (`SCRFD`, `w600k_r50`, `sface`, `adaface`, `face_occluder`).
 - **Windows pytest.** Run the full suite with the normal Windows user and temporary directory. Using a sandbox temp folder inside the project caused the file deletion guard to return 403, and Windows DPAPI could not protect a test secret. The latest full run exited with code 0.
 - **Strict 17-File Xcode Project:** `companion/GFramekeep/GFramekeep.xcodeproj/project.pbxproj` tracks **strictly 17 `.swift` files**. Do not add loose `.swift` files without updating PBX build phases, and keep `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` synced across all 4 build configurations plus `CatalogueViews.swift` fallbacks.
@@ -163,7 +213,15 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
   - Run `scripts\build_tauri.ps1` via `powershell.exe -ExecutionPolicy Bypass -File ...`.
   - The NSIS packaging step invokes `makensis.exe`. Check the output paths before running it.
   - No 30 MB installer splitting — ship one standalone `GFramekeep-X.Y.Z-x64-setup.exe`.
+  - If the environment sets `CARGO_TARGET_DIR`, `scripts\build_tauri.ps1` still reports `src-tauri\target\release\GFramekeep.exe`. Confirm that file's timestamp and FileVersion before packaging, and copy the sandbox-built exe there if Cargo wrote elsewhere.
 - **Root files.** Use `HANDOFF.md` for project notes. Ask the user before removing any of the tracked media files.
+- **Tagging defaults vs live config.** Source schema 3 migrates `multi-model-vision` tagging to CLIP on the next updated worker launch. Do not hand-edit `%LOCALAPPDATA%\GFramekeep\config.json`. The installed 1.0.4 app will keep writing the old tagger until it is replaced. After schema 3, a user can still choose the VLM pack for tagging.
+- **Canonical tags vs synonyms.** Keep canonical vocabulary names registered before synonyms. `Explicit` must stay `Explicit`.
+- **Rename relink.** Relink only when exactly one unmatched on-disk file shares size and quick hash with one or more `confirmed_missing` rows. If two surviving copies share that signature, leave them separate. Prefer the same source and the closest filename when several vanished duplicates remain.
+- **Generic metadata tokens.** Do not restore short synonyms such as `pro`, `cam`, `mix`, `finish`, `toy`, `wet`, or `review`. They previously tagged ordinary filenames.
+- **Face Scan grouping skip.** If `videos_scanned` is 0 and the last face job completed, leave regrouping to Auto-Group. Folder face scan still forces a rescan and then groups.
+- **Vision Review token budget.** MiniCPM-V 4.5 can spend a short completion budget on reasoning and return empty `content`. Keep thinking disabled, `max_tokens` at 1024, and the reasoning-text fallback.
+- **Framekeep-weights copies.** `F:\Offline AI LLM Models\Framekeep-weights` still contains six hash-named GGUF files similar in size to the VLM pack. Do not delete them unless the user asks.
 - **App Naming:** Always use **GFramekeep** (never legacy `Framekeep` in UI, installer, or companion copy; legacy migration logic in NSIS/backend intentionally keeps `Framekeep` path references).
 
 ---

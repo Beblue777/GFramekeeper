@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -71,8 +72,31 @@ def _apply_metadata_tags(conn: Any, video_id: int, file_path: str, source_root: 
     """Apply metadata-derived tags without touching manual tags or explicit user rejections."""
     now = time.time()
     meta_tags = extract_metadata_tags(file_path, source_root)
+    wanted: dict[str, dict[str, object]] = {}
     for item in meta_tags:
         tag = str(item["tag"])
+        if tag:
+            wanted[tag] = item
+
+    existing_meta = conn.execute(
+        "SELECT tag, status FROM video_tags WHERE video_id = ? AND source = 'metadata'",
+        (video_id,),
+    ).fetchall()
+    applied_meta = {str(row["tag"]) for row in existing_meta if row["status"] != "rejected"}
+    rejected_meta = {str(row["tag"]) for row in existing_meta if row["status"] == "rejected"}
+    if applied_meta == (set(wanted) - rejected_meta):
+        return
+
+    for row in existing_meta:
+        if row["status"] == "rejected":
+            continue
+        if row["tag"] not in wanted:
+            conn.execute(
+                "DELETE FROM video_tags WHERE video_id = ? AND tag = ? AND source = 'metadata' AND status != 'rejected'",
+                (video_id, row["tag"]),
+            )
+
+    for tag, item in wanted.items():
         existing = conn.execute(
             "SELECT source, status FROM video_tags WHERE video_id = ? AND tag = ?",
             (video_id, tag),
@@ -89,6 +113,31 @@ def _apply_metadata_tags(conn: Any, video_id: int, file_path: str, source_root: 
                 """,
                 (video_id, tag, float(item["confidence"]), now, now),
             )
+
+
+def _choose_relink_row(
+    candidates: list[dict[str, Any]],
+    source_id: int,
+    new_filename: str = "",
+) -> Optional[dict[str, Any]]:
+    if not candidates:
+        return None
+    new_stem = Path(new_filename).stem.lower()
+
+    def _rank(rd: dict[str, Any]) -> tuple[int, int, int]:
+        old_stem = Path(str(rd.get("filename") or "")).stem.lower()
+        shared = 0
+        for left, right in zip(old_stem, new_stem):
+            if left != right:
+                break
+            shared += 1
+        return (
+            0 if int(rd["source_id"]) == source_id else 1,
+            -shared,
+            int(rd["id"]),
+        )
+
+    return sorted(candidates, key=_rank)[0]
 
 
 def scan_sources(
@@ -125,6 +174,7 @@ def scan_sources(
         "sidecars_updated": 0,
         "confirmed_missing": 0,
         "restored_present": 0,
+        "relinked": 0,
         "warnings": [],
     }
 
@@ -134,9 +184,11 @@ def scan_sources(
     # Load existing DB video map once per scan instead of once per source
     with db.read() as conn:
         _all_db_rows = [dict(r) for r in conn.execute("SELECT * FROM videos").fetchall()]
+        source_roots = {int(r["id"]): str(r["path"]) for r in conn.execute("SELECT id, path FROM sources").fetchall()}
     all_existing_by_path_base: dict[str, dict[str, Any]] = {
         str(Path(rd["path"]).resolve()).lower(): rd for rd in _all_db_rows
     }
+    missing_this_run: set[int] = set()
 
     for s_idx, src in enumerate(sources):
         if cancel_check and cancel_check():
@@ -169,6 +221,7 @@ def scan_sources(
 
         files, walk_clean, walk_warnings = _walk_video_files(Path(root_str))
         summary["warnings"].extend(walk_warnings)
+        disk_path_keys = {str(p).lower() for p in files}
 
         # Snapshot existing DB records for this source AND all sources (guards against overlapping/nested roots)
         all_existing_by_path: dict[str, dict[str, Any]] = dict(all_existing_by_path_base)
@@ -186,6 +239,50 @@ def scan_sources(
                 dir_index_cache[dkey] = cached
             return cached
 
+        # Plan rename/move relinks only for new paths whose size matches a catalogue row that is not on this walk.
+        planned_relink: dict[str, tuple[str, dict[str, Any]]] = {}
+        precomputed_sigs: dict[str, tuple[int, int, str]] = {}
+        new_files = [p for p in files if str(p).lower() not in all_existing_by_path]
+        if walk_clean and new_files:
+            rows_by_size: dict[int, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+            for old_key, rd in all_existing_by_path_base.items():
+                if old_key not in disk_path_keys:
+                    rows_by_size[int(rd["size_bytes"])].append((old_key, rd))
+            unmatched_disk_by_sig: dict[tuple[int, str], list[Path]] = defaultdict(list)
+            for fpath in new_files if rows_by_size else []:
+                if cancel_check and cancel_check():
+                    unmatched_disk_by_sig.clear()
+                    break
+                try:
+                    if fpath.stat().st_size not in rows_by_size:
+                        continue
+                    sig = compute_quick_signature(fpath)
+                except OSError:
+                    continue
+                precomputed_sigs[str(fpath).lower()] = sig
+                unmatched_disk_by_sig[(int(sig[0]), str(sig[2]))].append(fpath)
+
+            for (cand_size, cand_hash), unmatched_files in unmatched_disk_by_sig.items():
+                if len(unmatched_files) != 1:
+                    continue
+                keys_by_id: dict[int, str] = {}
+                candidates: list[dict[str, Any]] = []
+                for old_key, rd in rows_by_size.get(cand_size, []):
+                    if str(rd["quick_hash"]) != cand_hash:
+                        continue
+                    owner_root = source_roots.get(int(rd["source_id"]))
+                    if not owner_root:
+                        continue
+                    # Offline drives and permission errors must never look like a moved file.
+                    state, _reason = check_file_confirmed_missing(str(rd["path"]), owner_root)
+                    if state != "confirmed_missing":
+                        continue
+                    keys_by_id[int(rd["id"])] = old_key
+                    candidates.append(rd)
+                chosen = _choose_relink_row(candidates, sid, unmatched_files[0].name)
+                if chosen is not None:
+                    planned_relink[str(unmatched_files[0]).lower()] = (keys_by_id[int(chosen["id"])], chosen)
+
         total_files = max(1, len(files))
         for f_idx, fpath in enumerate(files):
             if cancel_check and cancel_check():
@@ -202,7 +299,7 @@ def scan_sources(
                 progress_cb(f"Scanning {fpath.name}", frac, summary)
 
             try:
-                size_bytes, mtime_ns, quick_hash = compute_quick_signature(fpath)
+                size_bytes, mtime_ns, quick_hash = precomputed_sigs.get(norm_key) or compute_quick_signature(fpath)
             except OSError as exc:
                 summary["warnings"].append(f"Could not read {fpath}: {exc}")
                 continue
@@ -215,6 +312,38 @@ def scan_sources(
                         f"Skipped overlapping file owned by another source (source_id={other['source_id']}): {fpath}"
                     )
                     continue
+            if existing is None and norm_key in planned_relink:
+                old_key, existing = planned_relink[norm_key]
+                old_title = derive_readable_title(str(existing["filename"]))
+                derived_title = derive_readable_title(fpath.name)
+                new_title = derived_title if str(existing.get("title") or "") == old_title else str(existing.get("title") or derived_title)
+                new_ext = fpath.suffix.lstrip(".").lower()
+                with db.tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                        SET source_id = ?, path = ?, filename = ?, ext = ?, title = ?, is_missing = 0, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (sid, str(fpath), fpath.name, new_ext, new_title, time.time(), int(existing["id"])),
+                    )
+                if int(existing["id"]) in missing_this_run:
+                    missing_this_run.discard(int(existing["id"]))
+                    summary["confirmed_missing"] -= 1
+                existing = dict(existing)
+                existing["source_id"] = sid
+                existing["ext"] = new_ext
+                existing["path"] = str(fpath)
+                existing["filename"] = fpath.name
+                existing["title"] = new_title
+                existing["is_missing"] = 0
+                existing_by_path.pop(old_key, None)
+                existing_by_path[norm_key] = existing
+                all_existing_by_path.pop(old_key, None)
+                all_existing_by_path[norm_key] = existing
+                all_existing_by_path_base.pop(old_key, None)
+                all_existing_by_path_base[norm_key] = existing
+                summary["relinked"] += 1
             same_sig = (
                 existing is not None
                 and int(existing["size_bytes"]) == size_bytes
@@ -239,6 +368,7 @@ def scan_sources(
                         sc = sync_video_sidecars(conn, vid, fpath, prefound=found_sc)
                         summary["sidecars_added"] += sc["added"]
                         summary["sidecars_updated"] += sc["updated"]
+                        _apply_metadata_tags(conn, vid, str(fpath), root_str)
                         need_thumb = bool(generate_thumbs and not existing.get("thumbnail_rel"))
                 if need_thumb:
                     generate_thumbnails_for_video(
@@ -390,6 +520,7 @@ def scan_sources(
                             (time.time(), int(existing["id"])),
                         )
                     summary["confirmed_missing"] += 1
+                    missing_this_run.add(int(existing["id"]))
                 elif state == "offline":
                     with db.tx() as conn:
                         conn.execute(

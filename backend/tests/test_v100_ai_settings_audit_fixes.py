@@ -12,12 +12,13 @@ from fastapi.testclient import TestClient
 
 from framekeep import APP_VERSION
 from framekeep.api import FramekeepRuntime
-from framekeep.models_registry import PACKS_BY_ID
+from framekeep.config import ConfigStore
+from framekeep.models_registry import PACKS_BY_ID, detect_hardware
 from framekeep.vision_ai import LlamaServerBackend
 
 
 def test_v100_settings_validation_deprecated_and_reset_folder(tmp_path: Path):
-    assert APP_VERSION == "1.0.4"
+    assert APP_VERSION == "1.0.5"
     rt = FramekeepRuntime(data_dir=tmp_path / "d100")
     try:
         c = TestClient(rt.app)
@@ -252,3 +253,53 @@ def test_v100_cancel_preserves_ready_and_expanding_multimodel_reuses_verified_fi
         assert events[-1]["state"] == "Ready"
     finally:
         rt.shutdown()
+
+
+def test_hardware_recommends_clip_tagging_and_selective_grouping_review(tmp_path: Path):
+    with patch("framekeep.models_registry._detect_gpus_cached", return_value=[
+        {"name": "NVIDIA GeForce RTX 5090", "vram_total_mb": 32607, "vram_free_mb": 28000},
+    ]):
+        hw = detect_hardware(tmp_path)
+    assert hw["recommended_pack"] == "clip-vit-b32"
+    assert hw["recommended_review_mode"] == "selective"
+    assert "StashTag" in hw["recommendation_note"]
+    assert "Auto Grouping" in hw["recommendation_note"]
+
+    with patch("framekeep.models_registry._detect_gpus_cached", return_value=[
+        {"name": "Mid GPU", "vram_total_mb": 12288, "vram_free_mb": 8000},
+    ]):
+        mid = detect_hardware(tmp_path)
+    assert mid["recommended_pack"] == "clip-vit-b32"
+    assert mid["recommended_review_mode"] == "qwen_only"
+
+
+def test_schema3_migrates_vlm_tagger_to_clip_but_keeps_later_manual_choice(tmp_path: Path):
+    data_dir = tmp_path / "cfg_migrate"
+    data_dir.mkdir()
+    cfg_path = data_dir / "config.json"
+    cfg_path.write_text(
+        """
+        {
+          "config_schema": 2,
+          "ai": {
+            "selected_tagger": "multi-model-vision",
+            "review_mode": "selective",
+            "use_vision_for_faces": true,
+            "combine_adult_with_clip": false
+          }
+        }
+        """.strip(),
+        encoding="utf-8",
+    )
+    store = ConfigStore(data_dir)
+    assert store.config.config_schema == 3
+    assert store.config.ai.selected_tagger == "clip-vit-b32"
+    assert store.config.ai.use_vision_for_faces is True
+    assert store.config.ai.combine_adult_with_clip is True
+    assert store.config.ai.review_mode == "selective"
+
+    store.update_ai(selected_tagger="multi-model-vision")
+    reopened = ConfigStore(data_dir)
+    assert reopened.config.config_schema == 3
+    assert reopened.config.ai.selected_tagger == "multi-model-vision"
+    assert reopened.config.ai.use_vision_for_faces is True

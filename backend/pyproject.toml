@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "framekeep-backend"
-version = "1.0.4"
+version = "1.0.5"
 description = "GFramekeep video catalogue, local AI worker, grouping engine, and LAN companion server"
 requires-python = ">=3.11"
 dependencies = [

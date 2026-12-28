@@ -429,15 +429,16 @@ MODEL_PACKS: tuple[ModelPackSpec, ...] = (
         name="Multi-model Vision Review (Qwen2.5-VL 7B → MiniCPM-V 4.5 → Qwen3.5-9B)",
         version="0.15.3-gguf-q4km",
         family="vision_review",
-        tagger_category="adult",
+        tagger_category="review",
         tasks=("visual_tagging", "vision_review", "face_verification"),
         purpose=(
-            "Sequential 3-stage multimodal vision review: Qwen2.5-VL 7B evaluates first, "
-            "MiniCPM-V 4.5 reviews uncertainty or borderline matches, and Qwen3.5-9B resolves disagreements."
+            "Optional sequential 3-stage vision review for borderline actress-grouping pairs: "
+            "Qwen2.5-VL 7B evaluates first, MiniCPM-V 4.5 reviews uncertainty, and Qwen3.5-9B resolves disagreements. "
+            "Not recommended as the bulk video tagger."
         ),
         best_use_case=(
-            "Target NVIDIA RTX 5090 Founders Edition (32 GB VRAM) with Selective review enabled; "
-            "each model loads sequentially with its matching vision projector."
+            "Use Selective review on 20–32 GB GPUs as a second opinion for Auto Grouping. "
+            "For catalogue tagging, use CLIP ViT-B/32 or StashTag plus CLIP instead."
         ),
         license_name="Apache-2.0 (Qwen2.5-VL / MiniCPM-V / Qwen3.5)",
         license_url="https://www.apache.org/licenses/LICENSE-2.0",
@@ -586,24 +587,24 @@ def detect_hardware(model_dir: Path) -> dict[str, Any]:
 
     if max_vram_mb >= 20000:
         recommended_mode = "selective"
-        recommended_pack = "multi-model-vision"
+        recommended_pack = "clip-vit-b32"
         recommendation_note = (
-            "RTX-class 20+ GB VRAM detected: Multi-model Vision Review in Selective review mode "
-            "(Qwen2.5-VL 7B → MiniCPM-V 4.5 → Qwen3.5-9B loaded sequentially) fits comfortably."
+            "RTX-class 20+ GB VRAM detected: tag with CLIP ViT-B/32, or StashTag plus CLIP for adult acts. "
+            "Keep Multi-model Vision Review in Selective mode for borderline Auto Grouping pairs only."
         )
     elif max_vram_mb >= 10000:
         recommended_mode = "qwen_only"
-        recommended_pack = "multi-model-vision"
+        recommended_pack = "clip-vit-b32"
         recommendation_note = (
-            "10–19 GB VRAM detected: Qwen-only mode (Qwen2.5-VL 7B + projector) or CLIP ViT-B/32 "
-            "is recommended for lower disk and memory overhead."
+            "10–19 GB VRAM detected: tag with CLIP ViT-B/32 or StashTag plus CLIP. "
+            "If grouping review is enabled, Qwen-only mode keeps disk and memory lower than the full 3-step pack."
         )
     else:
         recommended_mode = "qwen_only"
         recommended_pack = "clip-vit-b32"
         recommendation_note = (
-            "Limited GPU VRAM detected (<10 GB): use CLIP ViT-B/32 or MobileNet V2 / SqueezeNet "
-            "for lightweight local tagging (~14–175 MB disk, <1 GB RAM)."
+            "Limited GPU VRAM detected (<10 GB): tag with bundled CLIP ViT-B/32. "
+            "MobileNet V2 / SqueezeNet remain optional lightweight classifiers and should not be treated as scene-accurate taggers."
         )
 
     return {
@@ -618,7 +619,7 @@ def detect_hardware(model_dir: Path) -> dict[str, Any]:
         "setup_profiles": [
             {
                 "id": "selective",
-                "label": "Multi-model Selective review (Recommended on RTX 5090)",
+                "label": "Selective grouping review (Recommended on RTX 5090; tagging stays on CLIP or StashTag)",
                 "disk_gb": 17.4,
                 "peak_vram_gb": 10.5,
                 "ram_gb": 16,

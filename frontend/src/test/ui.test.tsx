@@ -909,7 +909,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.4', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.5', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
@@ -1176,5 +1176,96 @@ describe('Framekeep Catalogue UI guarantees', () => {
     render(<CompanionView />);
     await waitFor(() => expect(screen.getByRole('button', { name: /Refresh status/i })).toBeInTheDocument());
     expect(screen.getByRole('button', { name: /Allow Port/i })).toBeInTheDocument();
+  });
+
+  it('1.0.5: Apply recommended setup writes CLIP tagging and keeps grouping vision review', async () => {
+    const putBodies: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        putBodies.push(body);
+        return jsonResp({
+          profile: 'default',
+          settings: {
+            model_folder: 'D:\\Models',
+            selected_tagger: body.selected_tagger ?? 'clip-vit-b32',
+            review_mode: body.review_mode ?? 'selective',
+            use_vision_for_faces: body.use_vision_for_faces ?? true,
+            combine_adult_with_clip: body.combine_adult_with_clip ?? true,
+            prefer_gpu: body.prefer_gpu ?? true,
+          },
+          hardware: {
+            gpus: [{ name: 'NVIDIA GeForce RTX 5090', vram_total_mb: 32607, vram_free_mb: 29000 }],
+            system_ram_total_mb: 65536,
+            model_disk_free_mb: 500000,
+            recommended_pack: 'clip-vit-b32',
+            recommended_review_mode: 'selective',
+            recommended_use_vision_for_faces: true,
+            recommendation_note: 'Tag with CLIP ViT-B/32. Keep Multi-model Vision Review for Auto Grouping.',
+            setup_profiles: [],
+          },
+          packs: [
+            { id: 'clip-vit-b32', name: 'CLIP ViT-B/32', version: 'v1', installed_version: 'v1', family: 'tagger', tagger_category: 'general', tasks: ['visual_tagging'], purpose: 'Standard', best_use_case: 'General', license_name: 'MIT', bundled_eligible: true, approx_disk_mb: 89, approx_vram_mb: 550, approx_ram_mb: 900, component_models: [], ready: true, state: 'Ready', source_location: 'bundled', update_available: false, missing_files: [], corrupt_files: [], total_download_bytes: 89000000 },
+            { id: 'multi-model-vision', name: 'Multi-model Vision Review', version: '0.15.3', installed_version: '0.15.3', family: 'vision_review', tagger_category: 'review', tasks: ['vision_review'], purpose: '3-stage VLM', best_use_case: 'Grouping review', license_name: 'Apache-2.0', bundled_eligible: false, approx_disk_mb: 17400, approx_vram_mb: 10500, approx_ram_mb: 16384, component_models: ['Qwen2.5-VL 7B', 'MiniCPM-V 4.5', 'Qwen3.5-9B'], ready: true, state: 'Ready', source_location: 'custom', update_available: false, missing_files: [], corrupt_files: [], total_download_bytes: 17000000000 },
+          ],
+          downloads: {},
+          active_readiness: { model_id: body.selected_tagger ?? 'clip-vit-b32', model_name: 'CLIP ViT-B/32', review_mode: 'single', ready: true, state: 'Ready', reasons: [] },
+        });
+      }
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/api/ai/settings')) {
+        return jsonResp({
+          profile: 'default',
+          settings: {
+            model_folder: 'D:\\Models',
+            selected_tagger: 'multi-model-vision',
+            review_mode: 'selective',
+            use_vision_for_faces: true,
+            combine_adult_with_clip: true,
+            prefer_gpu: true,
+          },
+          hardware: {
+            gpus: [{ name: 'NVIDIA GeForce RTX 5090', vram_total_mb: 32607, vram_free_mb: 29000 }],
+            system_ram_total_mb: 65536,
+            model_disk_free_mb: 500000,
+            recommended_pack: 'clip-vit-b32',
+            recommended_review_mode: 'selective',
+            recommended_use_vision_for_faces: true,
+            recommendation_note: 'Tag with CLIP ViT-B/32. Keep Multi-model Vision Review for Auto Grouping.',
+            setup_profiles: [],
+          },
+          packs: [
+            { id: 'clip-vit-b32', name: 'CLIP ViT-B/32', version: 'v1', installed_version: 'v1', family: 'tagger', tagger_category: 'general', tasks: ['visual_tagging'], purpose: 'Standard', best_use_case: 'General', license_name: 'MIT', bundled_eligible: true, approx_disk_mb: 89, approx_vram_mb: 550, approx_ram_mb: 900, component_models: [], ready: true, state: 'Ready', source_location: 'bundled', update_available: false, missing_files: [], corrupt_files: [], total_download_bytes: 89000000 },
+            { id: 'multi-model-vision', name: 'Multi-model Vision Review', version: '0.15.3', installed_version: '0.15.3', family: 'vision_review', tagger_category: 'review', tasks: ['vision_review'], purpose: '3-stage VLM', best_use_case: 'Grouping review', license_name: 'Apache-2.0', bundled_eligible: false, approx_disk_mb: 17400, approx_vram_mb: 10500, approx_ram_mb: 16384, component_models: ['Qwen2.5-VL 7B', 'MiniCPM-V 4.5', 'Qwen3.5-9B'], ready: true, state: 'Ready', source_location: 'custom', update_available: false, missing_files: [], corrupt_files: [], total_download_bytes: 17000000000 },
+          ],
+          downloads: {},
+          active_readiness: { model_id: 'multi-model-vision', model_name: 'Multi-model Vision Review', review_mode: 'selective', ready: true, state: 'Ready', reasons: [] },
+        });
+      }
+      return jsonResp({ profile: 'default', epoch: 1, page: 1, page_size: 48, total: 0, total_pages: 1, items: [], facets: { formats: [], keywords: [], pending_tag_count: 0 } });
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('AI Settings'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /Apply recommended setup/i })).toBeInTheDocument());
+    expect(screen.getByTestId('ai-feature-pipeline-overview')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-review-mode-select')).toBeInTheDocument();
+    expect(screen.getByTestId('tagging-mode-general-btn')).not.toHaveClass('is-selected');
+    fireEvent.click(screen.getByRole('button', { name: /Apply recommended setup/i }));
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]).toMatchObject({
+      selected_tagger: 'clip-vit-b32',
+      review_mode: 'selective',
+      use_vision_for_faces: true,
+      combine_adult_with_clip: true,
+    });
+    await waitFor(() => expect(screen.getByTestId('ai-tagger-select')).toHaveValue('clip-vit-b32'));
+    expect(screen.getByTestId('tagging-mode-general-btn')).toHaveClass('is-selected');
   });
 });

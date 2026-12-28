@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Optional
 
 
@@ -52,19 +53,19 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Professional",
         category="production",
-        synonyms=("professional", "studio", "pro", "commercial", "hd studio"),
+        synonyms=("professional", "studio", "commercial", "hd studio"),
         visual_prompts=("professional studio lighting cinema camera production", "polished studio video"),
     ),
     VocabEntry(
         canonical="Webcam",
         category="production",
-        synonyms=("webcam", "cam", "camshow", "livestream", "live cam"),
+        synonyms=("webcam", "camshow", "livestream", "live cam"),
         visual_prompts=("fixed desktop webcam view bedroom desk computer stream", "webcam broadcast"),
     ),
     VocabEntry(
         canonical="Compilation",
         category="format",
-        synonyms=("compilation", "comp", "pmv", "best of", "mix", "montage"),
+        synonyms=("compilation", "pmv", "best of", "montage"),
         visual_prompts=(),  # Metadata/multi-cut detection rather than single-frame visual guess
         allow_visual=False,
     ),
@@ -77,14 +78,14 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Behind the Scenes",
         category="production",
-        synonyms=("bts", "behind the scenes", "making of", "interview"),
+        synonyms=("bts", "behind the scenes", "making of"),
         visual_prompts=("camera crew film set lighting rig interview microphone",),
     ),
     # Attire & theme
     VocabEntry(
         canonical="Cosplay",
         category="theme",
-        synonyms=("cosplay", "costume", "anime costume", "character costume"),
+        synonyms=("cosplay", "anime costume", "character costume"),
         visual_prompts=("person wearing theatrical cosplay costume and wig", "cosplay outfit"),
     ),
     VocabEntry(
@@ -102,32 +103,32 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Roleplay",
         category="theme",
-        synonyms=("roleplay", "role play", "rp", "scenario", "uniform"),
+        synonyms=("roleplay", "role play", "uniform"),
         visual_prompts=("theatrical roleplay costume uniform office or nurse outfit",),
     ),
     VocabEntry(
         canonical="Fetish / BDSM",
         category="theme",
-        synonyms=("fetish", "bdsm", "bondage", "latex", "leather", "domination", "shibari", "rope"),
+        synonyms=("fetish", "bdsm", "bondage", "latex", "domination", "shibari"),
         visual_prompts=("latex leather harness rope bondage aesthetic", "fetish latex outfit"),
     ),
     VocabEntry(
         canonical="Glamour",
         category="theme",
-        synonyms=("glamour", "boudoir", "softcore", "artistic", "erotica"),
+        synonyms=("glamour", "boudoir", "artistic", "erotica"),
         visual_prompts=("soft boudoir glamour portrait warm lighting",),
     ),
     # Established production / act labels (metadata-derived where visual models cannot reliably establish)
     VocabEntry(
         canonical="Massage",
         category="act",
-        synonyms=("massage", "oil massage", "spa", "oiled"),
+        synonyms=("massage", "oil massage", "oiled"),
         visual_prompts=("spa massage table oil skincare relaxation setting",),
     ),
     VocabEntry(
         canonical="Striptease",
         category="act",
-        synonyms=("striptease", "strip", "dance", "tease", "burlesque"),
+        synonyms=("striptease", "strip", "burlesque"),
         visual_prompts=("stage dance burlesque striptease performance",),
     ),
     VocabEntry(
@@ -140,7 +141,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Couple",
         category="production",
-        synonyms=("couple", "duo", "pair", "two-person"),
+        synonyms=("couple", "duo", "two-person"),
         visual_prompts=(),
         allow_visual=False,
     ),
@@ -164,7 +165,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="General",
         category="content",
-        synonyms=("sfw", "safe", "non-explicit"),
+        synonyms=("sfw", "non-explicit"),
         visual_prompts=("general non-explicit video",),
         allow_visual=True,
         allow_metadata=True,
@@ -173,7 +174,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Hardcore",
         category="act",
-        synonyms=("hardcore", "explicit", "xxx"),
+        synonyms=("hardcore",),
         visual_prompts=("explicit hardcore adult scene",),
         allow_visual=True,
         allow_metadata=True,
@@ -245,7 +246,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Cumshot",
         category="act",
-        synonyms=("facial", "creampie", "finish"),
+        synonyms=("facial", "creampie"),
         visual_prompts=("cumshot",),
         allow_visual=True,
         allow_metadata=True,
@@ -253,7 +254,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Dildo",
         category="act",
-        synonyms=("toy", "sex toy", "vibrator"),
+        synonyms=("sex toy", "vibrator"),
         visual_prompts=("dildo sex toy",),
         allow_visual=True,
         allow_metadata=True,
@@ -413,26 +414,26 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Footwear / Heels",
         category="attire",
-        synonyms=("heels", "high heels", "boots", "feet", "nylons"),
+        synonyms=("heels", "high heels", "boots", "nylons"),
         visual_prompts=("person wearing high heels or knee high boots",),
     ),
     # Ordinary / general content
     VocabEntry(
         canonical="Outdoor",
         category="setting",
-        synonyms=("outdoor", "outdoors", "nature", "beach", "park", "street", "public"),
+        synonyms=("outdoor", "outdoors", "nature", "beach", "park", "street"),
         visual_prompts=("outdoor sunlight trees beach sky or street background",),
     ),
     VocabEntry(
         canonical="Indoor",
         category="setting",
-        synonyms=("indoor", "bedroom", "living room", "hotel", "bathroom", "shower", "kitchen"),
+        synonyms=("indoor", "bedroom", "living room", "hotel", "bathroom", "kitchen"),
         visual_prompts=("indoor room bedroom sofa hotel interior",),
     ),
     VocabEntry(
         canonical="Shower / Bath",
         category="setting",
-        synonyms=("shower", "bath", "bathtub", "jacuzzi", "hot tub", "wet"),
+        synonyms=("shower", "bath", "bathtub", "jacuzzi", "hot tub"),
         visual_prompts=("bathroom tiled shower water droplets or bathtub",),
     ),
     VocabEntry(
@@ -462,7 +463,7 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
     VocabEntry(
         canonical="Tutorial / Documentary",
         category="general",
-        synonyms=("tutorial", "documentary", "lecture", "review", "how-to", "podcast"),
+        synonyms=("tutorial", "documentary", "lecture", "how-to", "podcast"),
         visual_prompts=("presenter speaking to camera desk microphone studio interview",),
     ),
 )
@@ -470,8 +471,39 @@ CONTROLLED_VOCABULARY: tuple[VocabEntry, ...] = (
 _SYNONYM_MAP: dict[str, VocabEntry] = {}
 for _entry in CONTROLLED_VOCABULARY:
     _SYNONYM_MAP[_entry.canonical.lower()] = _entry
+for _entry in CONTROLLED_VOCABULARY:
     for _syn in _entry.synonyms:
-        _SYNONYM_MAP[_syn.lower()] = _entry
+        key = _syn.lower()
+        # Canonical labels always win over another entry's synonym.
+        if key not in _SYNONYM_MAP:
+            _SYNONYM_MAP[key] = _entry
+
+_METADATA_SEPARATORS = re.compile(r"[\s_\-./\\]+")
+
+
+def _normalize_metadata_text(text: str) -> str:
+    return _METADATA_SEPARATORS.sub(" ", text.lower()).strip()
+
+
+def _build_metadata_patterns() -> tuple[tuple[VocabEntry, str, str, re.Pattern[str]], ...]:
+    patterns: list[tuple[VocabEntry, str, str, re.Pattern[str]]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in CONTROLLED_VOCABULARY:
+        if not entry.allow_metadata:
+            continue
+        for token in (entry.canonical.lower(), *entry.synonyms):
+            norm = _normalize_metadata_text(token)
+            # Bare numbers are usually sequence indexes or dates in filenames.
+            if not norm or norm.isdigit() or (entry.canonical, norm) in seen:
+                continue
+            seen.add((entry.canonical, norm))
+            patterns.append((entry, token, norm, re.compile(r"(?<![a-z0-9])" + re.escape(norm) + r"(?![a-z0-9])")))
+    # Longest phrases claim their span first, so "non explicit" does not also match "explicit".
+    patterns.sort(key=lambda item: -len(item[2]))
+    return tuple(patterns)
+
+
+_METADATA_PATTERNS = _build_metadata_patterns()
 
 
 # Terms explicitly outside visual inference (age, ethnicity, orientation, consent).
@@ -520,18 +552,38 @@ def visual_vocabulary_entries(*, include_adult_acts: bool = False) -> list[Vocab
     ]
 
 
+def _metadata_search_parts(file_path: str, folder_path: str = "") -> list[str]:
+    """Return the filename stem + relative folders, excluding the source-root path itself."""
+    path = Path(file_path)
+    parts = [path.stem]
+    if folder_path:
+        try:
+            rel_parent = path.resolve().parent.relative_to(Path(folder_path).resolve())
+            parts.extend(rel_parent.parts)
+        except Exception:
+            parent_name = path.parent.name
+            if parent_name:
+                parts.append(parent_name)
+    elif path.parent.name:
+        parts.append(path.parent.name)
+    return parts
+
+
 def extract_metadata_tags(file_path: str, folder_path: str = "") -> list[dict[str, object]]:
     """Extract metadata-derived controlled vocabulary terms from explicit filename/folder tokens."""
-    text = f"{folder_path} {file_path}".replace("_", " ").replace("-", " ").replace(".", " ")
-    text_lower = f" {text.lower()} "
+    text_lower = " | ".join(_normalize_metadata_text(part) for part in _metadata_search_parts(file_path, folder_path))
     matched: dict[str, dict[str, object]] = {}
+    claimed: list[tuple[int, int]] = []
 
-    for entry in CONTROLLED_VOCABULARY:
-        if not entry.allow_metadata:
+    for entry, token, norm, pattern in _METADATA_PATTERNS:
+        if norm not in text_lower:
             continue
-        for token in (entry.canonical.lower(), *entry.synonyms):
-            pattern = r"(?<![a-z0-9])" + re.escape(token) + r"(?![a-z0-9])"
-            if re.search(pattern, text_lower):
+        for m in pattern.finditer(text_lower):
+            start, end = m.span()
+            if any(start < c_end and end > c_start for c_start, c_end in claimed):
+                continue
+            claimed.append((start, end))
+            if entry.canonical not in matched:
                 matched[entry.canonical] = {
                     "tag": entry.canonical,
                     "source": "metadata",
@@ -539,8 +591,7 @@ def extract_metadata_tags(file_path: str, folder_path: str = "") -> list[dict[st
                     "matched_term": token,
                     "category": entry.category,
                 }
-                break
-    return list(matched.values())
+    return [matched[e.canonical] for e in CONTROLLED_VOCABULARY if e.canonical in matched]
 
 
 def serialize_vocabulary() -> list[dict[str, object]]:

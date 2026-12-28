@@ -838,6 +838,17 @@ def test_filename_sequence_clue_matching_and_generic_exclusions():
     c_mp = compute_filename_pair_clue(_g(1, folder_a, "SSIS-456-CD1.mp4"), _g(2, folder_a, "SSIS-456-CD2.mp4"))
     assert c_mp["seq_score"] == 1.0 and c_mp["kind"] == "exact_multipart"
 
+    c_fc2 = compute_filename_pair_clue(
+        _g(30, folder_a, "hhd800.com@FC2-PPV-1234567.mp4"),
+        _g(31, folder_a, "hhd800.com@FC2-PPV-1234567_7.mp4"),
+    )
+    assert c_fc2["seq_score"] == 1.0 and c_fc2["kind"] == "exact_multipart"
+    c_fc2_parts = compute_filename_pair_clue(
+        _g(32, folder_a, "FC2-PPV-1234567_6.mp4"),
+        _g(33, folder_a, "FC2-PPV-1234567_7.mp4"),
+    )
+    assert c_fc2_parts["seq_score"] == 1.0 and c_fc2_parts["kind"] == "exact_multipart"
+
     # 2. Same-folder exact sequence (ASCII + CJK)
     c_seq = compute_filename_pair_clue(_g(3, folder_a, "Jane_Doe_Beach_01.mp4"), _g(4, folder_a, "Jane_Doe_Beach_02.mp4"))
     assert c_seq["seq_score"] == 1.0 and c_seq["kind"] == "exact_sequence"
@@ -854,6 +865,7 @@ def test_filename_sequence_clue_matching_and_generic_exclusions():
         (_g(10, folder_a, "Jane_Doe_Beach_01.mp4"), _g(11, folder_b, "Jane_Doe_Beach_02.mp4")),  # different folders
         (_g(12, folder_a, "SSIS-456.mp4"), _g(13, folder_a, "SSIS-457.mp4")),                    # distinct catalog IDs
         (_g(14, folder_a, "FC2-PPV-1234567.mp4"), _g(15, folder_a, "FC2-PPV-1234568.mp4")),      # distinct FC2 IDs
+        (_g(28, folder_a, "hhd800.com@FC2-PPV-1234567_1.mp4"), _g(29, folder_a, "hhd800.com@FC2-PPV-1234568_1.mp4")),  # distinct FC2 parts with downloader prefix
         (_g(16, folder_a, "VID_0001.mp4"), _g(17, folder_a, "VID_0002.mp4")),                    # generic camera
         (_g(18, folder_a, "IMG_01.mp4"), _g(19, folder_a, "IMG_02.mp4")),                        # generic camera
         (_g(20, folder_a, "001.mp4"), _g(21, folder_a, "002.mp4")),                              # numeric only

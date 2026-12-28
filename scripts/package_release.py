@@ -1,10 +1,10 @@
-"""Build and verify ALL GFramekeep 1.0.4 release artifacts:
+"""Build and verify ALL GFramekeep 1.0.5 release artifacts:
 
 1. Clean-PC self-contained staging directory (Tauri exe + standalone Python 3.12 + runtime packages +
    FFmpeg/FFprobe + llama-server GGUF runtime + bundled YuNet/SFace/SCRFD/ArcFace W600K/Face Occluder/Role/CLIP models + notices & docs) — verified via isolated launch!
-2. Single Windows x64 NSIS installer: `dist/GFramekeep-1.0.4-x64-setup.exe`.
-3. Cumulative atomic patch archive: `dist/GFramekeep-1.0.4-patch.zip`.
-4. Universal iPhone/iPad Xcode project archive: `dist/GFramekeepCompanion-1.0.4-Xcode.zip`.
+2. Single Windows x64 NSIS installer: `dist/GFramekeep-1.0.5-x64-setup.exe`.
+3. Cumulative atomic patch archive: `dist/GFramekeep-1.0.5-patch.zip`.
+4. Universal iPhone/iPad Xcode project archive: `dist/GFramekeepCompanion-1.0.5-Xcode.zip`.
 5. Master `dist/RELEASE_CHECKSUMS.txt` & `dist/RELEASE_MANIFEST.json`.
 """
 
@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from download_bundled_models import prepare_models  # noqa: E402
 
 DIST = ROOT / "dist"
-STAGE = ROOT / "packaging" / "staging" / "GFramekeep-1.0.4"
+STAGE = ROOT / "packaging" / "staging" / "GFramekeep-1.0.5"
 CHUNK_BYTES = 30 * 1024 * 1024  # ~30 MB per numbered part ZIP
 
 # Exclude dev-only / test-only packages from clean-PC runtime bundle
@@ -140,9 +140,9 @@ def stage_clean_pc_bundle() -> Path:
         json.dumps(
             {
                 "app": "GFramekeep",
-                "version": "1.0.4",
-                "includes": ["0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"],
-                "applied_patches": ["gframekeep-1.0.4-full-rebuild"],
+                "version": "1.0.5",
+                "includes": ["0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5"],
+                "applied_patches": ["gframekeep-1.0.5-full-rebuild"],
                 "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
             indent=2,
@@ -202,7 +202,7 @@ def stage_clean_pc_bundle() -> Path:
 
 def build_nsis_installer(stage_dir: Path) -> Path:
     DIST.mkdir(parents=True, exist_ok=True)
-    out_exe = DIST / "GFramekeep-1.0.4-x64-setup.exe"
+    out_exe = DIST / "GFramekeep-1.0.5-x64-setup.exe"
     makensis = ROOT / ".toolchains" / "nsis" / "makensis.exe"
     if not makensis.is_file():
         raise FileNotFoundError(f"makensis.exe not found at {makensis}")
@@ -373,7 +373,7 @@ pause
 
 
 def package_companion_xcode_zip() -> dict[str, object]:
-    out_zip = DIST / "GFramekeepCompanion-1.0.4-Xcode.zip"
+    out_zip = DIST / "GFramekeepCompanion-1.0.5-Xcode.zip"
     comp_root = ROOT / "companion" / "GFramekeep"
     if not (comp_root / "GFramekeep.xcodeproj" / "project.pbxproj").is_file():
         raise FileNotFoundError("GFramekeep.xcodeproj not found")
@@ -399,7 +399,7 @@ def package_companion_xcode_zip() -> dict[str, object]:
 
 def main() -> None:
     import argparse
-    parser = argparse.ArgumentParser(description="Package GFramekeep 1.0.4 release artifacts")
+    parser = argparse.ArgumentParser(description="Package GFramekeep 1.0.5 release artifacts")
     parser.add_argument("--skip-stage", action="store_true")
     parser.add_argument("--skip-nsis", action="store_true")
     parser.add_argument("--split-parts", action="store_true", help="Optionally split installer into ~30 MB numbered parts")
@@ -416,13 +416,13 @@ def main() -> None:
         stage_clean_pc_bundle()
 
     DIST.mkdir(parents=True, exist_ok=True)
-    # Remove any superseded Framekeep / 0.15.x-1.0.3 artifacts in dist/
-    for pat in ("Framekeep-*", "FramekeepCompanion-*", "*0.15.*", "*0.16.*", "*0.17.*", "*0.18.*", "*0.19.*", "*0.20.*", "*0.21.*", "*0.22.*", "*0.23.*", "*0.24.*", "*0.25.*", "*0.26.*", "*0.27.*", "*0.28.0*", "*0.28.1*", "*0.29.0*", "*0.29.1*", "*0.29.2*", "*0.29.3*", "*0.30.0*", "*0.30.1*", "*0.30.2*", "*0.30.3*", "*0.30.4*", "*1.0.0*", "*1.0.1*", "*1.0.2*", "*1.0.3*"):
+    # Remove any superseded Framekeep / 0.15.x-1.0.4 artifacts in dist/
+    for pat in ("Framekeep-*", "FramekeepCompanion-*", "*0.15.*", "*0.16.*", "*0.17.*", "*0.18.*", "*0.19.*", "*0.20.*", "*0.21.*", "*0.22.*", "*0.23.*", "*0.24.*", "*0.25.*", "*0.26.*", "*0.27.*", "*0.28.0*", "*0.28.1*", "*0.29.0*", "*0.29.1*", "*0.29.2*", "*0.29.3*", "*0.30.0*", "*0.30.1*", "*0.30.2*", "*0.30.3*", "*0.30.4*", "*1.0.0*", "*1.0.1*", "*1.0.2*", "*1.0.3*", "*1.0.4*"):
         for old in DIST.glob(pat):
             if old.is_file():
                 old.unlink()
 
-    installer_exe = (DIST / "GFramekeep-1.0.4-x64-setup.exe") if args.skip_nsis else build_nsis_installer(STAGE)
+    installer_exe = (DIST / "GFramekeep-1.0.5-x64-setup.exe") if args.skip_nsis else build_nsis_installer(STAGE)
     if not installer_exe.is_file():
         raise FileNotFoundError(f"Installer executable not found: {installer_exe}")
 
@@ -444,12 +444,12 @@ def main() -> None:
             "reassembly_verified": False,
         }
 
-    patch_info = create_patch.build_patch_zip(DIST / "GFramekeep-1.0.4-patch.zip")
+    patch_info = create_patch.build_patch_zip(DIST / "GFramekeep-1.0.5-patch.zip")
     comp_info = package_companion_xcode_zip()
 
     checksum_lines = [
         f"{installer_sha}  {installer_exe.name}",
-        f"{patch_info['sha256']}  GFramekeep-1.0.4-patch.zip",
+        f"{patch_info['sha256']}  GFramekeep-1.0.5-patch.zip",
         f"{comp_info['sha256']}  {comp_info['filename']}",
     ]
     for p in parts_report["parts"]:
@@ -458,14 +458,14 @@ def main() -> None:
     (DIST / "RELEASE_CHECKSUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
     manifest = {
         "app": "GFramekeep",
-        "version": "1.0.4",
+        "version": "1.0.5",
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "windows_installer": parts_report,
         "patch_archive": patch_info,
         "companion_xcode_zip": comp_info,
     }
     (DIST / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print("\n[SUCCESS] All GFramekeep 1.0.4 release artifacts built and verified in dist/!")
+    print("\n[SUCCESS] All GFramekeep 1.0.5 release artifacts built and verified in dist/!")
 
 
 if __name__ == "__main__":

@@ -56,10 +56,14 @@ def _parse_face_verdict(raw_dict: Any) -> tuple[str, float]:
     else:
         verdict = "uncertain"
 
-    raw_c = raw_dict.get("confidence", 0.5)
-    conf = 0.5
+    return (verdict, _parse_confidence(raw_dict.get("confidence", 0.5), 0.5))
+
+
+def _parse_confidence(raw_c: Any, default: float) -> float:
+    """Normalize a VLM confidence value (fraction, percentage, or word) into [0, 1]."""
+    conf = default
     if isinstance(raw_c, bool):
-        conf = 0.5
+        conf = default
     elif isinstance(raw_c, (int, float)):
         conf = float(raw_c)
     elif isinstance(raw_c, str):
@@ -68,7 +72,7 @@ def _parse_face_verdict(raw_dict: Any) -> tuple[str, float]:
             try:
                 conf = float(s[:-1].strip()) / 100.0
             except ValueError:
-                conf = 0.5
+                conf = default
         elif s in ("high", "very_high", "very high"):
             conf = 0.85
         elif s in ("medium", "moderate"):
@@ -79,13 +83,19 @@ def _parse_face_verdict(raw_dict: Any) -> tuple[str, float]:
             try:
                 conf = float(s)
             except ValueError:
-                conf = 0.5
+                conf = default
     if not np.isfinite(conf):
-        conf = 0.5
+        conf = default
     if 1.0 < conf <= 100.0:
         conf = conf / 100.0
-    conf = float(max(0.0, min(1.0, conf)))
-    return (verdict, conf)
+    return float(max(0.0, min(1.0, conf)))
+
+
+def _vlm_tag_items(out: dict[str, Any]) -> list[dict[str, Any]]:
+    items = out.get("tags")
+    if not isinstance(items, list):
+        return []
+    return [x for x in items if isinstance(x, dict) and x.get("tag")]
 
 
 def _decide_face_verdict(verdicts: list[tuple[str, float]], *, has_stage3: bool = False) -> tuple[str, float]:
@@ -250,7 +260,7 @@ class ClipViTB32Tagger:
         in_name = self._sess.get_inputs()[0].name
         out_names = [o.name for o in self._sess.get_outputs()]
 
-        img_embs = []
+        best_by_tag: dict[str, float] = {}
         for frame in frames:
             inp = self._preprocess(frame)
             outputs = self._sess.run(None, {in_name: inp})
@@ -263,25 +273,57 @@ class ClipViTB32Tagger:
                 emb = outputs[0][0]
             emb = emb.astype(np.float32)
             emb = emb / (np.linalg.norm(emb) + 1e-8)
-            img_embs.append(emb)
+            sims = (self._text_embs @ emb).astype(np.float32)
+            base_sim = float(np.max(self._baseline @ emb)) if self._baseline is not None else 0.18
+            for idx, score in enumerate(sims):
+                label = canonicalize_tag(self._labels[int(idx)])
+                if not label or not is_allowed_visual_tag(label):
+                    continue
+                # Require reasonable visual cosine alignment above neutral baseline
+                if float(score) >= max(0.205, base_sim + 0.015):
+                    prev = best_by_tag.get(label)
+                    if prev is None or float(score) > prev:
+                        best_by_tag[label] = float(score)
 
-        mean_img = np.mean(np.stack(img_embs, axis=0), axis=0)
-        mean_img = mean_img / (np.linalg.norm(mean_img) + 1e-8)
-        sims = (self._text_embs @ mean_img).astype(np.float32)
-        base_sim = float(np.max(self._baseline @ mean_img)) if self._baseline is not None else 0.18
-
-        ranked_idx = np.argsort(-sims)
+        ranked = sorted(best_by_tag.items(), key=lambda kv: kv[1], reverse=True)[:max(0, top_k)]
         results: list[dict[str, Any]] = []
-        for idx in ranked_idx[:top_k]:
-            label = canonicalize_tag(self._labels[int(idx)])
-            score = float(sims[int(idx)])
-            if not is_allowed_visual_tag(label):
-                continue
-            # Require reasonable visual cosine alignment above neutral baseline
-            if score >= max(0.205, base_sim + 0.015):
-                conf = round(min(0.99, max(0.50, (score - 0.16) * 4.2)), 3)
-                results.append({"tag": label, "confidence": conf, "source": "visual", "model_used": "clip-vit-b32"})
+        for label, score in ranked:
+            conf = round(min(0.99, max(0.50, (score - 0.16) * 4.2)), 3)
+            results.append({"tag": label, "confidence": conf, "source": "visual", "model_used": "clip-vit-b32"})
         return results
+
+
+def _extract_vision_message_text(payload: dict[str, Any]) -> str:
+    """Prefer assistant content, then reasoning text when thinking models exhaust max_tokens."""
+    try:
+        message = payload["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("llama-server response missing vision content") from exc
+    if not isinstance(message, dict):
+        raise RuntimeError("llama-server response missing vision content")
+    for key in ("content", "reasoning_content", "reasoning"):
+        text = str(message.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _evenly_spaced_frames(frames: list[np.ndarray], count: int) -> list[np.ndarray]:
+    if count <= 0 or not frames:
+        return []
+    if len(frames) <= count:
+        return list(frames)
+    if count == 1:
+        return [frames[len(frames) // 2]]
+    last = len(frames) - 1
+    idxs = [int(round(i * last / float(count - 1))) for i in range(count)]
+    seen: set[int] = set()
+    picked: list[np.ndarray] = []
+    for idx in idxs:
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(frames[idx])
+    return picked
 
 
 def _parse_vlm_json(text: str) -> dict[str, Any]:
@@ -441,11 +483,12 @@ class StandardOnnxClassifier:
                 else:
                     results.append({"tag": "General", "confidence": round(min(0.99, max(0.50, 1.0 - score)), 3), "source": "visual", "model_used": self.pack_id})
         else:
-            # Coarse ImageNet bucket mapping for ResNet-18 / MobileNet V2 / SqueezeNet
+            # Coarse ImageNet bucket mapping for ResNet-18 / MobileNet V2 / SqueezeNet.
+            # Unmapped classes emit no tag; defaulting everything to Indoor is not reliable.
             top_idx = int(np.argmax(probs))
             top_prob = float(probs[top_idx])
             if top_prob >= 0.15:
-                # Map high-level ImageNet ranges into safe controlled-vocab general tags
+                tag = ""
                 if 430 <= top_idx <= 460:
                     tag = "Swimwear"
                 elif 700 <= top_idx <= 799:
@@ -454,9 +497,7 @@ class StandardOnnxClassifier:
                     tag = "Outdoor"
                 elif 400 <= top_idx <= 429:
                     tag = "Music"
-                else:
-                    tag = "Indoor"
-                if is_allowed_visual_tag(tag):
+                if tag and is_allowed_visual_tag(tag):
                     results.append({"tag": tag, "confidence": round(min(0.95, max(0.55, top_prob)), 3), "source": "visual", "model_used": self.pack_id})
         return results
 
@@ -665,20 +706,38 @@ class LlamaServerBackend:
             content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
             for b64 in images_b64:
                 content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+            body: dict[str, Any] = {
+                "model": model_name,
+                "temperature": 0.1,
+                "max_tokens": 1024,
+                "response_format": {"type": "json_object"},
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [{"role": "user", "content": content}],
+            }
             resp = self._get_http_client().post(
                 f"{base_url}/v1/chat/completions",
-                json={
-                    "model": model_name,
-                    "temperature": 0.1,
-                    "max_tokens": 512,
-                    "response_format": {"type": "json_object"},
-                    "messages": [{"role": "user", "content": content}],
-                },
+                json=body,
                 timeout=120.0,
             )
+            if resp.status_code >= 400:
+                body.pop("chat_template_kwargs", None)
+                resp = self._get_http_client().post(
+                    f"{base_url}/v1/chat/completions",
+                    json=body,
+                    timeout=120.0,
+                )
             self._last_used_at = time.monotonic()
             resp.raise_for_status()
-            text = resp.json()["choices"][0]["message"]["content"]
+            raw_body = resp.content or b""
+            if not raw_body.strip():
+                raise RuntimeError("llama-server returned an empty response")
+            try:
+                payload = resp.json()
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"llama-server returned non-JSON: {raw_body[:160]!r}") from exc
+            text = _extract_vision_message_text(payload)
+            if not text:
+                raise RuntimeError("Vision model returned empty content")
             return _parse_vlm_json(text)
 
 
@@ -707,6 +766,8 @@ class MultiModelVisionReviewer:
         self.registry = registry
         self.backend = backend or LlamaServerBackend()
         self.invocation_log: deque[dict[str, Any]] = deque(maxlen=500)
+        self.last_batch_warning: Optional[str] = None
+        self.last_batch_all_failed = False
 
     def is_runtime_available(self) -> bool:
         fn = getattr(self.backend, "is_runtime_available", None)
@@ -771,7 +832,7 @@ class MultiModelVisionReviewer:
         allowed_vocab: list[str],
     ) -> dict[str, Any]:
         files_map = self._require_ready_files(review_mode)
-        images_b64 = [_encode_bgr_to_jpeg_b64(f) for f in frames[:4]]
+        images_b64 = [_encode_bgr_to_jpeg_b64(f) for f in _evenly_spaced_frames(frames, 4)]
         prompt = (
             "Return strict JSON: {\"tags\": [{\"tag\": str, \"confidence\": float}], "
             "\"uncertain\": bool, \"confidence\": float}. "
@@ -791,7 +852,7 @@ class MultiModelVisionReviewer:
         if review_mode == "full_review":
             need_stage2 = True
         elif review_mode == "selective":
-            if bool(r1.get("uncertain")) or float(r1.get("confidence", 0.0)) < 0.78:
+            if bool(r1.get("uncertain")) or _parse_confidence(r1.get("confidence", 0.0), 0.0) < 0.78:
                 need_stage2 = True
 
         r2: Optional[dict[str, Any]] = None
@@ -804,10 +865,10 @@ class MultiModelVisionReviewer:
         if review_mode == "full_review":
             need_stage3 = True
         elif review_mode == "selective" and r2 is not None:
-            t1 = {canonicalize_tag(x["tag"]) for x in r1.get("tags", []) if isinstance(x, dict) and x.get("tag")}
-            t2 = {canonicalize_tag(x["tag"]) for x in r2.get("tags", []) if isinstance(x, dict) and x.get("tag")}
+            t1 = {canonicalize_tag(str(x["tag"])) for x in _vlm_tag_items(r1)}
+            t2 = {canonicalize_tag(str(x["tag"])) for x in _vlm_tag_items(r2)}
             disagree = t1 != t2
-            if disagree or bool(r2.get("uncertain")) or float(r2.get("confidence", 0.0)) < 0.78:
+            if disagree or bool(r2.get("uncertain")) or _parse_confidence(r2.get("confidence", 0.0), 0.0) < 0.78:
                 need_stage3 = True
 
         if need_stage3 and review_mode != "qwen_only":
@@ -818,13 +879,13 @@ class MultiModelVisionReviewer:
         # Merge tags across invoked stages (majority vote when 3 stages ran, weighted average otherwise)
         tag_votes: dict[str, list[float]] = {}
         for out in stage_outputs:
-            for item in out.get("tags", []):
-                if not isinstance(item, dict):
-                    continue
+            stage_seen: set[str] = set()
+            for item in _vlm_tag_items(out):
                 t = canonicalize_tag(str(item.get("tag", "")))
-                if not t or not is_allowed_visual_tag(t):
+                if not t or t in stage_seen or not is_allowed_visual_tag(t):
                     continue
-                conf = float(item.get("confidence", 0.75))
+                stage_seen.add(t)
+                conf = _parse_confidence(item.get("confidence", 0.75), 0.75)
                 tag_votes.setdefault(t, []).append(conf)
 
         final_tags: list[dict[str, Any]] = []
@@ -949,6 +1010,7 @@ class MultiModelVisionReviewer:
         pairs: list[dict[str, Any]],
         *,
         review_mode: str = "selective",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[dict[str, Any]]:
         """Breadth-first multi-model face review so each GGUF model loads at most once per batch.
 
@@ -972,21 +1034,52 @@ class MultiModelVisionReviewer:
         models_used_list: list[list[str]] = [[] for _ in range(n)]
         verdicts_list: list[list[tuple[str, float]]] = [[] for _ in range(n)]
         ran_s3 = [False] * n
+        self.last_batch_warning = None
+        self.last_batch_all_failed = False
+        consecutive_failures = 0
+        successful_calls = 0
+        attempted_calls = 0
+        last_error = ""
+        aborted = False
+
+        def _cancelled() -> bool:
+            return bool(cancel_check and cancel_check())
+
+        def _run_stage(stage_idx: int, idx: int) -> tuple[str, float, bool]:
+            nonlocal consecutive_failures, successful_calls, attempted_calls, last_error, aborted
+            if aborted or _cancelled():
+                aborted = True
+                return ("uncertain", 0.0, False)
+            prompt, images_b64, _ = prepared[idx]
+            attempted_calls += 1
+            try:
+                raw = self._call_stage(stage_idx, files_map, prompt, images_b64, "face_review")
+                verdict, conf = _parse_face_verdict(raw)
+                consecutive_failures = 0
+                successful_calls += 1
+                models_used_list[idx].append(self.STAGE_SPECS[stage_idx][0])
+                return (verdict, conf, True)
+            except Exception as exc:
+                consecutive_failures += 1
+                last_error = str(exc)[:240]
+                if consecutive_failures >= 3:
+                    aborted = True
+                return ("uncertain", 0.0, False)
 
         try:
             # Stage 1 across all pairs
             s2_indices: list[int] = []
             for idx in range(n):
-                prompt, images_b64, sf_cos = prepared[idx]
-                try:
-                    r1 = self._call_stage(0, files_map, prompt, images_b64, "face_review")
-                    v1, c1 = _parse_face_verdict(r1)
-                except Exception:
-                    v1, c1 = ("uncertain", 0.0)
-                models_used_list[idx].append(self.STAGE_SPECS[0][0])
-                verdicts_list[idx].append((v1, c1))
+                _prompt, _images_b64, sf_cos = prepared[idx]
+                v1, c1, ok1 = _run_stage(0, idx)
+                if ok1:
+                    verdicts_list[idx].append((v1, c1))
+                else:
+                    verdicts_list[idx].append(("uncertain", 0.0))
+                if aborted:
+                    continue
                 borderline = (sf_cos <= 0.56)
-                if review_mode != "qwen_only" and (
+                if ok1 and review_mode != "qwen_only" and (
                     review_mode == "full_review"
                     or (review_mode == "selective" and (v1 == "uncertain" or c1 < 0.80 or (borderline and c1 < 0.88)))
                 ):
@@ -995,32 +1088,29 @@ class MultiModelVisionReviewer:
             # Stage 2 across escalated pairs
             s3_indices: list[int] = []
             for idx in s2_indices:
-                prompt, images_b64, _ = prepared[idx]
+                if aborted:
+                    break
                 v1, _ = verdicts_list[idx][0]
-                try:
-                    r2 = self._call_stage(1, files_map, prompt, images_b64, "face_review")
-                    v2, c2 = _parse_face_verdict(r2)
-                except Exception:
-                    v2, c2 = ("uncertain", 0.0)
-                models_used_list[idx].append(self.STAGE_SPECS[1][0])
-                verdicts_list[idx].append((v2, c2))
+                v2, c2, ok2 = _run_stage(1, idx)
+                if ok2:
+                    verdicts_list[idx].append((v2, c2))
                 if (
-                    review_mode == "full_review"
-                    or (review_mode == "selective" and (v2 != v1 or v2 == "uncertain" or c2 < 0.80))
+                    ok2
+                    and (
+                        review_mode == "full_review"
+                        or (review_mode == "selective" and (v2 != v1 or v2 == "uncertain" or c2 < 0.80))
+                    )
                 ):
                     s3_indices.append(idx)
 
             # Stage 3 across disagreements / remaining uncertainty
             for idx in s3_indices:
-                prompt, images_b64, _ = prepared[idx]
-                try:
-                    r3 = self._call_stage(2, files_map, prompt, images_b64, "face_review")
-                    v3, c3 = _parse_face_verdict(r3)
-                except Exception:
-                    v3, c3 = ("uncertain", 0.0)
-                models_used_list[idx].append(self.STAGE_SPECS[2][0])
-                verdicts_list[idx].append((v3, c3))
-                ran_s3[idx] = True
+                if aborted:
+                    break
+                v3, c3, ok3 = _run_stage(2, idx)
+                if ok3:
+                    verdicts_list[idx].append((v3, c3))
+                    ran_s3[idx] = True
         finally:
             unload_fn = getattr(self.backend, "unload", None)
             if callable(unload_fn):
@@ -1028,6 +1118,14 @@ class MultiModelVisionReviewer:
                     unload_fn()
                 except Exception:
                     pass
+
+        if attempted_calls and successful_calls == 0:
+            self.last_batch_all_failed = True
+            self.last_batch_warning = last_error or "Vision Review returned no usable results."
+        elif last_error:
+            self.last_batch_warning = last_error
+        elif aborted and _cancelled():
+            self.last_batch_warning = "Vision Review cancelled before every pair was checked."
 
         results: list[dict[str, Any]] = []
         for idx in range(n):
@@ -1215,7 +1313,7 @@ class LocalAIAnalyzer:
                     if clip_tagger is None:
                         clip_tagger = ClipViTB32Tagger(vis_path, voc_path, prefer_gpu=prefer_gpu)
                         self._clip_cache[ckey] = clip_tagger
-                    clip_tags = clip_tagger.tag_frames(frames[:5])
+                    clip_tags = clip_tagger.tag_frames(_evenly_spaced_frames(frames, 5))
                     merged: dict[str, dict[str, Any]] = {str(t["tag"]): dict(t) for t in tags}
                     for ct in clip_tags:
                         cname = str(ct["tag"])
@@ -1267,20 +1365,38 @@ class LocalAIAnalyzer:
         if not frames:
             raise RuntimeError(f"Could not decode any video frames from {vp}")
         visual_tags, models_used, vision_calls = self._run_active_model_on_frames(frames)
-        meta_tags = extract_metadata_tags(video["path"], video.get("source_root") or "")
+        meta_tags = [
+            {**item, "model_used": "metadata"}
+            for item in extract_metadata_tags(video["path"], video.get("source_root") or "")
+        ]
+        wanted_meta = {canonicalize_tag(str(item["tag"])) for item in meta_tags}
 
         now = time.time()
         pack_ver = PACKS_BY_ID[ai.selected_tagger].version if ai.selected_tagger in PACKS_BY_ID else "custom"
         applied_tags: list[str] = []
         skipped_rejected: list[str] = []
+        previous_model = str(video.get("analyzed_model_id") or "")
+        replace_visual = bool(is_reanalyze or (previous_model and previous_model != ai.selected_tagger))
 
         with db.tx() as conn:
-            # Remove prior non-manual, non-rejected visual tags on re-analyze so active model results replace stale AI tags
-            if is_reanalyze:
+            # Remove prior visual tags on re-analyze or tagger switch so stale model results do not linger.
+            if replace_visual:
                 conn.execute(
                     "DELETE FROM video_tags WHERE video_id = ? AND source = 'visual' AND status != 'rejected'",
                     (video_id,),
                 )
+            stale_meta = conn.execute(
+                "SELECT tag, status FROM video_tags WHERE video_id = ? AND source = 'metadata'",
+                (video_id,),
+            ).fetchall()
+            for row in stale_meta:
+                if row["status"] == "rejected":
+                    continue
+                if str(row["tag"]) not in wanted_meta:
+                    conn.execute(
+                        "DELETE FROM video_tags WHERE video_id = ? AND tag = ? AND source = 'metadata' AND status != 'rejected'",
+                        (video_id, row["tag"]),
+                    )
 
             for item in (*meta_tags, *visual_tags):
                 tag = canonicalize_tag(str(item["tag"]))
@@ -1298,6 +1414,9 @@ class LocalAIAnalyzer:
                     if existing["status"] == "rejected":
                         skipped_rejected.append(tag)
                         continue  # Always preserve explicit rejections!
+                    if existing["source"] == "metadata" and item["source"] == "visual":
+                        applied_tags.append(tag)
+                        continue  # Keep filename/folder provenance when the visual model agrees.
                     conn.execute(
                         """
                         UPDATE video_tags

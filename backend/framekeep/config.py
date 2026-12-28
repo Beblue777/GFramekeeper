@@ -135,7 +135,7 @@ class SuperUserMeta:
 @dataclass
 class AppConfig:
     version: str = APP_VERSION
-    config_schema: int = 2
+    config_schema: int = 3
     remote: RemoteConfig = field(default_factory=RemoteConfig)
     ai: AISettingsConfig = field(default_factory=AISettingsConfig)
     superuser: SuperUserMeta = field(default_factory=SuperUserMeta)
@@ -247,6 +247,13 @@ class ConfigStore:
             dirty = True
         if cfg.remote.bonjour_name == "Framekeep PC":
             cfg.remote.bonjour_name = "GFramekeep PC"
+            dirty = True
+        # Schema 3: the 3-step VLM pack is grouping review, not the default bulk tagger.
+        if int(cfg.config_schema) < 3:
+            if cfg.ai.selected_tagger == "multi-model-vision":
+                cfg.ai.selected_tagger = "clip-vit-b32"
+            cfg.ai.combine_adult_with_clip = True
+            cfg.config_schema = 3
             dirty = True
         if dirty:
             _atomic_write_json(self.config_path, cfg.to_dict())

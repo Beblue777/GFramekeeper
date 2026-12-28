@@ -373,16 +373,19 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
   const taggerPacks = packs.filter((p) => p.family !== 'face');
   const generalPacks = taggerPacks.filter((p) => p.tagger_category === 'general' || p.id === 'clip-vit-b32');
-  const adultPacks = taggerPacks.filter((p) => p.tagger_category === 'adult' || p.id === 'stashtag-adult-onnx' || p.id === 'adult-content-vit' || p.id === 'multi-model-vision');
-  const lightweightPacks = taggerPacks.filter((p) => !generalPacks.includes(p) && !adultPacks.includes(p));
+  const adultPacks = taggerPacks.filter((p) => p.tagger_category === 'adult' || p.id === 'stashtag-adult-onnx' || p.id === 'adult-content-vit');
+  const reviewPacks = taggerPacks.filter((p) => p.id === 'multi-model-vision' || p.tagger_category === 'review');
+  const lightweightPacks = taggerPacks.filter((p) => !generalPacks.includes(p) && !adultPacks.includes(p) && !reviewPacks.includes(p));
   const activePack = taggerPacks.find((p) => p.id === selectedTagger);
   const multiModelPack = packs.find((p) => p.id === 'multi-model-vision');
   const multiModelReady = Boolean(multiModelPack?.ready && visionRuntimeAvailable);
   const isAdultSelected = Boolean(
     activePack?.tagger_category === 'adult'
     || selectedTagger === 'stashtag-adult-onnx'
-    || selectedTagger === 'adult-content-vit'
-    || selectedTagger === 'multi-model-vision',
+    || selectedTagger === 'adult-content-vit',
+  );
+  const isReviewSelected = Boolean(
+    selectedTagger === 'multi-model-vision' || activePack?.tagger_category === 'review',
   );
   const isAdultOnnx = selectedTagger === 'stashtag-adult-onnx' || selectedTagger === 'adult-content-vit';
   const showReviewMode = selectedTagger === 'multi-model-vision' || useVisionForFaces;
@@ -390,11 +393,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const activeDlRunning = activeDl && (activeDl.state === 'Connecting' || activeDl.state === 'Downloading' || activeDl.state === 'Verifying');
   const preferredAdultId = packs.some((p) => p.id === 'stashtag-adult-onnx' && p.ready)
     ? 'stashtag-adult-onnx'
-    : packs.some((p) => p.id === 'multi-model-vision' && p.ready)
-      ? 'multi-model-vision'
-      : packs.some((p) => p.id === 'adult-content-vit' && p.ready)
-        ? 'adult-content-vit'
-        : 'stashtag-adult-onnx';
+    : packs.some((p) => p.id === 'adult-content-vit' && p.ready)
+      ? 'adult-content-vit'
+      : 'stashtag-adult-onnx';
 
   const isCustomFolder = Boolean(
     defaultModelFolder
@@ -407,7 +408,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
         <div>
           <h1>AI Settings</h1>
           <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-            Local models for face grouping, video auto-tagging, and sequential multi-model vision review
+            Local models for folder scanning follow-up, face scanning, actress grouping, and video auto-tagging
           </div>
         </div>
         <button onClick={handleRefresh}><RefreshCw size={14} /> Refresh models</button>
@@ -415,6 +416,16 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
       {notice && <div className="panel panel-notice">{notice}</div>}
       {error && <div className="panel panel-danger">{error}</div>}
+
+      <div className="panel" data-testid="ai-feature-pipeline-overview">
+        <h3 style={{ marginTop: 0, marginBottom: 8 }}>How each feature uses these settings</h3>
+        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+          <div><strong>Folder Scanning</strong> does not run AI models. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full rescan then re-analyzes tags with the active tagger.</div>
+          <div style={{ marginTop: 6 }}><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. If no video needed a new scan, grouping is left to Auto-Group.</div>
+          <div style={{ marginTop: 6 }}><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 borderline pairs and only adds a merge on a confident match.</div>
+          <div style={{ marginTop: 6 }}><strong>Auto Tagging</strong> uses the active tagger below. CLIP ViT-B/32 is the default for general scenes. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT when StashTag is not installed. The 3-step vision pack is optional review tagging, not the bulk default.</div>
+        </div>
+      </div>
 
       {/* Section 1: Model Storage & Updates */}
       <div className="panel">
@@ -523,8 +534,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                       selected_tagger: hardware.recommended_pack,
                       review_mode: hardware.recommended_review_mode || 'selective',
                       prefer_gpu: Boolean(hardware.gpus?.length),
+                      use_vision_for_faces: Boolean(
+                        hardware.recommended_use_vision_for_faces
+                        ?? (multiModelReady && (hardware.max_vram_mb || 0) >= 10000),
+                      ),
+                      combine_adult_with_clip: true,
                     },
-                    `Applied recommended setup (${hardware.recommended_pack}${hardware.recommended_pack === 'multi-model-vision' ? ` · ${hardware.recommended_review_mode || 'selective'}` : ''}).`,
+                    `Applied recommended setup (${hardware.recommended_pack} tagging · ${hardware.recommended_review_mode || 'selective'} grouping review).`,
                   )
                 }
               >
@@ -555,7 +571,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
       {/* Section 3: Auto-Tagging & Multi-Model Vision Review */}
       <div className="panel">
-        <h3 style={{ marginBottom: 10 }}>Video Auto-Tagging &amp; Multi-Model Vision Review</h3>
+        <h3 style={{ marginBottom: 10 }}>Video Auto-Tagging</h3>
 
         <div style={{ marginBottom: 12 }}>
           <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>Auto-Tagging Style</div>
@@ -563,7 +579,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
             <button
               type="button"
               data-testid="tagging-mode-general-btn"
-              className={`glass-choice-card ${!isAdultSelected ? 'is-selected' : ''}`}
+              className={`glass-choice-card ${!isAdultSelected && !isReviewSelected ? 'is-selected' : ''}`}
               onClick={() => {
                 setSelectedTagger('clip-vit-b32');
                 saveSettings({ selected_tagger: 'clip-vit-b32' });
@@ -587,7 +603,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
             >
               <strong style={{ fontSize: 13 }}>Adult-Movie Auto-Tagging</strong>
               <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 400 }}>
-                StashTag 28 acts/positions, Adult-Content ViT (Explicit/Suggestive), or Multi-model Vision Review.
+                StashTag 28 acts/positions plus CLIP, or Adult-Content ViT for Explicit/Suggestive/General.
               </span>
             </button>
           </div>
@@ -619,6 +635,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   ))}
                 </optgroup>
               )}
+              {reviewPacks.length > 0 && (
+                <optgroup label="Optional Vision Review tagging">
+                  {reviewPacks.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
+                  ))}
+                </optgroup>
+              )}
               {lightweightPacks.length > 0 && (
                 <optgroup label="Lightweight Object Taggers">
                   {lightweightPacks.map((p) => (
@@ -634,34 +657,6 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
             )}
           </label>
 
-          {showReviewMode && (
-            <label>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>
-                Multi-Model Vision Review Mode
-              </div>
-              <select
-                value={reviewMode}
-                data-testid="ai-review-mode-select"
-                onChange={(e) => {
-                  const m = e.target.value as 'selective' | 'qwen_only' | 'full_review';
-                  setReviewMode(m);
-                  saveSettings({ review_mode: m });
-                }}
-                style={{ width: '100%' }}
-              >
-                <option value="selective">Selective review (Default — escalate on uncertainty/disagreement)</option>
-                <option value="qwen_only">Qwen-only (Qwen2.5-VL 7B only · smaller ~6 GB download)</option>
-                <option value="full_review">Full review (All 3 models sequentially on every item)</option>
-              </select>
-              {!multiModelReady && (
-                <div style={{ fontSize: 11.5, color: 'var(--warn-700, #9a6700)', marginTop: 4 }}>
-                  {!visionRuntimeAvailable
-                    ? 'llama-server runtime missing — install/reinstall GFramekeep to enable Multi-model Vision Review.'
-                    : 'Multi-model weights not installed yet — download the pack below to activate VLM review.'}
-                </div>
-              )}
-            </label>
-          )}
         </div>
 
         {isAdultOnnx && (
@@ -689,13 +684,12 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           <div style={{ color: 'var(--text-secondary)' }}>
             Runs up to three local multimodal vision LLMs <strong>one at a time</strong> via <code>llama-server</code> (peak ~10.5 GB VRAM, ~17.4 GB disk):{' '}
             <strong>Qwen2.5-VL 7B</strong> goes first, <strong>MiniCPM-V 4.5</strong> reviews uncertain or borderline results, and{' '}
-            <strong>Qwen3.5-9B</strong> breaks disagreements. It supports <strong>deep video tagging</strong> and{' '}
-            <strong>2×2 multi-pose face-match verification</strong> during actress grouping.
+            <strong>Qwen3.5-9B</strong> breaks disagreements. Use it for{' '}
+            <strong>2×2 multi-pose face-match verification</strong> during Auto Grouping, not Face Scan.
           </div>
           <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>
-            <strong>Best used for:</strong> High-accuracy second-opinion review on 20–32 GB GPUs (like RTX 5090) in{' '}
-            <em>Selective review</em> mode—especially tricky makeup/angle face pairs or nuanced scenes. For fast bulk tagging of hundreds of videos, use{' '}
-            <strong>StashTag</strong> (adult acts) or <strong>CLIP ViT-B/32</strong> (general scenes) instead.
+            <strong>Best used for:</strong> A second opinion on borderline face pairs on 20–32 GB GPUs in{' '}
+            <em>Selective review</em> mode. For bulk tagging, use <strong>StashTag</strong> plus <strong>CLIP ViT-B/32</strong> for adult catalogues, or CLIP alone for general scenes.
           </div>
         </div>
 
@@ -786,6 +780,34 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
               {multiModelReady ? 'Ready' : visionRuntimeAvailable ? 'Needs Multi-model pack' : 'Runtime missing'}
             </span>
           </label>
+          {showReviewMode && (
+            <label>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>
+                Grouping Vision Review Mode
+              </div>
+              <select
+                value={reviewMode}
+                data-testid="ai-review-mode-select"
+                onChange={(e) => {
+                  const m = e.target.value as 'selective' | 'qwen_only' | 'full_review';
+                  setReviewMode(m);
+                  saveSettings({ review_mode: m });
+                }}
+                style={{ width: '100%' }}
+              >
+                <option value="selective">Selective review (Default — escalate on uncertainty/disagreement)</option>
+                <option value="qwen_only">Qwen-only (Qwen2.5-VL 7B only · smaller ~6 GB download)</option>
+                <option value="full_review">Full review (All 3 models sequentially on every item)</option>
+              </select>
+              {!multiModelReady && (
+                <div style={{ fontSize: 11.5, color: 'var(--warn-700, #9a6700)', marginTop: 4 }}>
+                  {!visionRuntimeAvailable
+                    ? 'llama-server runtime missing — install/reinstall GFramekeep to enable Multi-model Vision Review.'
+                    : 'Multi-model weights not installed yet — download the pack below to activate VLM review.'}
+                </div>
+              )}
+            </label>
+          )}
         </div>
 
         {/* Collapsible Advanced Face & Hardware Pipeline */}

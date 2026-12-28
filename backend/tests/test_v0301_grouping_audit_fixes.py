@@ -353,6 +353,77 @@ def test_0301_08_step_b_skips_splitting_already_pure_unnamed_group(tmp_path: Pat
     assert after_cl == before_cl
 
 
+def test_0301_08b_step_b_keeps_folder_corroborated_unnamed_group(tmp_path: Path) -> None:
+    """Folder-assisted unnamed merges must survive a second auto-group without split/merge churn."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    sf_base = _unit(401, 128)
+    w_base = _unit(402, 512)
+    lib = tmp_path / "lib" / "Maya Lin"
+    lib.mkdir(parents=True)
+    vids: list[int] = []
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        for i in range(3):
+            aid = _seed_actress(conn)
+            fn = f"scene_{i+1}.mp4"
+            vid = _seed_video(conn, sid, str(lib / fn), fn)
+            _seed_obs(conn, vid, aid, _with_cos(sf_base, 0.57, 410 + i), emb_w=_with_cos(w_base, 0.68, 420 + i))
+            conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (aid, vid))
+            vids.append(vid)
+
+    s1 = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    assert s1["groups_merged"] >= 2
+    assert s1["folder_assisted_merges"] >= 1
+    with db.read() as conn:
+        prim1 = {conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (v,)).fetchone()[0] for v in vids}
+        before_ids = {
+            int(r["id"]): r["primary_actress_id"]
+            for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
+        }
+    assert len(prim1) == 1
+
+    s2 = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        prim2 = {conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (v,)).fetchone()[0] for v in vids}
+        after_ids = {
+            int(r["id"]): r["primary_actress_id"]
+            for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
+        }
+    actual_changes = sum(1 for vid, aid in before_ids.items() if aid != after_ids.get(vid))
+    assert s2["groups_split"] == 0
+    assert s2["groups_merged"] == 0
+    assert prim2 == prim1
+    assert s2["videos_reassigned"] == actual_changes
+
+
+def test_0301_08c_videos_reassigned_counts_primary_changes_only(tmp_path: Path) -> None:
+    """videos_reassigned must count videos whose primary actress changed, not every member of a changed group."""
+    cfg = ConfigStore(tmp_path / "data")
+    db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
+    base = _unit(9, 128)
+    vids: list[int] = []
+    before: list[int] = []
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path / "lib"))
+        for i in range(3):
+            aid = _seed_actress(conn)
+            fn = f"p{i}.mp4"
+            vid = _seed_video(conn, sid, str(tmp_path / "lib" / fn), fn)
+            _seed_obs(conn, vid, aid, _with_cos(base, 0.95, 20 + i), source_kind="thumbnail")
+            conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (aid, vid))
+            vids.append(vid)
+            before.append(aid)
+
+    summary = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        after = [conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (v,)).fetchone()[0] for v in vids]
+    actual_changes = sum(1 for b, a in zip(before, after) if b != a)
+    assert summary["groups_merged"] >= 2
+    assert actual_changes == 2
+    assert summary["videos_reassigned"] == actual_changes
+
+
 def test_0301_09_gates_occluder_pad_and_locked_uncredited(tmp_path: Path) -> None:
     """Sharpness/SCRFD/occlusion gates reflect calibrated floors; locked-uncredited stays None; occluder pads input."""
     assert _is_clean_saved_obs({"detector_kind": "scrfd", "det_score": 0.58, "sharpness": 7.0, "occlusion_score": 0.28}) is True

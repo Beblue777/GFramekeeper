@@ -138,7 +138,17 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         {s.sources_offline !== undefined && s.sources_offline > 0 && <span className="badge badge-warn">Offline sources: {s.sources_offline}</span>}
         {s.videos_scanned !== undefined && <span className="badge">Videos scanned: {s.videos_scanned}</span>}
         {s.videos_skipped !== undefined && s.videos_skipped > 0 && <span className="badge">Videos skipped: {s.videos_skipped}</span>}
+        {s.analyzed !== undefined && <span className="badge badge-green">Analyzed: {s.analyzed}</span>}
         {s.ai_analyzed !== undefined && <span className="badge badge-green">AI analyzed: {s.ai_analyzed}</span>}
+        {s.failed !== undefined && s.failed > 0 && s.ai_failed === undefined && <span className="badge badge-danger">Failed: {s.failed}</span>}
+        {s.ai_failed !== undefined && s.ai_failed > 0 && <span className="badge badge-danger">AI failed: {s.ai_failed}</span>}
+        {s.relinked !== undefined && s.relinked > 0 && <span className="badge badge-green">Relinked: {s.relinked}</span>}
+        {Array.isArray(s.errors) && s.errors.length > 0 && (
+          <span className="badge badge-danger">Analysis errors: {s.errors.length}</span>
+        )}
+        {Array.isArray(s.warnings) && s.warnings.length > 0 && (
+          <span className="badge badge-warn">Scan warnings: {s.warnings.length}</span>
+        )}
         {s.exact_groups !== undefined && s.exact_groups > 0 && <span className="badge">Exact dupes: {s.exact_groups}</span>}
         {s.reencode_groups !== undefined && s.reencode_groups > 0 && <span className="badge">Re-encode dupes: {s.reencode_groups}</span>}
         {s.confirmed_missing !== undefined && s.confirmed_missing > 0 && (
@@ -152,6 +162,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         )}
         {s.vision_warning && <span className="badge badge-warn">{String(s.vision_warning)}</span>}
         {s.analysis_warning && <span className="badge badge-warn">{String(s.analysis_warning)}</span>}
+        {s.grouping_skipped && <span className="badge">Grouping skipped</span>}
       </div>
     );
   };

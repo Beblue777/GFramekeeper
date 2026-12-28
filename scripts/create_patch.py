@@ -1,4 +1,4 @@
-"""Build GFramekeep-1.0.4-patch.zip containing the combined 0.15.1–1.0.4 backend modules,
+"""Build GFramekeep-1.0.5-patch.zip containing the combined 0.15.1–1.0.5 backend modules,
 desktop binary (when built), atomic patch applier, and SHA-256 compatibility manifest.
 """
 
@@ -60,8 +60,8 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
             })
 
         manifest = {
-            "patch_id": "gframekeep-1.0.4-cumulative",
-            "target_version": "1.0.4",
+            "patch_id": "gframekeep-1.0.5-cumulative",
+            "target_version": "1.0.5",
             "includes": [
                 "0.15.1 scalable actress grouping improvements",
                 "0.15.2 remote-setting persistence across relaunch and forced kill",
@@ -94,8 +94,9 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
                 "1.0.2 Whole-App Integration, Security & Concurrency Audit Release: per-launch CSPRNG FRAMEKEEP_IPC_SECRET enforcement across Tauri/PC/SSE/assets, strict CORS origin allowlist & CSP, /api/assets cache-dir confinement blocking DB/vault files, Win32 ChildJobObject + exponential-backoff supervisor + 4.5s graceful shutdown + video-extension allowlist in Tauri, SSE Subscriber sentinel teardown on lock/switch/logout/revoke/shutdown, SQLite v10 asset-pruning indexes + trg_sync_actresses_upd video changelog propagation + thread-local WAL reader pool, DatabaseManager.get() key guard above cache, LlamaServerBackend stderr drain thread + idle unload + lock-guarded unload, ORT _infer_lock thread safety, atomic models_registry writes, guarded female_prob updates, scanner visual-tag cleanup & hoisted SELECT, reconnect_source sidecar/still/sheet rewrite, HLS generation guard + orphan-safe pruning, PC NavSnapshot Video->Actress->Back round-trip + debounced search + smart facets + Actress online-lookup modal fix, and iOS Xcode 26/27 & Swift 6 fixes (AnyShapeStyle, Sendable DTOs, TopWindowOverlayController above all modals, nested ObservableObject forwarding, QRCoordinator serial queue, LAError fix, forestGreen removal, nested NavigationLink fix, Dark LaunchBackground)",
                 "1.0.3 Round-2 Adversarial Audit Release: persisted user-private runtime_ipc.json secret for relaunch reuse & NSIS upgrade shutdown, bounded SQLite WAL reader pool with shutdown synchronization, CORS expose_headers for ETag/Content-Disposition HTTP 304 caching, /api/sync/delta snapshot_start_rev + client reset_required handling, path-traversal confinement on cover_asset_rel & online_lookup crop_rel, drive-root subfolder deletion & reconnect_source overlap/IntegrityError guards, empty-selection vision AI guard, DirectML _infer_lock coverage, SHA-256 HLS segment dir & Popen cancellation, idle VLM reaper thread, stream token pc-local & PermissionError 401 handling, PC search/facet/detail/AI/Companion/Duplicates race & error-handling fixes, iOS LocalPinnedHLSProxy serial finalization, wrong Super User password separation, single TopWindowOverlayController with scene/theme/biometric guards, NSPhotoLibraryAddUsageDescription, Keychain NSLock, nested syncStore forwarding, AVPlayer lock pause, bannerError HUD, mutable sheet_previews cache eviction, and Bonjour cert-match hardening",
                 "1.0.4 Face Scanning & Actress Auto-Grouping Audit Release: SQLite v11 multi-video actress_exclusions & pruning indexes, ORT DirectML/CPU SFace (41.6x faster) & CPU-only genderage, ORT_ENABLE_ALL on FP32 CNN face models (keeping ORT_ENABLE_BASIC on quantized ViTs), oval 1.56x Face Occluder + batched inference, rotated face detection (±40°/±90°/180°) & ROI counter-rotation refinement, CLIP scene AI cover generation, stale sheet_meta_json clearing, pre-geometry rotated portrait sheet decode, thumbnail INSTR('_b') primary-election fix & scoped bulk recompute, offline online_sig preservation, named/fav/locked centroid-matched rescans, full sheet_only anchor/exclusion/cleanup path, sequential cap.grab() bursts & ffmpeg fallback, 16-exemplar self-owner masking + contiguous BLAS-3 GEMM IVF, connected-component studio-folder rejection, _STUDIO_CODE_RE date stripping (>=3 digits), vectorized Step B outlier-only splitting, Step C non-cloning manual_separation, safe _consolidate_per_video_saved_evidence, diverse medoid AS-Norm cohort + ada_sf priority + hub exemptions, breadth-first multi-model VLM batch review + Stage-3 veto & _parse_face_verdict, and persistent llama-server HTTP client",
+                "1.0.5 Catalogue search, model checksum, and grouping stability release: Unicode/_/% search matching with Retry and cached-result labels, AdaFace IR-101 and StashTag SHA-256 pins corrected from Hugging Face Xet hashes, update checks treating 64-character ETags as revision IDs, FC2 multipart IDs kept when a part suffix follows the catalog number, unnamed folder/filename-corroborated groups preserved across a second auto-group, videos_reassigned counted from actual primary-actress changes, empty llama-server vision replies reported clearly, renamed/moved videos relinked during folder scans, CLIP default tagging with stale-tag cleanup, and AI Settings feature guidance",
             ],
-            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3"],
+            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"],
             "required_markers": ["backend/framekeep/__init__.py"],
             "unsupported_modules": ["legacy_v012_monolith.dll", "unsupported_custom_worker.pyd"],
             "files": manifest_files,
@@ -112,5 +113,5 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    info = build_patch_zip(ROOT / "dist" / "GFramekeep-1.0.4-patch.zip")
+    info = build_patch_zip(ROOT / "dist" / "GFramekeep-1.0.5-patch.zip")
     print(json.dumps(info, indent=2))
