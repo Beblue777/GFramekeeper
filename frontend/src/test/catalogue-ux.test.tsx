@@ -149,9 +149,13 @@ describe('Actress suggested merge review', () => {
 
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: /Actresses/i }));
-    fireEvent.click(await screen.findByTestId('review-suggested-merges'));
+    expect(await screen.findByTestId('review-suggested-merges')).toHaveTextContent('Review suggested merges (1)');
+    fireEvent.click(screen.getByTestId('review-suggested-merges'));
     expect(await screen.findByTestId('suggested-merge-review')).toBeInTheDocument();
     expect(screen.getByText('Jane')).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowRight' });
+    fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowLeft' });
+    expect(resolves).toEqual([]);
     fireEvent.click(screen.getByRole('button', { name: 'Skip' }));
     await waitFor(() => expect(resolves).toEqual([{ action: 'skip' }]));
   });

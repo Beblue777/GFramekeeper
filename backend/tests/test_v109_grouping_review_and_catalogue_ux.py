@@ -16,7 +16,10 @@ from framekeep.grouping import (
     GroupProfile,
     _borderline_hold_reason,
     _emb_to_bytes,
+    _prune_noise_and_orphan_actresses,
+    cleanup_orphaned_borderline_suggestions,
     frame_is_dark_or_blurry,
+    merge_actress_records,
     observation_is_clear_frontal,
     persist_borderline_suggestions,
     plan_face_first_sample_times,
@@ -244,6 +247,11 @@ def test_same_person_resolve_merges_groups(tmp_path: Path) -> None:
         assert res.json()["merge"]["merged"] is True
         with db.read() as conn:
             assert conn.execute("SELECT COUNT(*) FROM actresses").fetchone()[0] == 1
+            closed = conn.execute(
+                "SELECT status FROM borderline_suggestions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            assert closed is not None and closed["status"] == "same"
     finally:
         rt.shutdown()
 
@@ -279,5 +287,124 @@ def test_golden_eval_uses_disposable_copy(tmp_path: Path) -> None:
         assert report["recall"] == 1.0
         assert report["false_merges"] == 0
         assert report["precision"] == 1.0
+    finally:
+        rt.shutdown()
+
+
+def test_schema_12_migrates_to_13(tmp_path: Path) -> None:
+    db_path = tmp_path / "from12.db"
+    db = ProfileDatabase("default", db_path, encrypted=False)
+    db.close()
+    raw = __import__("sqlite3").connect(str(db_path))
+    raw.execute("DROP TABLE IF EXISTS borderline_suggestions")
+    raw.execute("DROP TABLE IF EXISTS actress_anchor_faces")
+    raw.execute("DELETE FROM schema_migrations WHERE version >= 13")
+    raw.commit()
+    raw.close()
+
+    migrated = ProfileDatabase("default", db_path, encrypted=False)
+    try:
+        assert migrated.schema_version == 13
+        with migrated.read() as conn:
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "borderline_suggestions" in names
+        assert "actress_anchor_faces" in names
+    finally:
+        migrated.close()
+
+
+def test_manual_merge_remaps_other_pending_suggestions(tmp_path: Path) -> None:
+    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT INTO actresses (name, is_named, created_at, updated_at) VALUES ('Cara', 1, ?, ?)",
+                (now, now),
+            )
+            cara = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            persist_borderline_suggestions(conn, [
+                {"actress_a": ids["jane"], "actress_b": ids["ann"], "score": 0.60, "reason": "near"},
+                {"actress_a": ids["ann"], "actress_b": cara, "score": 0.58, "reason": "near"},
+            ])
+            merge_actress_records(conn, ids["jane"], ids["ann"], is_manual=True)
+        client = TestClient(rt.app)
+        listed = client.get("/api/actresses/suggested-merges").json()
+        assert listed["count"] == 1
+        pair = listed["items"][0]
+        assert {pair["actress_a"], pair["actress_b"]} == {ids["jane"], cara}
+    finally:
+        rt.shutdown()
+
+
+def test_orphan_pending_suggestions_are_pruned(tmp_path: Path) -> None:
+    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            persist_borderline_suggestions(conn, [{
+                "actress_a": ids["jane"],
+                "actress_b": ids["ann"],
+                "score": 0.57,
+                "reason": "near",
+            }])
+            conn.execute(
+                "INSERT INTO actresses (name, is_named, created_at, updated_at) VALUES (NULL, 0, ?, ?)",
+                (now, now),
+            )
+            orphan = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            persist_borderline_suggestions(conn, [{
+                "actress_a": ids["jane"],
+                "actress_b": orphan,
+                "score": 0.55,
+                "reason": "near",
+            }])
+            conn.execute("DELETE FROM actresses WHERE id = ?", (ids["ann"],))
+            cleanup_orphaned_borderline_suggestions(conn)
+            pending = conn.execute(
+                "SELECT actress_a, actress_b, status FROM borderline_suggestions WHERE status = 'pending'"
+            ).fetchall()
+            assert all(ids["ann"] not in (int(r["actress_a"]), int(r["actress_b"])) for r in pending)
+            _prune_noise_and_orphan_actresses(conn)
+            leftover = conn.execute(
+                "SELECT 1 FROM borderline_suggestions WHERE status = 'pending' AND (actress_a = ? OR actress_b = ?)",
+                (orphan, orphan),
+            ).fetchone()
+            assert leftover is None
+    finally:
+        rt.shutdown()
+
+
+def test_repin_at_cap_is_idempotent(tmp_path: Path) -> None:
+    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        client = TestClient(rt.app)
+        db = rt.db_for("default")
+        now = time.time()
+        extra_ids = []
+        with db.tx() as conn:
+            for i in range(4):
+                extra_ids.append(int(conn.execute(
+                    """
+                    INSERT INTO face_observations(
+                        video_id, actress_id, source_kind, crop_asset_rel, embedding,
+                        det_score, sharpness, eligible_cross_video, created_at
+                    ) VALUES (?, ?, 'frame', ?, ?, 0.9, 20, 1, ?)
+                    """,
+                    (ids["v1"], ids["jane"], f"crops/cap{i}.jpg", _emb_to_bytes(np.eye(128, dtype=np.float32)[i]), now),
+                ).lastrowid))
+        pinned = [ids["o1"], ids["o2"], extra_ids[0], extra_ids[1], extra_ids[2]]
+        for oid in pinned:
+            assert client.post(f"/api/actresses/{ids['jane']}/anchors", json={"observation_id": oid}).status_code == 200
+        again = client.post(f"/api/actresses/{ids['jane']}/anchors", json={"observation_id": ids["o1"]})
+        assert again.status_code == 200
+        assert again.json()["observation_id"] == ids["o1"]
+        capped = client.post(f"/api/actresses/{ids['jane']}/anchors", json={"observation_id": extra_ids[3]})
+        assert capped.status_code == 409
     finally:
         rt.shutdown()

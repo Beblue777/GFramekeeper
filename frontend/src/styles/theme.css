@@ -1000,6 +1000,23 @@ button.chip-dismiss {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.26);
 }
 
+.media-chip-watched {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  background: rgba(10, 132, 255, 0.72);
+  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7.5px;
+  border-radius: var(--radius-pill);
+  box-shadow: 0 2px 6px rgba(10, 132, 255, 0.30);
+  z-index: 2;
+}
+
 .media-chip-left {
   position: absolute;
   top: 7px;
@@ -1782,14 +1799,10 @@ button.password-eye-btn:hover:not(:disabled) {
   padding: 2px 4px;
 }
 .video-card-hover-actions {
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 6px;
   display: none;
   gap: 4px;
   flex-wrap: wrap;
-  z-index: 2;
+  margin: 0 0 8px;
 }
 .video-card:hover .video-card-hover-actions,
 .video-list-row:hover .video-card-hover-actions,
