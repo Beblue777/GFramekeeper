@@ -5,7 +5,7 @@ import {
   Smartphone, Sparkles, Sun, Tag, Users, X,
 } from 'lucide-react';
 import {
-  apiRequest, assetUrl, closeAllSheetWindowsNative, formatDuration, getApiBase, openLocalVideoNative,
+  apiRequest, assetUrl, closeAllSheetWindowsNative, formatDuration, getApiBase,
   openSheetViewerNative, setClientSession, setMinimizeToTrayNative, sheetImageUrl, stillImageUrl, withIpcToken,
 } from './api/client';
 import { clearAllClientCaches, fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage } from './api/cache';
@@ -28,6 +28,7 @@ import { SheetViewerWindow } from './components/SheetViewerWindow';
 import { CatalogueStatus, type PageState } from './components/CatalogueStatus';
 import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
+import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { ActressesView } from './components/ActressesView';
 import { AISettingsView } from './components/AISettingsView';
 import { DuplicatesView } from './components/DuplicatesView';
@@ -130,6 +131,7 @@ export const App: React.FC = () => {
 
   // Detail & Lightbox states
   const [selectedVideoId, setSelectedVideoId] = useState<number | null>(null);
+  const [playingVideo, setPlayingVideo] = useState<VideoItem | null>(null);
   const [navStack, setNavStack] = useState<NavSnapshot[]>([]);
   const [inlineSheet, setInlineSheet] = useState<{ videoId: number; title: string } | null>(null);
   const [stillPreview, setStillPreview] = useState<{ id: number; v?: string | number } | null>(null);
@@ -137,7 +139,7 @@ export const App: React.FC = () => {
   const [showSaveCollectionModal, setShowSaveCollectionModal] = useState(false);
 
   // Shared collections, sources, jobs, downloads, toasts
-  const [appVersion, setAppVersion] = useState('1.0.6');
+  const [appVersion, setAppVersion] = useState('1.0.7');
   const [profileSwitching, setProfileSwitching] = useState(false);
   const [backendReady, setBackendReady] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
@@ -710,7 +712,8 @@ export const App: React.FC = () => {
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === 'Escape') {
-        if (stillPreview !== null) setStillPreview(null);
+        if (playingVideo) setPlayingVideo(null);
+        else if (stillPreview !== null) setStillPreview(null);
         else if (inlineSheet) setInlineSheet(null);
         else if (showSaveCollectionModal || deleteTarget || showProfileModal || legacyInfo?.detected) return;
         else if (selectedVideoId !== null || selectedActressId !== null) handleBack();
@@ -718,7 +721,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tab, selectedVideoId, selectedActressId, stillPreview, inlineSheet, showSaveCollectionModal, deleteTarget, showProfileModal, legacyInfo?.detected, handleBack]);
+  }, [tab, selectedVideoId, selectedActressId, stillPreview, inlineSheet, playingVideo, showSaveCollectionModal, deleteTarget, showProfileModal, legacyInfo?.detected, handleBack]);
 
   const handleSaveCollection = () => {
     setShowSaveCollectionModal(true);
@@ -1327,8 +1330,8 @@ export const App: React.FC = () => {
                               <button
                                 className="btn-quiet"
                                 style={{ marginLeft: 'auto', padding: '2px 5px' }}
-                                title="Play video on PC"
-                                onClick={() => openLocalVideoNative(v.path).catch((err) => pushToast(err?.message || 'Playback failed', 'err'))}
+                                title={v.playback_position_sec && v.playback_position_sec >= 5 ? `Resume at ${formatDuration(v.playback_position_sec)}` : 'Play video'}
+                                onClick={() => setPlayingVideo(v)}
                               >
                                 <Play size={13} />
                               </button>
@@ -1525,6 +1528,17 @@ export const App: React.FC = () => {
             />
           </div>
         </div>
+      )}
+
+      {playingVideo && (
+        <VideoPlayerModal
+          video={playingVideo}
+          onClose={() => {
+            setPlayingVideo(null);
+            invalidateProfileCache(profile);
+            setRefreshToken((t) => t + 1);
+          }}
+        />
       )}
 
       {toasts.length > 0 && (

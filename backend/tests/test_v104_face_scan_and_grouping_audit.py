@@ -187,8 +187,8 @@ def _seed_obs(
 
 # 1. Schema v11 migration & multi-video actress_exclusions
 def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
-    assert APP_VERSION == "1.0.6"
-    assert SCHEMA_VERSION == 11
+    assert APP_VERSION == "1.0.7"
+    assert SCHEMA_VERSION == 12
 
     # Create a real v10 database by opening ProfileDatabase, rolling back migration 11 to v10 layout, then re-opening
     db_path = tmp_path / "legacy_v10.db"
@@ -199,6 +199,11 @@ def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
     raw.execute("INSERT INTO actresses (id, name, is_named, created_at, updated_at) VALUES (1, 'A', 0, 100.0, 100.0)")
     raw.execute("INSERT INTO actresses (id, name, is_named, created_at, updated_at) VALUES (2, 'B', 0, 100.0, 100.0)")
     raw.execute("DELETE FROM schema_migrations WHERE version >= 11")
+    video_cols = {str(r[1]) for r in raw.execute("PRAGMA table_info(videos)").fetchall()}
+    if "playback_position_sec" in video_cols:
+        raw.execute("ALTER TABLE videos DROP COLUMN playback_position_sec")
+    if "playback_updated_at" in video_cols:
+        raw.execute("ALTER TABLE videos DROP COLUMN playback_updated_at")
     raw.execute("DROP TABLE actress_exclusions")
     raw.execute(
         """
@@ -225,7 +230,7 @@ def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
     try:
         with pdb.tx() as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 11
+            assert ver == 12
             conn.execute("INSERT INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (1, 2, 'same_frame', 20, 102.0)")
             # Rescanning video 10 clears only video 10's same_frame row, keeping video 20 and manual_separation
             conn.execute("DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = 10")

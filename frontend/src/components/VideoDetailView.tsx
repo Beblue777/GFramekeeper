@@ -1,14 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, Download, Eye, EyeOff, FolderOpen, Grid, Image, Pencil, Play,
+  ArrowLeft, Check, Download, Eye, EyeOff, FolderOpen, Grid, Pencil, Play,
   Plus, RefreshCw, RotateCcw, Sparkles, Trash2, Unlock, UserCheck, X,
 } from 'lucide-react';
 import {
   apiRequest, assetUrl, downloadAuthenticatedAsset, formatBytes, formatDuration, openLocalVideoNative,
-  openSheetViewerNative, sheetImageUrl, showInExplorerNative, stillImageUrl,
+  openSheetViewerNative, sheetImageUrl, showInExplorerNative,
 } from '../api/client';
 import { RATING_OPTIONS, type ActressItem, type ProfileId, type RatingValue, type VideoDetail } from '../types';
 import type { DeleteTarget } from './Modals';
+import { VideoPlayerModal } from './VideoPlayerModal';
 
 interface VideoDetailProps {
   videoId: number;
@@ -29,10 +30,9 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   const [actresses, setActresses] = useState<ActressItem[]>([]);
   const [actressQuery, setActressQuery] = useState('');
   const [newTag, setNewTag] = useState('');
-  const [frameTs, setFrameTs] = useState('');
   const [busyMsg, setBusyMsg] = useState('');
   const [notice, setNotice] = useState('');
-  const [stillModalOpen, setStillModalOpen] = useState(false);
+  const [playerOpen, setPlayerOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const loadSeqRef = useRef(0);
@@ -56,11 +56,9 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     setVideo(null);
     setEditingTitle(false);
     setTitleDraft('');
-    setStillModalOpen(false);
     setNotice('');
     setBusyMsg('');
     setNewTag('');
-    setFrameTs('');
     setActressQuery('');
     load().catch((e) => setNotice(e?.message || 'Failed to load video'));
   }, [videoId, profile, epoch]);
@@ -94,20 +92,6 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     }, actressQuery.trim() ? 180 : 0);
     return () => window.clearTimeout(timer);
   }, [actressQuery, profile, epoch, videoId]);
-
-  // Intercept Escape in capture phase while the cover/still lightbox is open so App.tsx doesn't navigate Back
-  useEffect(() => {
-    if (!stillModalOpen) return;
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        setStillModalOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyCapture, true);
-    return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [stillModalOpen]);
 
   // Always include current primary actress and cast matches so actresses ranked >100 never display as "Uncredited"
   const actressOptions = useMemo(() => {
@@ -270,62 +254,8 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     }
   };
 
-  const handleGenerateStill = async (useCustomFrame: boolean) => {
-    let ts: number | undefined;
-    if (useCustomFrame) {
-      if (frameTs.trim() === '') {
-        setNotice('Enter a timestamp in seconds before clicking Use frame.');
-        return;
-      }
-      const parsed = Number(frameTs);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setNotice('Frame timestamp must be 0 or greater.');
-        return;
-      }
-      if (video.duration && parsed > video.duration) {
-        setNotice(`Frame timestamp (${parsed}s) exceeds video duration (${formatDuration(video.duration)}).`);
-        return;
-      }
-      ts = parsed;
-    }
-    setBusyMsg('Generating accompanying screenshot…');
-    setNotice('');
-    try {
-      await apiRequest(`/api/videos/${video.id}/still/generate`, {
-        method: 'POST',
-        body: JSON.stringify({ timestamp_sec: ts }),
-      });
-      await load();
-      notifyMutated();
-    } catch (err: any) {
-      setNotice(err?.message || 'Could not generate still');
-    } finally {
-      setBusyMsg('');
-    }
-  };
-
-  const handleGenerateAICover = async () => {
-    setBusyMsg('Analyzing video content with AI to choose the best cover…');
-    setNotice('');
-    try {
-      const res = await apiRequest<{
-        timestamp_sec: number;
-        score: number;
-        model_used: string;
-        reason: string;
-      }>(`/api/videos/${video.id}/cover/generate-ai`, { method: 'POST' });
-      setNotice(`AI cover generated using ${res.model_used} @ ${formatDuration(res.timestamp_sec)} (score ${res.score}). ${res.reason}`);
-      await load();
-      notifyMutated();
-    } catch (err: any) {
-      setNotice(err?.message || 'Could not generate AI cover');
-    } finally {
-      setBusyMsg('');
-    }
-  };
-
   const handleResyncSidecars = async () => {
-    setBusyMsg('Scanning video folder for covers and screenshot sheets…');
+    setBusyMsg('Scanning video folder for screenshot sheets…');
     setNotice('');
     try {
       const res = await apiRequest<{ added: number; updated: number; total: number }>(
@@ -381,7 +311,11 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     }
   };
 
-  const handlePlayLocal = async () => {
+  const handlePlayLocal = () => {
+    setPlayerOpen(true);
+  };
+
+  const handleOpenExternalPlayer = async () => {
     try {
       await openLocalVideoNative(video.path);
     } catch (err: any) {
@@ -402,8 +336,11 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
         <button onClick={onBack} data-testid="detail-back-btn"><ArrowLeft size={14} /> Back</button>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn-primary" onClick={handlePlayLocal}>
-            <Play size={14} /> Play on PC
+          <button className="btn-primary" onClick={handlePlayLocal} data-testid="detail-play-btn">
+            <Play size={14} /> {video.playback_position_sec && video.playback_position_sec >= 5 ? `Resume ${formatDuration(video.playback_position_sec)}` : 'Play'}
+          </button>
+          <button onClick={handleOpenExternalPlayer}>
+            Open in media player
           </button>
           <button onClick={handleShowInExplorer}>
             <FolderOpen size={14} /> Show in Windows Explorer
@@ -421,7 +358,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
       {busyMsg && <div className="panel panel-warn">{busyMsg}</div>}
 
       <div className="detail-layout">
-        {/* Left: Uncropped Main Hero Thumbnail + Side-by-Side Accompanying Still & Screenshot Sheet */}
+        {/* Left: Uncropped Main Hero Thumbnail + Screenshot Sheet */}
         <div>
           {editingTitle ? (
             <form onSubmit={handleSaveTitle} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
@@ -470,25 +407,15 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
             </div>
           </div>
 
-          {/* Secondary Visuals: Strictly Separated Screenshot Sheet & Cover Slots */}
+          {/* Screenshot Sheet */}
           {(() => {
             const norm = (p: string | null | undefined) => (p || '').replace(/\\/g, '/').toLowerCase();
             const videoDir = norm(video.path).slice(0, Math.max(0, norm(video.path).lastIndexOf('/')));
             const isSheetInVideoFolder = Boolean(video.sheet_path && videoDir && norm(video.sheet_path).startsWith(`${videoDir}/`));
             const sheetBasename = video.sheet_path ? video.sheet_path.replace(/\\/g, '/').split('/').pop() : '';
-            const coverBasename = video.still_path ? video.still_path.replace(/\\/g, '/').split('/').pop() : '';
-            const coverSourceLabel = video.still_kind === 'cover'
-              ? 'Folder Cover'
-              : video.still_kind === 'ai_cover'
-                ? 'AI Cover'
-                : video.still_kind === 'sidecar'
-                  ? 'Folder Still'
-                  : video.still_kind === 'generated' || video.still_kind === 'frame'
-                    ? 'Frame Still'
-                    : 'Not set';
 
             return (
-              <div className="detail-secondary-media-grid">
+              <div className="detail-secondary-media-single">
                 <div className="panel" style={{ padding: 12, marginBottom: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -507,7 +434,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                   <div
                     className="detail-secondary-frame"
                     onClick={() => video.has_sheet && handleOpenSheet()}
-                    style={{ cursor: video.has_sheet ? 'pointer' : 'default' }}
+                    style={{ cursor: video.has_sheet ? 'pointer' : 'default', height: 260 }}
                     data-testid="detail-sheet-card"
                   >
                     {video.has_sheet ? (
@@ -524,7 +451,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                     <button onClick={handleGenerateSheet} disabled={Boolean(busyMsg)}>
                       <Grid size={13} /> {video.has_sheet ? 'Regenerate sheet' : 'Generate sheet'}
                     </button>
-                    <button onClick={handleResyncSidecars} disabled={Boolean(busyMsg)} title="Scan the video folder for existing cover and screenshot sheet files">
+                    <button onClick={handleResyncSidecars} disabled={Boolean(busyMsg)} title="Scan the video folder for an existing screenshot sheet">
                       <RefreshCw size={13} /> Scan folder media
                     </button>
                     {video.has_sheet && (
@@ -547,59 +474,6 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                     )}
                   </div>
                 </div>
-
-                <div className="panel" style={{ padding: 12, marginBottom: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <strong>Cover</strong>
-                      {video.has_still && (
-                        <span className="badge badge-green" style={{ fontSize: 10.5 }}>
-                          {coverSourceLabel}
-                        </span>
-                      )}
-                    </span>
-                    <span>{video.has_still ? coverSourceLabel : 'None in folder'}</span>
-                  </div>
-                  {video.has_still && (video.still_kind === 'cover' || video.still_kind === 'sidecar') && coverBasename && (
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>{coverBasename}</div>
-                  )}
-                  <div
-                    className="detail-secondary-frame"
-                    onClick={() => video.has_still && setStillModalOpen(true)}
-                    style={{ cursor: video.has_still ? 'pointer' : 'default' }}
-                    data-testid={video.has_still ? 'detail-still-card' : 'detail-still-compact-bar'}
-                  >
-                    {video.has_still ? (
-                      <img src={stillImageUrl(video.id, video.updated_at)} alt="Video cover" />
-                    ) : (
-                      <div className="media-placeholder">No cover in folder — generate one with AI</div>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <button
-                      className="btn-primary"
-                      onClick={handleGenerateAICover}
-                      disabled={Boolean(busyMsg)}
-                      data-testid="detail-ai-cover-btn"
-                    >
-                      <Sparkles size={13} /> {video.has_still ? 'Regenerate AI Cover' : 'Generate AI Cover'}
-                    </button>
-                    <button onClick={() => handleGenerateStill(false)} disabled={Boolean(busyMsg)}>
-                      <Image size={13} /> Still
-                    </button>
-                    <input
-                      type="number"
-                      min={0}
-                      max={video.duration ? Math.floor(video.duration) : undefined}
-                      step="any"
-                      placeholder="sec"
-                      value={frameTs}
-                      onChange={(e) => setFrameTs(e.target.value)}
-                      style={{ width: 78, padding: '4px 6px' }}
-                    />
-                    <button onClick={() => handleGenerateStill(true)} disabled={Boolean(busyMsg)}>Use frame</button>
-                  </div>
-                </div>
               </div>
             );
           })()}
@@ -607,7 +481,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
           {/* Alternate Face Thumbnail Candidates */}
           <div className="panel">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-              <h3>Thumbnail Candidates ({video.thumbnail_candidates.length})</h3>
+              <h3>Face Thumbnails ({video.thumbnail_candidates.length})</h3>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 {video.thumbnail_locked && (
                   <button onClick={handleUnlockThumb} title="Allow automatic thumbnail updates">
@@ -820,28 +694,14 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
           </div>
         </div>
       </div>
-
-      {stillModalOpen && (
-        <div className="modal-backdrop" onClick={() => setStillModalOpen(false)} data-testid="detail-still-lightbox">
-          <div
-            style={{ maxWidth: '94vw', maxHeight: '94vh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: 12, color: '#f5f5f7', padding: '6px 12px', borderRadius: 999, background: 'rgba(28, 28, 30, 0.82)', backdropFilter: 'blur(16px)' }}>
-              <span style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {video.still_path ? video.still_path.replace(/\\/g, '/').split('/').pop() : 'Accompanying screenshot'}
-              </span>
-              <button type="button" onClick={() => setStillModalOpen(false)} data-testid="detail-still-lightbox-close">
-                <X size={14} /> Close (Esc)
-              </button>
-            </div>
-            <img
-              src={stillImageUrl(video.id, video.updated_at)}
-              alt="Original accompanying screenshot"
-              style={{ maxWidth: '90vw', maxHeight: '84vh', borderRadius: 8 }}
-            />
-          </div>
-        </div>
+      {playerOpen && (
+        <VideoPlayerModal
+          video={video}
+          onClose={() => {
+            setPlayerOpen(false);
+            void load();
+          }}
+        />
       )}
     </div>
   );

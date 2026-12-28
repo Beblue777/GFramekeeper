@@ -36,6 +36,9 @@ struct VideoPlayerSheetView: View {
     @State private var errorMessage: String?
     @State private var copiedFeedback = false
     @State private var loadTask: Task<Void, Never>?
+    @State private var savedResumeSec: Double = 0
+    @State private var resumeApplied = false
+    @State private var progressTask: Task<Void, Never>?
 
     private var availableCodecChoices: [StreamCodecPreference] {
         StreamCodecPreference.allCases.filter { pref in
@@ -216,6 +219,8 @@ struct VideoPlayerSheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") {
                         player?.pause()
+                        let snapshot = player?.currentTime().seconds
+                        Task { await savePlaybackProgress(position: snapshot) }
                         dismiss()
                     }
                 }
@@ -229,11 +234,15 @@ struct VideoPlayerSheetView: View {
                 await Task.yield()
                 initializedPrefs = true
             }
+            await loadSavedPlaybackPosition()
             scheduleLoad(preservePosition: false)
+            startProgressSaver()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 player?.pause()
+                let snapshot = player?.currentTime().seconds
+                Task { await savePlaybackProgress(position: snapshot) }
             } else if !appState.lockManager.isLocked, let proxy = hlsProxy, proxy.isListenerDead, activeStreamToken != nil {
                 scheduleLoad(preservePosition: true)
             }
@@ -248,6 +257,10 @@ struct VideoPlayerSheetView: View {
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
+            progressTask?.cancel()
+            progressTask = nil
+            let snapshot = player?.currentTime().seconds
+            Task { await savePlaybackProgress(position: snapshot) }
             teardownPlayer()
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             if !didHandoffExternally, let oldTok = activeStreamToken {
@@ -296,6 +309,8 @@ struct VideoPlayerSheetView: View {
         let resumeSec: Double
         if preservePosition, let cur = player?.currentTime().seconds, cur.isFinite, cur > 1.0 {
             resumeSec = cur
+        } else if savedResumeSec >= 5.0 {
+            resumeSec = savedResumeSec
         } else {
             resumeSec = 0
         }
@@ -393,7 +408,13 @@ struct VideoPlayerSheetView: View {
                         if st == .readyToPlay && resumeSec > 1.0 && !didSeekResume {
                             didSeekResume = true
                             let target = CMTime(seconds: resumeSec, preferredTimescale: 600)
-                            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .seconds(2))
+                            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .seconds(2)) { _ in
+                                Task { @MainActor in
+                                    self.resumeApplied = true
+                                }
+                            }
+                        } else if st == .readyToPlay {
+                            self.resumeApplied = true
                         } else if st == .failed {
                             if tryDirect && !forceHLSFallback {
                                 // Automatic fallback from Direct Play to HLS if container/codec fails on device
@@ -433,7 +454,65 @@ struct VideoPlayerSheetView: View {
     private func openExternal(_ urlString: String) {
         didHandoffExternally = true
         player?.pause()
+        let snapshot = player?.currentTime().seconds
+        Task { await savePlaybackProgress(position: snapshot) }
         guard let url = URL(string: urlString) else { return }
         UIApplication.shared.open(url)
+    }
+
+    private func loadSavedPlaybackPosition() async {
+        savedResumeSec = video.playback_position_sec ?? 0
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            struct DetailWrap: Decodable { let video: VideoDTO }
+            let det: DetailWrap = try await client.request(
+                path: "/api/videos/\(video.id)",
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            savedResumeSec = det.video.playback_position_sec ?? savedResumeSec
+        } catch {
+            // Keep the catalogue value if the detail refresh fails.
+        }
+    }
+
+    private func startProgressSaver() {
+        progressTask?.cancel()
+        progressTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if Task.isCancelled { break }
+                await savePlaybackProgress(position: nil)
+            }
+        }
+    }
+
+    private func savePlaybackProgress(position: Double?) async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let current = position ?? player?.currentTime().seconds ?? -1
+        guard current.isFinite, current >= 0 else { return }
+        if savedResumeSec >= 5.0 && current < 5.0 && !resumeApplied {
+            return
+        }
+        let duration = video.duration
+        do {
+            var payload: [String: Any] = ["position_sec": current]
+            if let duration, duration > 0 {
+                payload["duration_sec"] = duration
+            }
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/videos/\(video.id)/playback",
+                method: "PUT",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            savedResumeSec = current < 5.0 ? 0 : current
+        } catch {
+            // Playback should continue even if a progress write fails.
+        }
     }
 }

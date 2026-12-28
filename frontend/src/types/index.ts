@@ -81,6 +81,8 @@ export interface VideoItem {
   thumbnail_rel: string | null;
   thumbnail_locked: boolean;
   thumbnail_search_exhausted: boolean;
+  playback_position_sec?: number;
+  playback_updated_at?: number | null;
   has_still: boolean;
   still_kind: string | null;
   still_path: string | null;

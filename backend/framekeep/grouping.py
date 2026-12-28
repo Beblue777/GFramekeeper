@@ -56,7 +56,14 @@ from .crypto import read_profile_asset, write_profile_asset
 from .db import ProfileDatabase
 from .media import check_source_root_availability
 from .sheets import iter_sheet_fullres_tiles, load_sheet_bytes_safe, resolve_sheet_path
-from .thumbnails import DetectedFace, FaceEngine, _extract_frame_ffmpeg, _safe_unlink_profile_asset, extract_frame_at
+from .thumbnails import (
+    DetectedFace,
+    FaceEngine,
+    _extract_frame_ffmpeg,
+    _safe_unlink_profile_asset,
+    extract_frame_at,
+    refresh_thumbnails_from_face_scan,
+)
 
 
 # ---- Tuned 0.23.0 Precision-First SFace + ArcFace thresholds & constituent anti-chaining ----
@@ -3675,6 +3682,17 @@ def scan_video_faces(
             safe_prune_crops = _batch_filter_unreferenced_crops(conn, set(old_sheet_crop_rels) - new_sheet_set)
         for rel_old in safe_prune_crops:
             _safe_unlink_profile_asset(config_store, profile, rel_old)
+        try:
+            refresh_thumbnails_from_face_scan(
+                db=db,
+                config_store=config_store,
+                face_engine=face_engine,
+                profile=profile,
+                preview_key=preview_key,
+                video_row=video_row,
+            )
+        except Exception:
+            pass
         return {
             "video_id": video_id,
             "skipped": False,
@@ -4039,6 +4057,18 @@ def scan_video_faces(
 
     for rel_old in old_crop_rels_to_prune:
         _safe_unlink_profile_asset(config_store, profile, rel_old)
+
+    try:
+        refresh_thumbnails_from_face_scan(
+            db=db,
+            config_store=config_store,
+            face_engine=face_engine,
+            profile=profile,
+            preview_key=preview_key,
+            video_row=video_row,
+        )
+    except Exception:
+        pass
 
     return {
         "video_id": video_id,
@@ -6263,6 +6293,18 @@ def run_face_scan_job(
                 break
             if res.get("skipped"):
                 videos_skipped += 1
+                if not res.get("cancelled"):
+                    try:
+                        refresh_thumbnails_from_face_scan(
+                            db=db,
+                            config_store=config_store,
+                            face_engine=face_engine,
+                            profile=profile,
+                            preview_key=preview_key,
+                            video_row=v,
+                        )
+                    except Exception:
+                        pass
             else:
                 videos_scanned += 1
                 detections_this_run += int(res.get("face_detections", 0))

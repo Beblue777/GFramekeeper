@@ -3,6 +3,11 @@
 Key behaviors:
 - Uses YuNet face detection to score candidate frames by face confidence, framing size,
   landmark symmetry/unobstructed pose, Laplacian variance sharpness, and exposure.
+- Samples a denser initial timeline, prefers frames with a usable face, and crops a
+  16:9 face-centered thumbnail so the first pick is a readable portrait rather than a
+  distant full-frame still.
+- Drops near-duplicate timestamps and visually identical decoded frames so Video Details
+  does not list the same face crop twice.
 - Preserves user-chosen thumbnails (`thumbnail_locked = 1`) across future scans.
 - `find_better_face_thumbnails()` samples previously unexplored timeline positions and
   reports clearly when the timeline search is exhausted.
@@ -1738,11 +1743,19 @@ def extract_frames_batch(video_path: Path, timestamps: list[float]) -> list[Opti
     cap = cv2.VideoCapture(str(video_path))
     try:
         is_open = cap.isOpened()
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) if is_open else 0.0
+        frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0) if is_open else 0.0
         for ts in timestamps:
             frame: Optional[np.ndarray] = None
             if is_open:
                 try:
-                    cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
+                    if fps > 0.5:
+                        frame_idx = int(round(max(0.0, float(ts)) * fps))
+                        if frame_count > 1:
+                            frame_idx = min(frame_idx, max(0, int(frame_count) - 1))
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                    else:
+                        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
                     ok, f = cap.read()
                     if ok and f is not None and f.size > 0:
                         frame = f
@@ -1788,7 +1801,7 @@ def score_thumbnail_frame(bgr: np.ndarray, face_engine: Optional[FaceEngine]) ->
     face_score = 0.0
     if face_engine is not None and face_engine.is_available():
         try:
-            faces = face_engine.detect_faces(bgr, score_threshold=0.58, max_side=640, allow_closeup_retry=False)
+            faces = face_engine.detect_faces(bgr, score_threshold=0.55, max_side=720, allow_closeup_retry=True)
             if faces:
                 # Favor sharp, well-lit, unobstructed frontal faces of decent relative size
                 def _f_rank(f: DetectedFace) -> float:
@@ -1804,7 +1817,13 @@ def score_thumbnail_frame(bgr: np.ndarray, face_engine: Optional[FaceEngine]) ->
             best_face = None
 
     sharp_norm = min(1.0, math.log1p(frame_sharp) / 6.5)
-    total_score = (0.65 * face_score + 0.20 * exposure + 0.15 * sharp_norm) if best_face else (0.15 * exposure + 0.15 * sharp_norm)
+    if best_face:
+        rel_area = (best_face.w * best_face.h) / float(max(1, w * h))
+        size_bonus = min(1.0, math.sqrt(max(0.0, rel_area)) * 3.6)
+        total_score = 0.58 * face_score + 0.16 * exposure + 0.16 * sharp_norm + 0.10 * size_bonus
+    else:
+        # Keep no-face frames well below any usable face crop so the first pick is a portrait.
+        total_score = 0.08 * exposure + 0.08 * sharp_norm
     bbox = [best_face.x, best_face.y, best_face.w, best_face.h] if best_face else None
     return {
         "score": round(float(total_score), 5),
@@ -1816,32 +1835,95 @@ def score_thumbnail_frame(bgr: np.ndarray, face_engine: Optional[FaceEngine]) ->
     }
 
 
+def _clamp_crop_rect(x0: float, y0: float, x1: float, y1: float, w: int, h: int) -> tuple[int, int, int, int]:
+    cw = max(1.0, x1 - x0)
+    ch = max(1.0, y1 - y0)
+    if cw > w:
+        x0, x1 = 0.0, float(w)
+        cw = float(w)
+    if ch > h:
+        y0, y1 = 0.0, float(h)
+        ch = float(h)
+    if x0 < 0:
+        x1 -= x0
+        x0 = 0.0
+    if y0 < 0:
+        y1 -= y0
+        y0 = 0.0
+    if x1 > w:
+        x0 -= x1 - w
+        x1 = float(w)
+    if y1 > h:
+        y0 -= y1 - h
+        y1 = float(h)
+    ix0 = max(0, min(w - 1, int(round(x0))))
+    iy0 = max(0, min(h - 1, int(round(y0))))
+    ix1 = max(ix0 + 1, min(w, int(round(x1))))
+    iy1 = max(iy0 + 1, min(h, int(round(y1))))
+    return ix0, iy0, ix1, iy1
+
+
 def _crop_face_oriented_thumb(bgr: np.ndarray, bbox: Optional[list[float]], target_w: int = 480, target_h: int = 270) -> bytes:
     """Create a 16:9 face-centered JPEG thumbnail without squashing aspect ratio."""
     h, w = bgr.shape[:2]
     target_ar = target_w / float(target_h)
-    src_ar = w / float(h)
 
-    if src_ar > target_ar:
-        # Wider than 16:9 -> crop horizontally centered on face x
-        crop_h = h
-        crop_w = int(round(h * target_ar))
-        cx = int(bbox[0] + bbox[2] * 0.5) if bbox else w // 2
-        x0 = max(0, min(w - crop_w, cx - crop_w // 2))
-        roi = bgr[0:crop_h, x0 : x0 + crop_w]
-    else:
-        # Taller than 16:9 (e.g. 4:3 or portrait) -> crop vertically anchored on face upper-center
-        crop_w = w
-        crop_h = max(1, int(round(w / target_ar)))
-        if crop_h <= h:
-            cy = int(bbox[1] + bbox[3] * 0.42) if bbox else int(h * 0.38)
-            y0 = max(0, min(h - crop_h, cy - int(crop_h * 0.42)))
-            roi = bgr[y0 : y0 + crop_h, 0:crop_w]
+    if bbox and len(bbox) >= 4 and bbox[2] > 1 and bbox[3] > 1:
+        fx, fy, fw, fh = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        # Keep shoulders and a little scene context while making the face readable.
+        x0 = fx - fw * 0.85
+        y0 = fy - fh * 0.95
+        x1 = fx + fw + fw * 0.85
+        y1 = fy + fh + fh * 0.70
+        cw = max(8.0, x1 - x0)
+        ch = max(8.0, y1 - y0)
+        if cw / ch > target_ar:
+            need_h = cw / target_ar
+            extra = need_h - ch
+            y0 -= extra * 0.42
+            y1 += extra * 0.58
         else:
-            roi = bgr
+            need_w = ch * target_ar
+            extra = need_w - cw
+            x0 -= extra * 0.5
+            x1 += extra * 0.5
+        # If the face already fills most of the frame, keep a wider crop instead of over-zooming.
+        face_frac = (fw * fh) / float(max(1, w * h))
+        if face_frac >= 0.28:
+            x0, y0, x1, y1 = 0.0, 0.0, float(w), float(h)
+            src_ar = w / float(h)
+            if src_ar > target_ar:
+                crop_w = h * target_ar
+                cx = fx + fw * 0.5
+                x0 = cx - crop_w * 0.5
+                x1 = x0 + crop_w
+                y0, y1 = 0.0, float(h)
+            elif src_ar < target_ar:
+                crop_h = w / target_ar
+                cy = fy + fh * 0.42
+                y0 = cy - crop_h * 0.42
+                y1 = y0 + crop_h
+                x0, x1 = 0.0, float(w)
+        ix0, iy0, ix1, iy1 = _clamp_crop_rect(x0, y0, x1, y1, w, h)
+        roi = bgr[iy0:iy1, ix0:ix1]
+    else:
+        src_ar = w / float(h)
+        if src_ar > target_ar:
+            crop_w = int(round(h * target_ar))
+            x0 = max(0, (w - crop_w) // 2)
+            roi = bgr[0:h, x0 : x0 + crop_w]
+        else:
+            crop_h = max(1, int(round(w / target_ar)))
+            if crop_h <= h:
+                y0 = max(0, min(h - crop_h, int(h * 0.38) - int(crop_h * 0.42)))
+                roi = bgr[y0 : y0 + crop_h, 0:w]
+            else:
+                roi = bgr
 
+    if roi.size == 0:
+        roi = bgr
     resized = cv2.resize(roi, (target_w, target_h), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     if not ok:
         raise RuntimeError("Failed to encode thumbnail JPEG")
     return buf.tobytes()
@@ -1859,15 +1941,134 @@ def _encode_still_jpeg(bgr: np.ndarray, max_long_side: int = 1280) -> bytes:
     return buf.tobytes()
 
 
-def build_initial_sample_positions(duration: float, count: int = 7) -> list[float]:
+INITIAL_SAMPLE_COUNT = 12
+INITIAL_KEEP_COUNT = 8
+NEAR_DUP_HAMMING = 6
+NEAR_DUP_IDENTICAL_HAMMING = 2
+NEAR_DUP_TIMESTAMP_SEC = 0.75
+NEAR_DUP_LOOKALIKE_WINDOW_SEC = 12.0
+
+
+def build_initial_sample_positions(duration: float, count: int = INITIAL_SAMPLE_COUNT) -> list[float]:
     if duration <= 0:
         return [1.0]
-    start = min(duration * 0.08, 12.0)
-    end = max(start + 1.0, duration * 0.90)
+    start = min(max(duration * 0.06, 0.8), 10.0)
+    end = max(start + 1.0, duration * 0.94)
     if count <= 1:
         return [round(duration * 0.35, 2)]
     step = (end - start) / float(count - 1)
     return [round(start + i * step, 2) for i in range(count)]
+
+
+def thumbnail_dhash(bgr: np.ndarray, hash_size: int = 8) -> int:
+    """64-bit difference hash used to drop visually identical decoded frames."""
+    gray = bgr if bgr.ndim == 2 else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
+    diff = small[:, 1:] > small[:, :-1]
+    value = 0
+    for bit in diff.flatten():
+        value = (value << 1) | int(bool(bit))
+    return int(value)
+
+
+def thumbnail_dhash_from_bytes(data: bytes) -> Optional[int]:
+    arr = np.frombuffer(data, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return None
+    return thumbnail_dhash(img)
+
+
+def hash_distance(a: int, b: int) -> int:
+    return int((int(a) ^ int(b)).bit_count())
+
+
+def is_near_duplicate_thumb(
+    *,
+    timestamp_sec: float,
+    frame_hash: Optional[int],
+    existing: list[tuple[float, Optional[int]]],
+    timestamp_gap: float = NEAR_DUP_TIMESTAMP_SEC,
+    max_hamming: int = NEAR_DUP_HAMMING,
+) -> bool:
+    for prev_ts, prev_hash in existing:
+        dt = abs(float(timestamp_sec) - float(prev_ts))
+        if dt < timestamp_gap:
+            return True
+        if frame_hash is None or prev_hash is None:
+            continue
+        dist = hash_distance(frame_hash, prev_hash)
+        if dist <= NEAR_DUP_IDENTICAL_HAMMING:
+            return True
+        if dt <= NEAR_DUP_LOOKALIKE_WINDOW_SEC and dist <= max_hamming:
+            return True
+    return False
+
+
+def _resolve_candidate_asset_path(profile_dir: Path, asset_rel: str) -> Path:
+    rel = Path(str(asset_rel).replace("\\", "/"))
+    direct = profile_dir / rel
+    if direct.is_file():
+        return direct
+    encrypted = Path(str(direct) + ".fkenc")
+    if encrypted.is_file():
+        return encrypted
+    return direct
+
+
+def candidate_asset_hash(
+    *,
+    config_store: ConfigStore,
+    profile: str,
+    preview_key: Optional[bytes],
+    asset_rel: Optional[str],
+) -> Optional[int]:
+    if not asset_rel:
+        return None
+    path = _resolve_candidate_asset_path(config_store.profile_dir(profile), str(asset_rel))
+    if not path.is_file():
+        return None
+    try:
+        payload = read_profile_asset(path, profile=profile, preview_key=preview_key)
+    except Exception:
+        return None
+    return thumbnail_dhash_from_bytes(payload)
+
+
+def dedupe_thumbnail_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    hashes: Optional[dict[int, Optional[int]]] = None,
+) -> list[dict[str, Any]]:
+    """Keep the selected candidate and the highest-scoring unique frames."""
+    ranked = sorted(
+        candidates,
+        key=lambda c: (
+            1 if int(c.get("is_selected") or 0) else 0,
+            1 if float(c.get("face_score") or 0) > 0 else 0,
+            float(c.get("score") or 0),
+        ),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    seen: list[tuple[float, Optional[int]]] = []
+    for cand in ranked:
+        cid = int(cand["id"])
+        frame_hash = None if hashes is None else hashes.get(cid)
+        ts = float(cand.get("timestamp_sec") or 0.0)
+        selected = bool(int(cand.get("is_selected") or 0))
+        if not selected and is_near_duplicate_thumb(timestamp_sec=ts, frame_hash=frame_hash, existing=seen):
+            continue
+        kept.append(cand)
+        seen.append((ts, frame_hash))
+    kept.sort(
+        key=lambda c: (
+            1 if float(c.get("face_score") or 0) > 0 else 0,
+            float(c.get("score") or 0),
+        ),
+        reverse=True,
+    )
+    return kept
 
 
 def build_unexplored_positions(duration: float, explored: list[float], batch_size: int = 8) -> tuple[list[float], bool]:
@@ -1882,7 +2083,8 @@ def build_unexplored_positions(duration: float, explored: list[float], batch_siz
     max_slots = min(48, max(8, int(duration // 5.0)))
     grid: list[float] = []
     seen_buckets: set[int] = set()
-    min_gap = max(1.5, duration / float(max_slots * 1.4))
+    # Keep the gap tight enough that a denser initial pass still leaves Find Better room.
+    min_gap = max(1.25, min(2.0, duration / float(max_slots * 2.0)))
 
     def _is_explored(ts: float) -> bool:
         return any(abs(ts - e) < min_gap for e in explored)
@@ -1980,35 +2182,134 @@ def generate_thumbnails_for_video(
             "message": "All timeline positions have already been explored for this video.",
         }
 
+    existing_keys: list[tuple[float, Optional[int]]] = []
     if find_more:
-        positions, exhausted = build_unexplored_positions(duration, explored, batch_size=8)
-        if not positions:
-            return _update_exhausted()
-    else:
-        positions = build_initial_sample_positions(duration, count=6)
-        exhausted = False
+        existing_rows: list[Any] = []
+        if db is not None and conn is None:
+            with db.read() as c:
+                existing_rows = c.execute(
+                    "SELECT timestamp_sec, asset_rel FROM thumbnail_candidates WHERE video_id = ?",
+                    (video_id,),
+                ).fetchall()
+        elif conn is not None:
+            existing_rows = conn.execute(
+                "SELECT timestamp_sec, asset_rel FROM thumbnail_candidates WHERE video_id = ?",
+                (video_id,),
+            ).fetchall()
+        for row in existing_rows:
+            existing_keys.append(
+                (
+                    float(row["timestamp_sec"]),
+                    candidate_asset_hash(
+                        config_store=config_store,
+                        profile=profile,
+                        preview_key=preview_key,
+                        asset_rel=row["asset_rel"],
+                    ),
+                )
+            )
 
     thumb_dir = config_store.profile_media_dir(profile, "thumbnails")
     staged: list[dict[str, Any]] = []
     now = time.time()
+    seen_keys = list(existing_keys)
+    exhausted = False
 
-    frames = extract_frames_batch(video_path, positions)
-    for ts, frame in zip(positions, frames):
-        explored.append(ts)
-        if frame is None:
-            continue
-        metrics = score_thumbnail_frame(frame, face_engine)
-        jpg = _crop_face_oriented_thumb(frame, metrics["bbox"])
-        fname = f"v{video_id}_t{int(round(ts * 100))}_{int(now * 1000) % 100000}.jpg"
-        written = write_profile_asset(
-            thumb_dir / fname,
-            jpg,
-            profile=profile,
-            preview_key=preview_key,
-            aad_label=f"thumb:{video_id}:{fname}",
-        )
-        rel = written.relative_to(config_store.profile_dir(profile)).as_posix()
-        staged.append({"asset_rel": rel, "timestamp_sec": ts, **metrics})
+    def _clamp_ts(ts: float) -> float:
+        if duration <= 0:
+            return max(0.0, ts)
+        return min(max(0.2, ts), max(0.2, duration - 0.2))
+
+    def _stage_positions(positions: list[float]) -> None:
+        neighborhoods: list[list[float]] = []
+        decode_ts: list[float] = []
+        for target_ts in positions:
+            explored.append(target_ts)
+            neighborhood = _dedup_timestamps(
+                [_clamp_ts(target_ts), _clamp_ts(target_ts + 0.40), _clamp_ts(target_ts - 0.40)],
+                min_gap=0.2,
+            )
+            neighborhoods.append(neighborhood)
+            decode_ts.extend(neighborhood)
+        decoded = extract_frames_batch(video_path, decode_ts)
+        decoded_by_ts = {round(ts, 2): frame for ts, frame in zip(decode_ts, decoded)}
+
+        for neighborhood in neighborhoods:
+            best_item: Optional[dict[str, Any]] = None
+            for ts in neighborhood:
+                explored.append(ts)
+                frame = decoded_by_ts.get(round(ts, 2))
+                if frame is None:
+                    continue
+                frame_hash = thumbnail_dhash(frame)
+                if is_near_duplicate_thumb(timestamp_sec=ts, frame_hash=frame_hash, existing=seen_keys):
+                    continue
+                metrics = score_thumbnail_frame(frame, face_engine)
+                item = {"timestamp_sec": ts, "frame": frame, "frame_hash": frame_hash, **metrics}
+                if best_item is None:
+                    best_item = item
+                    continue
+                best_rank = (1 if best_item.get("has_face") else 0, float(best_item["score"]))
+                item_rank = (1 if item.get("has_face") else 0, float(item["score"]))
+                if item_rank > best_rank:
+                    best_item = item
+            if best_item is None:
+                continue
+            jpg = _crop_face_oriented_thumb(best_item["frame"], best_item["bbox"])
+            crop_hash = thumbnail_dhash_from_bytes(jpg)
+            ts = float(best_item["timestamp_sec"])
+            if is_near_duplicate_thumb(timestamp_sec=ts, frame_hash=crop_hash, existing=seen_keys):
+                continue
+            fname = f"v{video_id}_t{int(round(ts * 100))}_{int(now * 1000) % 100000}_{len(staged)}.jpg"
+            written = write_profile_asset(
+                thumb_dir / fname,
+                jpg,
+                profile=profile,
+                preview_key=preview_key,
+                aad_label=f"thumb:{video_id}:{fname}",
+            )
+            rel = written.relative_to(config_store.profile_dir(profile)).as_posix()
+            staged.append(
+                {
+                    "asset_rel": rel,
+                    "timestamp_sec": ts,
+                    "score": best_item["score"],
+                    "face_score": best_item["face_score"],
+                    "sharpness": best_item["sharpness"],
+                    "exposure": best_item["exposure"],
+                    "bbox": best_item["bbox"],
+                    "has_face": best_item["has_face"],
+                    "frame_hash": crop_hash,
+                }
+            )
+            seen_keys.append((ts, crop_hash if crop_hash is not None else best_item["frame_hash"]))
+
+    if find_more:
+        # Keep walking the unexplored grid until at least one unique crop is stored or the timeline is exhausted.
+        for _ in range(8):
+            positions, exhausted = build_unexplored_positions(duration, explored, batch_size=8)
+            if not positions:
+                if not staged:
+                    return _update_exhausted()
+                exhausted = True
+                break
+            _stage_positions(positions)
+            if staged or exhausted:
+                break
+    else:
+        _stage_positions(build_initial_sample_positions(duration, count=INITIAL_SAMPLE_COUNT))
+        exhausted = False
+
+    if not find_more:
+        face_staged = [item for item in staged if item.get("has_face")]
+        pool = face_staged if len(face_staged) >= 3 else staged
+        pool.sort(key=lambda item: (1 if item.get("has_face") else 0, float(item["score"])), reverse=True)
+        keep = pool[:INITIAL_KEEP_COUNT]
+        keep_rels = {item["asset_rel"] for item in keep}
+        for item in staged:
+            if item["asset_rel"] not in keep_rels:
+                _safe_unlink_profile_asset(config_store, profile, item["asset_rel"])
+        staged = keep
 
     explored = _dedup_timestamps(explored, min_gap=0.5)
     old_rels_to_prune: list[str] = []
@@ -2016,7 +2317,7 @@ def generate_thumbnails_for_video(
 
     def _commit(c: Any) -> tuple[Optional[str], Optional[float], list[str]]:
         prune_list: list[str] = []
-        if not find_more and not locked:
+        if not find_more:
             prev_rows = c.execute(
                 "SELECT id, asset_rel FROM thumbnail_candidates WHERE video_id = ?",
                 (video_id,),
@@ -2049,7 +2350,12 @@ def generate_thumbnails_for_video(
         sel_ts = video_row.get("thumbnail_timestamp")
         if not locked:
             best_row = c.execute(
-                "SELECT id, asset_rel, timestamp_sec FROM thumbnail_candidates WHERE video_id = ? ORDER BY score DESC LIMIT 1",
+                """
+                SELECT id, asset_rel, timestamp_sec FROM thumbnail_candidates
+                WHERE video_id = ?
+                ORDER BY CASE WHEN face_score > 0 THEN 1 ELSE 0 END DESC, score DESC
+                LIMIT 1
+                """,
                 (video_id,),
             ).fetchone()
             if best_row:
@@ -2057,6 +2363,13 @@ def generate_thumbnails_for_video(
                 c.execute("UPDATE thumbnail_candidates SET is_selected = 1 WHERE id = ?", (best_row["id"],))
                 sel_rel = best_row["asset_rel"]
                 sel_ts = best_row["timestamp_sec"]
+        else:
+            c.execute("UPDATE thumbnail_candidates SET is_selected = 0 WHERE video_id = ?", (video_id,))
+            if sel_rel:
+                c.execute(
+                    "UPDATE thumbnail_candidates SET is_selected = 1 WHERE video_id = ? AND asset_rel = ?",
+                    (video_id, sel_rel),
+                )
 
         c.execute(
             """
@@ -2100,6 +2413,188 @@ def generate_thumbnails_for_video(
         "video_id": video_id,
         "added_candidates": len(new_candidates),
         "exhausted": exhausted,
+        "selected_thumbnail_rel": selected_rel,
+        "preserved_manual_thumbnail": locked,
+    }
+
+
+def parse_face_scan_timestamp(source_ref: Optional[str]) -> Optional[float]:
+    raw = str(source_ref or "").strip().lower()
+    if raw.endswith("s"):
+        raw = raw[:-1]
+    try:
+        ts = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts < 0:
+        return None
+    return round(ts, 2)
+
+
+def refresh_thumbnails_from_face_scan(
+    *,
+    db: Any,
+    config_store: ConfigStore,
+    face_engine: Optional[FaceEngine],
+    profile: str,
+    preview_key: Optional[bytes],
+    video_row: dict[str, Any],
+) -> dict[str, Any]:
+    """Snap Face Scan frame timestamps into Video Details face-thumbnail candidates."""
+    video_id = int(video_row["id"])
+    video_path = Path(video_row["path"])
+    if not video_path.is_file():
+        return {"video_id": video_id, "added_candidates": 0, "skipped": True, "reason": "offline"}
+
+    with db.read() as conn:
+        current = dict(conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone() or video_row)
+        obs_rows = conn.execute(
+            """
+            SELECT source_ref, bbox_json, det_score, sharpness
+            FROM face_observations
+            WHERE video_id = ? AND source_kind = 'frame'
+            ORDER BY det_score DESC, sharpness DESC
+            """,
+            (video_id,),
+        ).fetchall()
+        existing_rows = conn.execute(
+            "SELECT id, timestamp_sec, asset_rel, score, face_score, is_selected FROM thumbnail_candidates WHERE video_id = ?",
+            (video_id,),
+        ).fetchall()
+
+    best_by_ts: dict[float, dict[str, Any]] = {}
+    for row in obs_rows:
+        ts = parse_face_scan_timestamp(row["source_ref"])
+        if ts is None:
+            continue
+        prev = best_by_ts.get(ts)
+        rank = (float(row["det_score"] or 0), float(row["sharpness"] or 0))
+        if prev is None or rank > (float(prev["det_score"]), float(prev["sharpness"])):
+            bbox = None
+            try:
+                parsed = json.loads(row["bbox_json"]) if row["bbox_json"] else None
+                if isinstance(parsed, list) and len(parsed) >= 4:
+                    bbox = [float(parsed[0]), float(parsed[1]), float(parsed[2]), float(parsed[3])]
+            except Exception:
+                bbox = None
+            best_by_ts[ts] = {"timestamp_sec": ts, "bbox": bbox, "det_score": rank[0], "sharpness": rank[1]}
+
+    timestamps = sorted(best_by_ts)
+    if not timestamps:
+        return {"video_id": video_id, "added_candidates": 0, "skipped": True, "reason": "no_frame_timestamps"}
+
+    locked = bool(current.get("thumbnail_locked", 0))
+    seen_keys: list[tuple[float, Optional[int]]] = []
+    for row in existing_rows:
+        seen_keys.append(
+            (
+                float(row["timestamp_sec"]),
+                candidate_asset_hash(
+                    config_store=config_store,
+                    profile=profile,
+                    preview_key=preview_key,
+                    asset_rel=row["asset_rel"],
+                ),
+            )
+        )
+
+    thumb_dir = config_store.profile_media_dir(profile, "thumbnails")
+    now = time.time()
+    staged: list[dict[str, Any]] = []
+    frames = extract_frames_batch(video_path, timestamps)
+    for ts, frame in zip(timestamps, frames):
+        if frame is None:
+            continue
+        metrics = score_thumbnail_frame(frame, face_engine)
+        bbox = metrics.get("bbox") or best_by_ts[ts]["bbox"]
+        jpg = _crop_face_oriented_thumb(frame, bbox)
+        crop_hash = thumbnail_dhash_from_bytes(jpg)
+        if is_near_duplicate_thumb(timestamp_sec=ts, frame_hash=crop_hash, existing=seen_keys):
+            continue
+        fname = f"v{video_id}_fs{int(round(ts * 100))}_{int(now * 1000) % 100000}_{len(staged)}.jpg"
+        written = write_profile_asset(
+            thumb_dir / fname,
+            jpg,
+            profile=profile,
+            preview_key=preview_key,
+            aad_label=f"thumb:{video_id}:{fname}",
+        )
+        rel = written.relative_to(config_store.profile_dir(profile)).as_posix()
+        staged.append(
+            {
+                "asset_rel": rel,
+                "timestamp_sec": ts,
+                "score": metrics["score"],
+                "face_score": metrics["face_score"],
+                "sharpness": metrics["sharpness"],
+                "exposure": metrics["exposure"],
+                "bbox": bbox,
+            }
+        )
+        seen_keys.append((ts, crop_hash))
+
+    if not staged:
+        return {"video_id": video_id, "added_candidates": 0, "skipped": False, "preserved_manual_thumbnail": locked}
+
+    def _commit(c: Any) -> Optional[str]:
+        for item in staged:
+            c.execute(
+                """
+                INSERT INTO thumbnail_candidates
+                (video_id, timestamp_sec, asset_rel, score, face_score, sharpness, exposure, face_bbox_json, is_selected, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    video_id,
+                    item["timestamp_sec"],
+                    item["asset_rel"],
+                    item["score"],
+                    item["face_score"],
+                    item["sharpness"],
+                    item["exposure"],
+                    json.dumps(item["bbox"]) if item["bbox"] else None,
+                    now,
+                ),
+            )
+        sel_rel = current.get("thumbnail_rel")
+        sel_ts = current.get("thumbnail_timestamp")
+        if not locked:
+            best_row = c.execute(
+                """
+                SELECT id, asset_rel, timestamp_sec FROM thumbnail_candidates
+                WHERE video_id = ?
+                ORDER BY CASE WHEN face_score > 0 THEN 1 ELSE 0 END DESC, score DESC
+                LIMIT 1
+                """,
+                (video_id,),
+            ).fetchone()
+            if best_row:
+                c.execute("UPDATE thumbnail_candidates SET is_selected = 0 WHERE video_id = ?", (video_id,))
+                c.execute("UPDATE thumbnail_candidates SET is_selected = 1 WHERE id = ?", (best_row["id"],))
+                sel_rel = best_row["asset_rel"]
+                sel_ts = best_row["timestamp_sec"]
+        try:
+            explored = [float(x) for x in json.loads(current.get("explored_timestamps_json") or "[]")]
+        except Exception:
+            explored = []
+        explored.extend(item["timestamp_sec"] for item in staged)
+        explored = _dedup_timestamps(explored, min_gap=0.5)
+        c.execute(
+            """
+            UPDATE videos
+            SET thumbnail_rel = ?, thumbnail_timestamp = ?, explored_timestamps_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (sel_rel, sel_ts, json.dumps(explored), time.time(), video_id),
+        )
+        return sel_rel
+
+    with db.tx() as conn:
+        selected_rel = _commit(conn)
+    return {
+        "video_id": video_id,
+        "added_candidates": len(staged),
+        "skipped": False,
         "selected_thumbnail_rel": selected_rel,
         "preserved_manual_thumbnail": locked,
     }

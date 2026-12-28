@@ -30,14 +30,14 @@ def _make_app_and_client(tmp_path: Path) -> tuple[FramekeepRuntime, TestClient]:
 
 
 def test_v102_version_schema_indexes_and_actress_rename_changelog(tmp_path: Path) -> None:
-    assert APP_VERSION == "1.0.6"
-    assert SCHEMA_VERSION == 11
+    assert APP_VERSION == "1.0.7"
+    assert SCHEMA_VERSION == 12
 
     db = ProfileDatabase("default", tmp_path / "default" / "catalogue.db", encrypted=False)
     try:
         with db.read() as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 11
+            assert ver == 12
 
             indexes = {
                 row[0]
@@ -95,7 +95,7 @@ def test_v102_ipc_secret_cors_and_asset_confinement(tmp_path: Path) -> None:
         # /api/health succeeds without IPC token so launcher can probe version/readiness.
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.0.6"
+        assert h.json()["version"] == "1.0.7"
 
         # Protected loopback API rejects missing or wrong IPC secret.
         assert client.get("/api/videos").status_code == 401

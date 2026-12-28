@@ -76,6 +76,8 @@ from .streaming import (
 )
 from .thumbnails import (
     FaceEngine,
+    candidate_asset_hash,
+    dedupe_thumbnail_candidates,
     discover_sidecars_for_video,
     generate_ai_cover_for_video,
     generate_still_from_frame,
@@ -152,6 +154,11 @@ class BulkApplyTagsReq(BaseModel):
 class ThumbSelectReq(BaseModel):
     candidate_id: Optional[int] = None
     unlock: bool = False
+
+
+class PlaybackProgressReq(BaseModel):
+    position_sec: float
+    duration_sec: Optional[float] = None
 
 
 class StillGenReq(BaseModel):
@@ -639,6 +646,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "thumbnail_rel": _norm_rel(row["thumbnail_rel"]),
                 "thumbnail_locked": bool(row["thumbnail_locked"]),
                 "thumbnail_search_exhausted": bool(row["thumbnail_search_exhausted"]),
+                "playback_position_sec": float(row.get("playback_position_sec") or 0),
+                "playback_updated_at": row.get("playback_updated_at"),
                 "has_still": bool(row.get("still_path")),
                 "still_kind": row.get("still_kind"),
                 "still_path": row.get("still_path"),
@@ -1420,12 +1429,28 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             item = _serialize_video_row(conn, dict(row))
             candidates = []
             for c in conn.execute(
-                "SELECT id, timestamp_sec, asset_rel, score, face_score, sharpness, exposure, is_selected FROM thumbnail_candidates WHERE video_id = ? ORDER BY score DESC",
+                """
+                SELECT id, timestamp_sec, asset_rel, score, face_score, sharpness, exposure, is_selected
+                FROM thumbnail_candidates
+                WHERE video_id = ?
+                ORDER BY CASE WHEN face_score > 0 THEN 1 ELSE 0 END DESC, score DESC
+                """,
                 (video_id,),
             ).fetchall():
                 dc = dict(c)
                 dc["asset_rel"] = _norm_rel(dc.get("asset_rel"))
                 candidates.append(dc)
+            pkey = rt.preview_key_for(ctx.profile)
+            cand_hashes = {
+                int(dc["id"]): candidate_asset_hash(
+                    config_store=rt.config_store,
+                    profile=ctx.profile,
+                    preview_key=pkey,
+                    asset_rel=dc.get("asset_rel"),
+                )
+                for dc in candidates
+            }
+            candidates = dedupe_thumbnail_candidates(candidates, hashes=cand_hashes)
             sidecars = [
                 dict(s)
                 for s in conn.execute(
@@ -1744,6 +1769,39 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 (cand["asset_rel"], cand["timestamp_sec"], time.time(), video_id),
             )
         return {"video_id": video_id, "thumbnail_rel": cand["asset_rel"], "thumbnail_locked": True}
+
+    @app.put("/api/videos/{video_id}/playback")
+    def save_playback_progress(
+        video_id: int,
+        req: PlaybackProgressReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        position = float(req.position_sec)
+        if not (position >= 0) or position != position:
+            raise HTTPException(status_code=400, detail="position_sec must be a non-negative number")
+        with db.tx() as conn:
+            row = conn.execute(
+                "SELECT id, duration, playback_position_sec FROM videos WHERE id = ? AND is_missing = 0",
+                (video_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Video not found")
+            duration = float(req.duration_sec) if req.duration_sec and req.duration_sec > 0 else float(row["duration"] or 0)
+            # Near the end, clear resume so the next play starts from the beginning.
+            if duration > 0 and (position >= max(0.0, duration - 12.0) or position / duration >= 0.96):
+                position = 0.0
+            elif position < 5.0:
+                position = 0.0
+            conn.execute(
+                "UPDATE videos SET playback_position_sec = ?, playback_updated_at = ?, updated_at = ? WHERE id = ?",
+                (position, time.time(), time.time(), video_id),
+            )
+        return {"video_id": video_id, "playback_position_sec": position}
 
     @app.post("/api/videos/{video_id}/still/generate")
     def generate_video_still(

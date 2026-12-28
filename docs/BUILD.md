@@ -1,4 +1,4 @@
-# Building GFramekeep 1.0.6 from Source
+# Building GFramekeep 1.0.7 from Source
 
 ## 1. Prerequisites & Automated Local Toolchains (Windows x64)
 
@@ -61,20 +61,20 @@ Use the normal Windows user profile and temporary directory. File-action tests p
 
 ### Clean-PC Windows x64 Installer, Patch & Companion ZIP
 
-Packaging verifies the model bundle before replacing the staging directory. With `--skip-stage` it checks the staged models and compares their manifest with the patch source. Packaging replaces release files in `dist/` and cleans up older packages. The names below use the 1.0.6 release baseline.
+Packaging verifies the model bundle before replacing the staging directory. With `--skip-stage` it checks the staged models and compares their manifest with the patch source. Packaging replaces release files in `dist/` and cleans up older packages. The names below use the 1.0.7 release baseline.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\package_release.py
 ```
 Outputs in `dist/`:
-- `GFramekeep-1.0.6-x64-setup.exe` (self-contained Windows x64 installer)
-- `GFramekeep-1.0.6-patch.zip` (cumulative update for 0.15.0 through 1.0.5)
-- `GFramekeepCompanion-1.0.6-Xcode.zip` (universal iPhone/iPad SwiftUI project)
+- `GFramekeep-1.0.7-x64-setup.exe` (self-contained Windows x64 installer)
+- `GFramekeep-1.0.7-patch.zip` (cumulative update for 0.15.0 through 1.0.6)
+- `GFramekeepCompanion-1.0.7-Xcode.zip` (universal iPhone/iPad SwiftUI project)
 - `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
 
 ## 3. Building the Universal iPhone / iPad Companion (macOS + Xcode)
 
-1. Extract `GFramekeepCompanion-1.0.6-Xcode.zip` on a Mac with Xcode. The deployment target is iOS/iPadOS 17.0+.
+1. Extract `GFramekeepCompanion-1.0.7-Xcode.zip` on a Mac with Xcode. The deployment target is iOS/iPadOS 17.0+.
 2. Open `GFramekeep/GFramekeep.xcodeproj`.
 3. Select the **GFramekeep** target → **Signing & Capabilities** → pick your **Development Team** and adjust Bundle Identifier (`com.gframekeep.companion`) if needed.
 4. Select any iPhone, iPad, or Simulator destination and press **Build & Run (⌘R)**.

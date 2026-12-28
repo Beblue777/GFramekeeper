@@ -1,9 +1,9 @@
-; GFramekeep 1.0.6 Clean-PC Windows x64 NSIS Installer Script
+; GFramekeep 1.0.7 Clean-PC Windows x64 NSIS Installer Script
 ; Automatically migrates legacy Framekeep folders, WebView2 cache, shortcuts, and registry entries on upgrade.
 Unicode True
 !include "MUI2.nsh"
 
-Name "GFramekeep 1.0.6"
+Name "GFramekeep 1.0.7"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\GFramekeep"
 InstallDirRegKey HKCU "Software\GFramekeep" "InstallDir"
@@ -70,9 +70,9 @@ Section "GFramekeep Desktop & Runtime" SecMain
   File /r "${STAGE_DIR}\*.*"
 
   WriteRegStr HKCU "Software\GFramekeep" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\GFramekeep" "Version" "1.0.6"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "DisplayName" "GFramekeep 1.0.6"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "DisplayVersion" "1.0.6"
+  WriteRegStr HKCU "Software\GFramekeep" "Version" "1.0.7"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "DisplayName" "GFramekeep 1.0.7"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "DisplayVersion" "1.0.7"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "Publisher" "GFramekeep"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GFramekeep" "UninstallString" '"$INSTDIR\Uninstall.exe"'

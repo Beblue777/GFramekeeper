@@ -278,8 +278,9 @@ def test_0302_08_full_rescan_runs_duplicates_and_ai_reanalysis_without_thumb_blo
         with db.read() as conn:
             cands_2 = int(conn.execute("SELECT COUNT(*) FROM thumbnail_candidates WHERE video_id = 1").fetchone()[0])
             thumbs_2 = len(list(rt.config_store.profile_media_dir("default", "thumbnails").glob("v1_*")))
-        assert cands_2 == cands_1 == 6
-        assert thumbs_2 == thumbs_1 == 6
+        assert 1 <= cands_1 <= 8
+        assert cands_2 == cands_1
+        assert thumbs_2 == thumbs_1 == cands_1
     finally:
         rt.shutdown()
 
@@ -381,7 +382,7 @@ def test_0302_11_single_videocapture_for_thumbnails_and_ffmpeg_fallback(tmp_path
 
         monkeypatch.setattr(cv2, "VideoCapture", _cnt_vc)
         res = generate_thumbnails_for_video(db=db, conn=None, config_store=rt.config_store, face_engine=None, profile="default", preview_key=None, video_row=vrow, find_more=False)
-        assert res["added_candidates"] == 6
+        assert 1 <= res["added_candidates"] <= 8
         assert opens == 1
 
         # Simulate OpenCV VideoCapture failing -> extract_frame_at MUST recover via bundled FFmpeg!

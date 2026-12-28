@@ -533,6 +533,14 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_exclusions_reason_video ON actress_exclusions(reason, video_id)",
         ],
     ),
+    (
+        12,
+        "1.0.7 Persistent per-video playback position for PC and iOS resume",
+        [
+            "ALTER TABLE videos ADD COLUMN playback_position_sec REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE videos ADD COLUMN playback_updated_at REAL",
+        ],
+    ),
 ]
 
 

@@ -490,6 +490,8 @@ struct VideoDTO: Codable, Identifiable, Hashable, Sendable {
     let thumbnail_rel: String?
     let thumbnail_locked: Bool?
     let thumbnail_search_exhausted: Bool?
+    let playback_position_sec: Double?
+    let playback_updated_at: Double?
     let has_still: Bool
     let still_kind: String?
     let still_path: String?

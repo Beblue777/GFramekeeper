@@ -289,7 +289,7 @@ struct CompanionVideoGridCard: View {
                             .padding(isSmall ? 2 : 4)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Play video")
+                    .accessibilityLabel((video.playback_position_sec ?? 0) >= 5 ? "Resume video" : "Play video")
 
                     Button {
                         onToggleWatched(video)
@@ -1205,13 +1205,10 @@ struct CompanionVideoDetailView: View {
     @State private var showPlayer = false
     @State private var showShare = false
     @State private var showSheetViewer = false
-    @State private var showStillViewer = false
     @State private var showDeleteConfirm = false
     @State private var showPermanentDeleteAlert = false
     @State private var showRenameAlert = false
     @State private var titleDraft = ""
-    @State private var showFrameAlert = false
-    @State private var frameTsDraft = ""
     @State private var showActressPicker = false
     @State private var statusNotice: String?
     @State private var busy = false
@@ -1276,7 +1273,7 @@ struct CompanionVideoDetailView: View {
                     Button {
                         showPlayer = true
                     } label: {
-                        Label("Play", systemImage: "play.fill")
+                        Label((video.playback_position_sec ?? 0) >= 5 ? "Resume" : "Play", systemImage: "play.fill")
                             .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
                     }
@@ -1365,13 +1362,6 @@ struct CompanionVideoDetailView: View {
                 cacheVersion: video.updated_at
             )
         }
-        .fullScreenCover(isPresented: $showStillViewer) {
-            CompanionAuthenticatedImageViewerSheet(
-                title: "\(video.title) — Still",
-                imagePath: "/api/videos/\(video.id)/still-image",
-                cacheVersion: video.updated_at
-            )
-        }
         .sheet(isPresented: $showActressPicker) {
             CompanionActressPickerSheet(
                 currentPrimaryId: video.primary_actress_id,
@@ -1389,20 +1379,6 @@ struct CompanionVideoDetailView: View {
                 Task { await patchVideo(["title": trimmed]) }
             }
             Button("Cancel", role: .cancel) {}
-        }
-        .alert("Generate Still from Frame", isPresented: $showFrameAlert) {
-            TextField("Seconds (e.g. 90)", text: $frameTsDraft)
-                .keyboardType(.decimalPad)
-            Button("Capture") {
-                Task { await generateStillFromDraft() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if let dur = video.duration {
-                Text("Enter a timestamp between 0 and \(Int(dur)) seconds.")
-            } else {
-                Text("Enter a timestamp in seconds.")
-            }
         }
         .confirmationDialog("Delete video on PC?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
             Button("Remove from catalogue only", role: .destructive) {
@@ -1428,16 +1404,6 @@ struct CompanionVideoDetailView: View {
         }
     }
 
-    private var coverBadgeLabel: String {
-        switch video.still_kind {
-        case "cover": return "Folder Cover"
-        case "ai_cover": return "AI Cover"
-        case "sidecar": return "Folder Still"
-        case "generated", "frame": return "Frame Still"
-        default: return "None"
-        }
-    }
-
     private var isFolderSheet: Bool {
         guard let sp = video.sheet_path, !sp.isEmpty else { return false }
         let vp = video.path.replacingOccurrences(of: "\\", with: "/")
@@ -1455,9 +1421,18 @@ struct CompanionVideoDetailView: View {
     private var secondaryVisualsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Screenshot Sheet & Cover")
+                Text("Screenshot Sheet")
                     .font(.headline)
                     .foregroundStyle(GFramekeepTheme.primaryText)
+                if video.has_sheet {
+                    Text(isFolderSheet ? "Folder" : "Generated")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(GFramekeepTheme.accent.opacity(0.14))
+                        .foregroundStyle(GFramekeepTheme.accent)
+                        .clipShape(Capsule())
+                }
                 Spacer()
                 Button {
                     Task { await resyncFolderMedia() }
@@ -1469,134 +1444,42 @@ struct CompanionVideoDetailView: View {
                 .disabled(busy)
             }
 
-            HStack(alignment: .top, spacing: 10) {
-                // Screenshot Sheet tile (top-aligned preview -> full zoomable viewer)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 4) {
-                        Text("Screenshot Sheet")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(GFramekeepTheme.primaryText)
-                        if video.has_sheet {
-                            Text(isFolderSheet ? "Folder" : "Generated")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(GFramekeepTheme.accent.opacity(0.14))
-                                .foregroundStyle(GFramekeepTheme.accent)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    if video.has_sheet {
-                        Button { showSheetViewer = true } label: {
-                            AuthenticatedRemoteImage(
-                                path: "/api/videos/\(video.id)/sheet-image?preview=1",
-                                contentMode: .fill,
-                                alignment: .top,
-                                cacheVersion: video.updated_at
-                            )
-                            .frame(height: 124)
-                            .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        if let sp = video.sheet_path, isFolderSheet {
-                            Text(fileBasename(sp))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } else {
-                        ZStack {
-                            Color(white: 0.14)
-                            Text("No Sheet").font(.caption2).foregroundStyle(.white.opacity(0.55))
-                        }
-                        .frame(height: 124)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    HStack(spacing: 6) {
-                        Button(video.has_sheet ? "Regen" : "Gen Sheet") { Task { await generateSheet() } }
-                            .buttonStyle(.bordered)
-                            .font(.caption2)
-                            .disabled(busy)
-                        if let meta = video.sheet_meta {
-                            Text("\(meta.panel_count)p")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+            if video.has_sheet {
+                Button { showSheetViewer = true } label: {
+                    AuthenticatedRemoteImage(
+                        path: "/api/videos/\(video.id)/sheet-image?preview=1",
+                        contentMode: .fill,
+                        alignment: .top,
+                        cacheVersion: video.updated_at
+                    )
+                    .frame(height: 168)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .frame(maxWidth: .infinity)
-
-                // Cover / Single Still tile (uncropped .fit) + AI Cover generation
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 4) {
-                        Text("Cover")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(GFramekeepTheme.primaryText)
-                        if video.has_still {
-                            Text(coverBadgeLabel)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(GFramekeepTheme.accent.opacity(0.14))
-                                .foregroundStyle(GFramekeepTheme.accent)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    if video.has_still {
-                        Button { showStillViewer = true } label: {
-                            ZStack {
-                                GFramekeepTheme.cinemaWell
-                                AuthenticatedRemoteImage(
-                                    path: "/api/videos/\(video.id)/still-image",
-                                    contentMode: .fit,
-                                    cacheVersion: video.updated_at
-                                )
-                            }
-                            .frame(height: 124)
-                            .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        if let cp = video.still_path, (video.still_kind == "cover" || video.still_kind == "sidecar") {
-                            Text(fileBasename(cp))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } else {
-                        ZStack {
-                            Color(white: 0.14)
-                            Text("No Cover").font(.caption2).foregroundStyle(.white.opacity(0.55))
-                        }
-                        .frame(height: 124)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await generateAICover() }
-                        } label: {
-                            Label(video.has_still ? "AI Cover" : "Gen AI Cover", systemImage: "sparkles")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(GFramekeepTheme.accent)
-                        .disabled(busy)
-                        Button("Still") { Task { await generateStill(timestampSec: nil) } }
-                            .buttonStyle(.bordered)
-                            .tint(GFramekeepTheme.accent)
-                            .font(.caption2)
-                            .disabled(busy)
-                        Button("Frame") {
-                            frameTsDraft = ""
-                            showFrameAlert = true
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(GFramekeepTheme.accent)
+                if let sp = video.sheet_path, isFolderSheet {
+                    Text(fileBasename(sp))
                         .font(.caption2)
-                        .disabled(busy)
-                    }
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity)
+            } else {
+                ZStack {
+                    Color(white: 0.14)
+                    Text("No Sheet").font(.caption2).foregroundStyle(.white.opacity(0.55))
+                }
+                .frame(height: 168)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            HStack(spacing: 6) {
+                Button(video.has_sheet ? "Regenerate sheet" : "Generate sheet") { Task { await generateSheet() } }
+                    .buttonStyle(.bordered)
+                    .font(.caption2)
+                    .disabled(busy)
+                if let meta = video.sheet_meta {
+                    Text("\(meta.panel_count) panels")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(14)
@@ -1926,67 +1809,6 @@ struct CompanionVideoDetailView: View {
         }
     }
 
-    private func generateStillFromDraft() async {
-        let trimmed = frameTsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let ts = Double(trimmed), ts.isFinite, ts >= 0 else {
-            statusNotice = "Enter a valid non-negative timestamp in seconds."
-            return
-        }
-        if let dur = video.duration, ts > dur {
-            statusNotice = "Timestamp \(Int(ts))s exceeds video duration (\(formatDurationShort(dur)))."
-            return
-        }
-        await generateStill(timestampSec: ts)
-    }
-
-    private func generateStill(timestampSec: Double?) async {
-        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            var payload: [String: Any] = [:]
-            if let ts = timestampSec {
-                payload["timestamp_sec"] = ts
-            }
-            let body = try JSONSerialization.data(withJSONObject: payload)
-            let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/still/generate", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
-            )
-            evictVideoMediaCache()
-            statusNotice = timestampSec != nil ? "Still captured from frame." : "Accompanying still generated."
-            await loadFullDetail()
-            onMutated()
-        } catch {
-            appState.handleAPIError(error)
-            statusNotice = error.localizedDescription
-        }
-    }
-
-    private func generateAICover() async {
-        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let empty: [String: Any] = [:]
-            let body = try JSONSerialization.data(withJSONObject: empty)
-            let res: AICoverResponse = try await client.request(
-                path: "/api/videos/\(video.id)/cover/generate-ai",
-                method: "POST",
-                body: body,
-                sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
-            )
-            evictVideoMediaCache()
-            statusNotice = "AI cover generated (\(res.model_used) @ \(formatDurationShort(res.timestamp_sec)), score \(String(format: "%.2f", res.score)))."
-            await loadFullDetail()
-            onMutated()
-        } catch {
-            appState.handleAPIError(error)
-            statusNotice = error.localizedDescription
-        }
-    }
-
     private func resyncFolderMedia() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         busy = true
@@ -2003,7 +1825,7 @@ struct CompanionVideoDetailView: View {
                 epoch: appState.sessionEpoch
             )
             evictVideoMediaCache()
-            statusNotice = "Rescanned video folder for covers and screenshot sheets."
+            statusNotice = "Rescanned video folder for screenshot sheets."
             await loadFullDetail()
             onMutated()
         } catch {
@@ -4282,8 +4104,8 @@ struct CompanionSecuritySettingsView: View {
                         .font(.caption)
                     }
                 }
-                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
-                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1005"
+                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.7"
+                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1007"
                 Text("GFramekeep \(ver) (Build \(build))").font(.caption2).foregroundStyle(.secondary)
                 Button("Sign Out (Keep Trusted Pairing)") {
                     Task { await appState.signOut() }

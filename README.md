@@ -1,6 +1,10 @@
-# GFramekeep 1.0.6
+# GFramekeep 1.0.7
 
 GFramekeep is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
+
+**What's new in 1.0.7**
+
+Face Scan snaps Video Details face thumbnails from the frames it already sampled. PC and iOS remember the watch position and resume there the next time that video is played, including after the app restarts.
 
 **What's new in 1.0.6**
 
@@ -31,8 +35,8 @@ Catalogue searches treat `_` and `%` literally, match Unicode names and aliases,
 | --- | --- | --- |
 | Windows desktop | [Tauri v2 and Rust](src-tauri/src/) | Starts and supervises the local worker, handles native windows and tray mode |
 | Catalogue interface | [React and TypeScript](frontend/src/) | Search, filters, saved collections, AI controls, background job status |
-| Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 11, media scanning, model inference, LAN API and streaming |
-| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1006, TLS pinning, encrypted local cache, Direct Play and HLS |
+| Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 12, media scanning, model inference, LAN API and streaming |
+| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1007, TLS pinning, encrypted local cache, Direct Play and HLS |
 
 ## Development
 

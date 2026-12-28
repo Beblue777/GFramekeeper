@@ -1,8 +1,53 @@
 # GFramekeep handoff
 
-Updated 28 December 2026, 13:01 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 28 December 2026, 21:44 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### GFramekeep 1.0.7 release
+
+**Completed** — Packaged Face Scan face thumbnails, Video Details thumbnail cleanup, Screenshot Sheet-only media, and persistent watch resume. Version pins are 1.0.7 / companion build 1007 / schema 12. Updated `backend/`, `frontend/`, `src-tauri/`, `companion/GFramekeep/`, `scripts/create_patch.py`, `scripts/package_installer.nsi`, `scripts/package_release.py`, `README.md`, `docs/BUILD.md`, `docs/INSTALL_AND_UPDATE.md`, and this handoff. The installer, cumulative patch, Xcode source ZIP, SHA-256 checksums, and release manifest are in `dist/` outside Git. Previous 1.0.6 outputs were saved in `.toolchains/dist-1.0.6/`.
+
+**Current state** — All 202 backend, 23 UI, and 10 Rust tests passed. TypeScript, Vite, and the Tauri release build passed. The executable is `src-tauri/target/release/GFramekeep.exe` (3.59 MB). The isolated clean-PC runtime verified six bundled packs. Packaging wrote:
+
+- `dist/GFramekeep-1.0.7-x64-setup.exe` — 518,336,127 bytes, SHA-256 `e001c3a3d4745a34e66a1336a647aee6792fbe170384b95293f22fa55ed09abc`
+- `dist/GFramekeep-1.0.7-patch.zip` — 2,072,263 bytes, SHA-256 `a28d934b73975ab4079bcd271f7c9f2ec0402d546aa1ee877a559c4e0c8cf609`
+- `dist/GFramekeepCompanion-1.0.7-Xcode.zip` — 796,691 bytes, SHA-256 `78b45ce72f59d2f8f5e74694ce98e4ea2d0b4ec3f36cc5f5463b2fa927b7dea4`
+
+The live 1.0.6 worker on port 18421 and the installed app were left running.
+
+**Next step** — After the user chooses to update, install `dist/GFramekeep-1.0.7-x64-setup.exe` or apply the patch, then run Face Scan and confirm Video Details gains the scanned face frames. Play a video, quit, and reopen to confirm resume. Compile the Xcode archive on a Mac before shipping the companion.
+
+**Watchouts** — No push or live install. The Xcode archive needs a Mac to compile and sign. WebView2 may fail HEVC/AV1 direct play; the PC player then offers Open in media player, which cannot report position. Positions under 5 seconds or in the last 12 seconds / 96% of duration start the next play from the beginning. Linker warnings for missing debug symbols were nonfatal.
+
+### Face Scan thumbnails and watch-progress resume
+
+**Completed** — Face Scan now snaps Video Details face thumbnails from the same frame timestamps it already sampled. PC and iOS remember watch position in the PC catalogue so the next play resumes there after an app restart.
+
+- `backend/framekeep/thumbnails.py` parses Face Scan `source_ref` values such as `13.7s`, extracts those frames, crops face-oriented candidates, skips near-duplicates, and leaves a locked thumbnail unchanged. `backend/framekeep/grouping.py` runs that refresh after a full scan, a sheet-only scan, and a skipped already-scanned video so existing libraries update.
+- Schema 12 adds `videos.playback_position_sec` and `playback_updated_at`. `PUT /api/videos/{id}/playback` stores the position and clears resume below 5 seconds or near the end. PC Play opens `frontend/src/components/VideoPlayerModal.tsx`; the OS media player remains available as a fallback. iOS `VideoPlayerSheetView` loads the saved position, seeks on ready, and writes progress while playing, on pause/background, and on close.
+- Added `backend/tests/test_v107_playback_resume.py` and Face Scan thumbnail coverage in `backend/tests/test_v107_video_details_thumbnails.py`. Schema assertions now expect 12.
+
+**Current state** — All 202 backend, 23 UI and 10 Rust tests passed before packaging. An isolated Default-profile worker confirmed the `0:14` Face Scan thumbnail and resume at `0:40` after a worker restart.
+
+**Next step** — Use the 1.0.7 installer or patch above.
+
+**Watchouts** — iOS sources were edited but not compiled on this Windows machine.
+
+### Video Details face thumbnails and Screenshot Sheet
+
+**Completed** — Video Details no longer lists near-duplicate face thumbnails, the first automatic pick prefers a readable face crop, and the Cover slot is gone. Screenshot Sheet is the only secondary media panel on PC and iOS.
+
+- In `backend/framekeep/thumbnails.py`, initial sampling now covers 12 timeline neighborhoods, keeps up to 8 unique crops, scores no-face frames below usable portraits, and writes a 16:9 face-centered crop. Candidate generation and Find Better skip close timestamps and visually identical crops. Locked regenerations replace the candidate list without unlocking the chosen thumbnail. Find Better keeps walking the unexplored grid when a batch yields only duplicates.
+- `GET /api/videos/{id}` in `backend/framekeep/api.py` hides remaining stored duplicates so existing libraries clean up in Video Details without a rescan.
+- `frontend/src/components/VideoDetailView.tsx` and `companion/GFramekeep/GFramekeep/Views/CatalogueViews.swift` keep Screenshot Sheet actions and drop Cover, AI Cover, Still, and Use frame. Catalogue cards can still show a sheet or still preview.
+- Added `backend/tests/test_v107_video_details_thumbnails.py`. Updated scan candidate-count checks and the Video Details UI tests.
+
+**Current state** — All 199 backend, 22 UI and 10 Rust tests passed. TypeScript and Vite production builds passed. An isolated Default-profile worker on port 18422 scanned a disposable `testsrc2` clip: Video Details showed Screenshot Sheet only, Face Thumbnails with two unique timestamps, Find Better exhausted without adding duplicates, sheet viewer opened, and selecting the second candidate locked the main thumbnail. The live 1.0.6 worker on port 18421 and the installed app were left running.
+
+**Next step** — Open a few real Video Details pages after this source worker is running. Existing duplicate rows disappear on open. A poor stored main thumbnail updates after Find Better or an unlocked rescan. Package only after the user asks.
+
+**Watchouts** — No commit, push, version bump, live install, or Super User library open. iOS sources were edited but not compiled on this Windows machine. `AGENTS.md` was already dirty and was left untouched. Synthetic `testsrc2` frames look alike, so Find Better can exhaust without adding a new crop.
 
 ### GFramekeep 1.0.6 release
 
@@ -248,6 +293,7 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
 
 ## 5. Watchouts
 
+- **No auto-packaging:** Do **not** run staging, NSIS installer builds, patch ZIP creation, or Xcode ZIP packaging (`scripts/package_release.py`, `scripts/create_patch.py`, `makensis.exe`) after runs unless the user explicitly asks to package.
 - **Hugging Face Xet hashes:** Pin `ModelFileSpec.sha256` to the LFS/file SHA-256 (`lfs.oid` in the Hub API). Do not copy `xetHash` or the CDN ETag. Those 64-character tokens identify the Xet object, not the downloaded ONNX bytes. AdaFace IR-101 and StashTag previously failed for this reason.
 - **FC2 part filenames:** Keep `_FC2_RE` matching `FC2-PPV-1234567_7`. A trailing `\b` misses the part suffix because `_` is a word character, and the leftover `hhd800.com@` prefix is then parsed as studio code `hhd-800`.
 - **Step B vs clustering floors:** Unnamed groups merged by filename or folder corroboration must stay together on the next auto-group. Step B visual purity floors are stricter than those corroboration floors.

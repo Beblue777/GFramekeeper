@@ -408,13 +408,111 @@ describe('Framekeep Catalogue UI guarantees', () => {
     fireEvent.click(screen.getByRole('button', { name: 'List' }));
     expect(container.querySelector('.video-list-view')).toBeTruthy();
 
-    // Switch back to Medium Grid and open Video Details to verify uncropped hero stage and de-duplicated sheet/still layout
+    // Switch back to Medium Grid and open Video Details to verify uncropped hero stage and sheet-only secondary media
     fireEvent.click(screen.getByRole('button', { name: 'Medium' }));
     fireEvent.click(screen.getByText('Sample Clip'));
     await waitFor(() => expect(container.querySelector('.detail-hero-stage')).toBeTruthy());
     expect(screen.getByTestId('detail-sheet-card')).toBeInTheDocument();
-    expect(screen.getByTestId('detail-still-compact-bar')).toBeInTheDocument();
-    expect(screen.queryByText('No accompanying still')).not.toBeInTheDocument();
+    expect(screen.getByText('Screenshot Sheet (Timeline Grid)')).toBeInTheDocument();
+    expect(screen.queryByTestId('detail-still-compact-bar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('detail-ai-cover-btn')).not.toBeInTheDocument();
+    expect(screen.queryByText('Cover')).not.toBeInTheDocument();
+    expect(screen.getByText(/Face Thumbnails/)).toBeInTheDocument();
+  });
+
+  it('opens the in-app player and offers resume from a saved watch position', async () => {
+    const sampleVideo = {
+      id: 42,
+      source_id: 1,
+      filename: 'Sample_Clip.mp4',
+      title: 'Sample Clip',
+      path: 'C:\\Videos\\Sample_Clip.mp4',
+      ext: 'mp4',
+      size_bytes: 50000000,
+      duration: 320,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      bitrate: 3000000,
+      video_codec: 'h264',
+      audio_codec: 'aac',
+      res_bucket: '1080p',
+      thumbnail_rel: 'thumb_42.jpg',
+      thumbnail_locked: false,
+      thumbnail_search_exhausted: false,
+      playback_position_sec: 45,
+      has_still: false,
+      still_kind: null,
+      still_path: null,
+      sheet_preview_rel: null,
+      sheet_path: 'sheet_42_full.jpg',
+      has_sheet: true,
+      sheet_meta: { panel_count: 6, interval_sec: 90, columns: 3, rows: 2 },
+      watched: false,
+      rating: null,
+      primary_actress_id: 7,
+      primary_actress_name: 'Jane Doe',
+      primary_actress_locked: false,
+      analyzed_model_id: null,
+      analyzed_models_used: [],
+      tags: [],
+      thumbnail_candidates: [],
+      sidecars: [],
+      cast_matches: [],
+      rejected_tags: [],
+      added_at: 1,
+      updated_at: 1,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/stream-url')) {
+        return jsonResp({
+          stream_token: 'tok-42',
+          direct_play_url: 'http://127.0.0.1:18421/api/stream/tok-42/direct',
+          share_original_url: 'http://127.0.0.1:18421/api/stream/tok-42/original',
+          master_m3u8_url: 'http://127.0.0.1:18421/api/stream/tok-42/master.m3u8',
+        });
+      }
+      if (url.includes('/playback') && init?.method === 'PUT') {
+        return jsonResp({ video_id: 42, playback_position_sec: 45 });
+      }
+      if (url.includes('/revoke')) return jsonResp({ ok: true });
+      if (url.includes('/api/videos/42')) {
+        return jsonResp({ video: sampleVideo });
+      }
+      if (url.includes('/api/videos')) {
+        return jsonResp({
+          profile: 'default',
+          epoch: 1,
+          page: 1,
+          page_size: 48,
+          total: 1,
+          total_pages: 1,
+          items: [sampleVideo],
+          facets: { formats: ['mp4'], keywords: [], actresses: [], pending_tag_count: 0 },
+        });
+      }
+      return jsonResp({});
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByTitle('Resume at 0:45'));
+    await waitFor(() => expect(screen.getByTestId('pc-video-player')).toBeInTheDocument());
+    expect(screen.getByText('Resume at 0:45')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('pc-video-player-close'));
+    await waitFor(() => expect(screen.queryByTestId('pc-video-player')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Sample Clip'));
+    await waitFor(() => expect(screen.getByTestId('detail-play-btn')).toHaveTextContent('Resume 0:45'));
+    fireEvent.click(screen.getByTestId('detail-play-btn'));
+    await waitFor(() => expect(screen.getByTestId('pc-video-player')).toBeInTheDocument());
   });
 
   it('switches Actresses view between Small, Medium, Large, and List and runs AI auto/manual model update checks', async () => {
@@ -528,7 +626,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     await waitFor(() => expect(applyCalls).toBe(1));
   });
 
-  it('0.27.0: clears finished activity history, toggles minimize-to-tray, and renders Folder Sheet + Cover + AI Cover', async () => {
+  it('0.27.0: clears finished activity history, toggles minimize-to-tray, and renders Folder Sheet without a Cover slot', async () => {
     let clearCalled = 0;
     let trayPatchValue: boolean | null = null;
 
@@ -611,11 +709,13 @@ describe('Framekeep Catalogue UI guarantees', () => {
 
     render(<App />);
 
-    // 1. Video Details shows distinct Folder Sheet & Folder Cover badges + AI Cover button
+    // 1. Video Details shows the Screenshot Sheet and omits the Cover slot
     fireEvent.click(await screen.findByText('Scene 99'));
-    await waitFor(() => expect(screen.getByTestId('detail-ai-cover-btn')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('detail-sheet-card')).toBeInTheDocument());
     expect(screen.getByText('Folder Sheet')).toBeInTheDocument();
-    expect(screen.getAllByText('Folder Cover').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByTestId('detail-ai-cover-btn')).not.toBeInTheDocument();
+    expect(screen.queryByText('Folder Cover')).not.toBeInTheDocument();
+    expect(screen.queryByText('Generate AI Cover')).not.toBeInTheDocument();
 
     // 2. Companion Devices renders & persists Minimize to System Tray toggle
     fireEvent.click(screen.getByText('Companion Devices'));
@@ -909,7 +1009,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.6', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.7', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
