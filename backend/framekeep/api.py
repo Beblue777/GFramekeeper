@@ -47,6 +47,7 @@ from .grouping import (
     _canon_pair,
     _emb_to_bytes,
     _recompute_primary_actresses,
+    _transfer_frame_exclusions,
     auto_group_saved_faces,
     list_portrait_candidates_for_actress,
     merge_actress_records,
@@ -2803,22 +2804,24 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         filter_male_costars: bool,
         now: float,
     ) -> None:
-        if separate_from_current and old_aid and new_aid and int(old_aid) != int(new_aid):
-            pa, pb = _canon_pair(int(old_aid), int(new_aid))
-            conn.execute(
-                "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
-                (pa, pb, video_id, now),
-            )
+        moved_from = old_aid
         conn.execute(
             "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ?",
             (new_aid, now, video_id),
         )
-        if old_aid is not None:
+        # Selecting a co-star already present changes which person is primary.
+        # Relabeling the former primary's faces would train the target on two people.
+        target_present = new_aid is not None and conn.execute(
+            "SELECT 1 FROM face_observations WHERE video_id = ? AND actress_id = ? "
+            "AND eligible_cross_video = 1 AND source_kind != 'reference' LIMIT 1",
+            (video_id, new_aid),
+        ).fetchone() is not None
+        if not target_present and old_aid is not None:
             conn.execute(
-                "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ?",
+                "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
                 (new_aid, video_id, old_aid),
             )
-        elif new_aid is not None:
+        elif not target_present and new_aid is not None:
             dom = conn.execute(
                 """
                 SELECT actress_id, COUNT(*) AS cnt
@@ -2831,20 +2834,27 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 (video_id,),
             ).fetchone()
             if dom and dom["actress_id"] is not None:
+                moved_from = int(dom["actress_id"])
                 conn.execute(
                     "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
-                    (new_aid, video_id, int(dom["actress_id"])),
+                    (new_aid, video_id, moved_from),
                 )
             else:
                 conn.execute(
                     "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id IS NULL AND source_kind != 'reference'",
                     (new_aid, video_id),
                 )
+        if separate_from_current and moved_from and new_aid and moved_from != new_aid:
+            conn.execute(
+                "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
+                (*_canon_pair(moved_from, new_aid), video_id, now),
+            )
+        _transfer_frame_exclusions(conn, video_id, None if target_present else moved_from, new_aid, now)
         _recompute_primary_actresses(
             conn,
             filter_male_costars=filter_male_costars,
             video_ids={int(video_id)},
-            actress_ids={int(x) for x in (old_aid, new_aid) if x is not None} or None,
+            actress_ids={int(x) for x in (moved_from, new_aid) if x is not None} or None,
         )
 
     @app.post("/api/videos/{video_id}/move-actress")

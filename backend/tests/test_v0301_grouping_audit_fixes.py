@@ -1,4 +1,4 @@
-"""Regression tests for GFramekeep 0.30.1 Actress Auto Grouping audit fixes (all 12 findings)."""
+"""Regression tests for saved-face grouping, rescans and manual identity corrections."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,7 @@ from framekeep.db import ProfileDatabase
 from framekeep.grouping import (
     GroupProfile,
     _assign_within_video_groups,
+    _backfill_ensemble_embeddings,
     _is_clean_saved_obs,
     _recompute_primary_actresses,
     _retrieve_candidates_0153,
@@ -587,3 +588,481 @@ def test_0301_12_wiring_ensemble_flag_cancel_and_vlm_cap_cache(tmp_path: Path) -
 
     cluster_face_groups_0153(borderline_groups, max_passes=3, max_vision_pairs=2, vision_pair_reviewer=_reviewer)
     assert vlm_calls <= 2
+
+
+def test_shared_video_cannot_corroborate_two_different_faces() -> None:
+    base = _unit(1000, 128)
+    folder = str(Path("d:/media/Maya Lin"))
+    entry = (folder, "FC2-PPV-1234567_1.mp4")
+    a = GroupProfile(1, base[None], np.ones(1), video_entries=(entry,))
+    b = GroupProfile(2, _with_cos(base, 0.45, 1001)[None], np.ones(1), video_entries=(entry,))
+    assert cluster_face_groups_0153([a, b])["groups_merged"] == 0
+    b.video_entries = ((folder, "FC2-PPV-1234567_2.mp4"),)
+    assert cluster_face_groups_0153([a, b])["filename_assisted_merges"] == 1
+    a.female_prob, b.female_prob = 0.94, 0.07
+    assert cluster_face_groups_0153([a, b])["groups_merged"] == 0
+    # A noisy role prediction alone should not suppress strong visual agreement.
+    c = GroupProfile(3, _with_cos(base, 0.87, 1002)[None], np.ones(1), female_prob=0.07)
+    assert cluster_face_groups_0153([a, c])["groups_merged"] == 1
+    assert cluster_face_groups_0153([a, c], exclusions={(1, 3)})["groups_merged"] == 0
+
+
+def test_manual_move_transfers_only_this_videos_same_frame_constraints(tmp_path: Path) -> None:
+    rt = FramekeepRuntime(tmp_path / "data")
+    client = TestClient(create_fastapi_app(rt))
+    db = rt.db_for("default")
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        old, costar = _seed_actress(conn), _seed_actress(conn)
+        target = _seed_actress(conn, name="Target", is_named=True)
+        v1, v2 = [_seed_video(conn, sid, str(tmp_path / fn), fn) for fn in ("a.mp4", "b.mp4")]
+        for vid in (v1, v2):
+            conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (old, vid))
+            for aid in (old, costar):
+                _seed_obs(conn, vid, aid, _unit(1020, 128), frame_key=f"v{vid}:f0")
+            conn.execute("INSERT INTO actress_exclusions VALUES (?, ?, 'same_frame', ?, 1)", (old, costar, vid))
+    response = client.post(f"/api/videos/{v1}/move-actress", json={"target_actress_id": target, "separate_from_current": True})
+    assert response.status_code == 200
+    with db.read() as conn:
+        pairs = {tuple(r) for r in conn.execute("SELECT actress_a, actress_b, reason, video_id FROM actress_exclusions")}
+    assert pairs == {(costar, target, "same_frame", v1), (old, costar, "same_frame", v2), (old, target, "manual_separation", v1)}
+    summary = auto_group_saved_faces(db=db, config_store=rt.config_store, profile="default", preview_key=None)
+    assert summary["groups_merged"] == 0
+    rt.shutdown()
+
+
+def test_selecting_existing_costar_changes_credit_without_relabeling_faces(tmp_path: Path) -> None:
+    rt = FramekeepRuntime(tmp_path / "data")
+    client = TestClient(create_fastapi_app(rt))
+    db = rt.db_for("default")
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        a, b = _seed_actress(conn), _seed_actress(conn)
+        conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (a, vid))
+        _seed_obs(conn, vid, a, _unit(1060, 128), frame_key="v1:f0")
+        _seed_obs(conn, vid, b, _unit(1061, 128), frame_key="v1:f0")
+    assert client.patch(f"/api/videos/{vid}", json={"primary_actress_id": b}).status_code == 200
+    auto_group_saved_faces(db=db, config_store=rt.config_store, profile="default", preview_key=None)
+    with db.read() as conn:
+        assert [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY id")] == [a, b]
+        assert tuple(conn.execute("SELECT primary_actress_id, primary_actress_locked FROM videos").fetchone()) == (b, 1)
+        assert conn.execute("SELECT 1 FROM actress_exclusions WHERE reason = 'same_frame'").fetchone()
+    rt.shutdown()
+
+
+def test_cancel_during_saved_face_audit_rolls_back_splits(tmp_path: Path, monkeypatch: Any) -> None:
+    import framekeep.grouping as grouping
+
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        aid = _seed_actress(conn)
+        for i in range(2):
+            _seed_obs(conn, vid, aid, _unit(1070 + i, 128), frame_key="v1:f1")
+    audited = False
+    original = grouping._audit_and_separate_misgrouped_videos
+
+    def cancel_after_split(*args: Any) -> dict[str, int]:
+        nonlocal audited
+        result = original(*args)
+        audited = result["groups_split"] == 1
+        return result
+
+    monkeypatch.setattr(grouping, "_audit_and_separate_misgrouped_videos", cancel_after_split)
+    res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None, cancel_check=lambda: audited)
+    assert audited and res["cancelled"] and res["groups_split"] == 0
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM actresses").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM actress_exclusions").fetchone()[0] == 0
+    db.close()
+
+
+def test_separation_added_during_matching_wins_before_commit(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        a, b = _seed_actress(conn), _seed_actress(conn)
+        for i, aid in enumerate((a, b)):
+            fn = f"FC2-PPV-1234567_{i + 1}.mp4"
+            vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
+            _seed_obs(conn, vid, aid, _with_cos(_unit(1080, 128), 1.0 if i == 0 else 0.45, 1081))
+    proposed = []
+
+    def progress(stage: str, _fraction: float, summary: dict[str, Any]) -> None:
+        if stage.startswith("Committing"):
+            proposed.append(summary["groups_merged"])
+            with db.tx() as conn:
+                conn.execute("INSERT INTO actress_exclusions VALUES (?, ?, 'manual_separation', 0, 1)", (a, b))
+
+    res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None, progress_cb=progress)
+    assert proposed == [1]
+    assert res["groups_merged"] == res["filename_assisted_merges"] == res["folder_assisted_merges"] == 0
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM actresses").fetchone()[0] == 2
+    db.close()
+
+
+def test_alternate_pose_retrieval_with_only_three_exemplars() -> None:
+    a, b = _unit(1090, 128), _unit(1091, 128)
+    groups = [GroupProfile(1, np.stack([a, b]), np.array([10.0, 1.0])),
+              GroupProfile(2, b[None], np.ones(1))]
+    assert np.dot(groups[0].anchor, groups[1].anchor) < 0.42
+    assert _retrieve_candidates_0153(groups)[0][1] > 0.99
+
+
+def test_split_transfers_same_frame_evidence_even_if_original_views_were_capped(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        v1, v2 = [_seed_video(conn, sid, str(tmp_path / fn), fn) for fn in ("a.mp4", "b.mp4")]
+        a, b = _seed_actress(conn, name="Star", is_named=True), _seed_actress(conn)
+        conn.execute("UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1 WHERE id = ?", (a, v1))
+        _seed_obs(conn, v1, a, _unit(1100, 128))
+        # A lookalike co-star was seen in the same frame at scan time. Only
+        # different frames survived the per-group exemplar cap.
+        for aid in (a, b):
+            _seed_obs(conn, v2, aid, _unit(1101, 128))
+        conn.execute("INSERT INTO actress_exclusions VALUES (?, ?, 'same_frame', ?, 1)", (a, b, v2))
+    for expected in (1, 0):
+        res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+        assert res["groups_split"] == expected and res["groups_merged"] == 0
+        with db.read() as conn:
+            ids = sorted({r[0] for r in conn.execute("SELECT actress_id FROM face_observations WHERE video_id = ?", (v2,))})
+            assert len(ids) == 2 and a not in ids and b in ids
+            pair = conn.execute("SELECT actress_a, actress_b FROM actress_exclusions WHERE video_id = ?", (v2,)).fetchone()
+            assert list(pair) == ids
+    db.close()
+
+
+def test_saved_sheet_cannot_bypass_manual_exclusion_or_create_same_frame_merge(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        a, b, c = [_seed_actress(conn) for _ in range(3)]
+        _seed_obs(conn, vid, a, _unit(1030, 128))
+        _seed_obs(conn, vid, b, _unit(1031, 128))
+        _seed_obs(conn, vid, c, _unit(1032, 128), frame_key="v1:sheet:1")
+        blocked = _seed_obs(conn, vid, b, _unit(1030, 128), frame_key="v1:sheet:2", source_kind="sheet_tile")
+        allowed = _seed_obs(conn, vid, b, _unit(1032, 128), frame_key="v1:sheet:3", source_kind="sheet_tile")
+        _seed_obs(conn, vid, a, _unit(1030, 128), frame_key="v1:sheet:3")
+        conn.execute("UPDATE face_observations SET eligible_cross_video = 0 WHERE id IN (?, ?)", (blocked, allowed))
+        conn.execute("INSERT INTO actress_exclusions VALUES (?, ?, 'manual_separation', ?, 1)", (a, b, vid))
+    auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        assert tuple(conn.execute("SELECT actress_id, eligible_cross_video FROM face_observations WHERE id = ?", (blocked,)).fetchone()) == (b, 0)
+        assert tuple(conn.execute("SELECT actress_id, eligible_cross_video FROM face_observations WHERE id = ?", (allowed,)).fetchone()) == (c, 1)
+        assert conn.execute("SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? AND reason = 'same_frame'", (a, c)).fetchone()
+    db.close()
+
+
+def test_same_frame_costars_all_separate_on_first_audit(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        aid = _seed_actress(conn)
+        for i in range(3):
+            _seed_obs(conn, vid, aid, _unit(1035 + i, 128), frame_key="v1:f1")
+    for expected in (2, 0):
+        res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+        assert res["groups_split"] == expected
+        with db.read() as conn:
+            assert conn.execute("SELECT COUNT(DISTINCT actress_id) FROM face_observations").fetchone()[0] == 3
+            assert conn.execute("SELECT COUNT(*) FROM actress_exclusions WHERE reason = 'same_frame'").fetchone()[0] == 3
+    db.close()
+
+
+def test_two_model_match_does_not_split_and_remerge_on_next_pass(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    sf, w, ada = _unit(1040, 128), _unit(1041, 512), _unit(1042, 512)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        v1, v2 = [_seed_video(conn, sid, str(tmp_path / fn), fn) for fn in ("a.mp4", "b.mp4")]
+        _seed_obs(conn, v1, _seed_actress(conn), sf, emb_w=w, emb_ada=ada)
+        _seed_obs(conn, v2, _seed_actress(conn), _with_cos(sf, 0.32, 1043),
+                  emb_w=_with_cos(w, 0.45, 1044), emb_ada=_with_cos(ada, 0.45, 1045))
+    for expected in (1, 0):
+        res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+        assert res["groups_split"] == 0
+        assert res["groups_merged"] == expected
+    db.close()
+
+
+def test_protected_audit_uses_each_shared_model_even_when_other_videos_lack_it(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    sf, w, ada = _unit(1050, 128), _unit(1051, 512), _unit(1052, 512)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid1, vid2, vid3 = [_seed_video(conn, sid, str(tmp_path / fn), fn) for fn in ("a.mp4", "b.mp4", "c.mp4")]
+        aid = _seed_actress(conn, name="Target", is_named=True)
+        conn.execute("UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1 WHERE id = ?", (aid, vid1))
+        _seed_obs(conn, vid1, aid, sf, emb_w=w, emb_ada=ada)
+        _seed_obs(conn, vid2, aid, _with_cos(sf, 0.29, 1053), emb_w=_with_cos(w, 0.72, 1054))
+        _seed_obs(conn, vid3, aid, _with_cos(sf, 0.60, 1055), emb_ada=_with_cos(ada, 0.02, 1056))
+    res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        ids = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY video_id")]
+    assert ids[0] == ids[1] == aid and ids[2] != aid
+    assert res["named_outliers_ejected"] == 1 and res["groups_merged"] == 0
+    db.close()
+
+
+def test_primary_picks_qualified_track_and_skips_unchanged_appearances(tmp_path: Path) -> None:
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        other = _seed_video(conn, sid, str(tmp_path / "b.mp4"), "b.mp4")
+        high, qualified, noise = [_seed_actress(conn) for _ in range(3)]
+        _seed_obs(conn, vid, high, _unit(1200, 128), detector_kind="yunet", det_score=0.62)
+        _seed_obs(conn, vid, qualified, _unit(1201, 128), detector_kind="scrfd", det_score=0.56)
+        obs = _seed_obs(conn, vid, noise, _unit(1202, 128), source_kind="sheet_tile")
+        conn.execute("UPDATE face_observations SET eligible_cross_video = 0 WHERE id = ?", (obs,))
+        _seed_obs(conn, other, high, _unit(1203, 128))
+        _recompute_primary_actresses(conn)
+        assert conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (vid,)).fetchone()[0] == qualified
+        before = conn.total_changes
+        _recompute_primary_actresses(conn)
+        _recompute_primary_actresses(conn, video_ids={vid})
+        assert conn.total_changes == before
+        conn.execute("DELETE FROM face_observations WHERE video_id = ?", (vid,))
+        _recompute_primary_actresses(conn, video_ids={vid})
+        assert [tuple(r) for r in conn.execute("SELECT video_id, actress_id FROM video_actress_appearances")] == [(other, high)]
+    db.close()
+
+
+def test_named_group_uses_independent_views_without_chaining_or_overriding_veto(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    basis = np.eye(128, dtype=np.float32)
+    core = [0.8 * basis[0] + 0.6 * basis[i] for i in range(1, 6)]
+    # The auto cover and its near-duplicate share a pose. Each also
+    # agrees with several distinct core videos, at a lower similarity.
+    alternate = 0.67 * basis[0] + np.sqrt(1 - 0.67**2) * basis[6]
+    alternate_b = 0.67 * basis[0] + 0.65 * basis[6] + np.sqrt(1 - 0.67**2 - 0.65**2) * basis[9]
+    bridge = 0.30 * basis[0] + 0.70 * basis[6] + np.sqrt(0.42) * basis[7]
+    w = _unit(1210, 512)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        aid = _seed_actress(conn, name="Target", is_named=True, cover_rel="auto.jpg")
+        vetoed = 0.67 * basis[0] + np.sqrt(1 - 0.67**2) * basis[8]
+        for i, vec in enumerate([alternate, alternate_b, *core, bridge, vetoed]):
+            fn = f"ABC-{1000 + i}.mp4"
+            vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
+            _seed_obs(conn, vid, aid, vec, crop_rel="auto.jpg" if i == 0 else None,
+                      emb_w=w if 2 <= i < 7 else (-w if i == 8 else None))
+    for run in range(2):
+        summary = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+        with db.read() as conn:
+            owners = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY video_id")]
+        assert owners[:7] == [aid] * 7
+        assert aid not in owners[7:]
+        if run:
+            assert summary["groups_split"] == summary["groups_merged"] == 0
+    db.close()
+
+
+def test_locked_costar_is_not_a_reference_for_another_identity(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        primary = _seed_actress(conn, name="Primary", is_named=True)
+        other = _seed_actress(conn, name="Other", is_named=True, cover_rel="other.jpg")
+        for i in range(3):
+            fn = f"ABC-{2000 + i}.mp4"
+            vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
+            if i == 0:
+                conn.execute("UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1 WHERE id = ?", (primary, vid))
+                _seed_obs(conn, vid, primary, _unit(1220, 128), frame_key="f1")
+            _seed_obs(conn, vid, other, _unit(1221 if i == 0 else 1222, 128), frame_key="f1",
+                      crop_rel="other.jpg" if i == 1 else None)
+    auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    with db.read() as conn:
+        owners = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY id")]
+        assert owners[0] == primary and owners[1] != other and owners[2:] == [other, other]
+        assert tuple(conn.execute("SELECT primary_actress_id, primary_actress_locked FROM videos ORDER BY id LIMIT 1").fetchone()) == (primary, 1)
+    db.close()
+
+
+def test_backfill_legacy_model_with_role_and_native_switch(tmp_path: Path, monkeypatch: Any) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    loaded: list[str] = []
+
+    def load(_cfg: Any, _profile: str, _key: Any, rel: str, **kwargs: Any) -> np.ndarray:
+        loaded.append(rel)
+        return np.zeros((112, 112, 3), dtype=np.uint8)
+
+    monkeypatch.setattr("framekeep.grouping._load_bgr_from_profile_or_abs", load)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        aid = _seed_actress(conn)
+        _seed_obs(conn, vid, aid, _unit(1230, 128), crop_rel="a.jpg", emb_w=_unit(1231, 512))
+        conn.execute("UPDATE face_observations SET female_prob = 0.9")
+        conn.execute("UPDATE actresses SET female_prob = 0.9, reference_asset_rel = 'ref.jpg', "
+                     "reference_embedding = ?, ref_emb_w600k = ?", (_unit(1232, 128).tobytes(), _unit(1233, 512).tobytes()))
+
+    engine = SimpleNamespace(
+        active_secondary_model_info=lambda: ("arcface-w600k", "model"),
+        active_face_stack_info=lambda: {"role_filter_ready": True, "w600k_ready": True},
+        embed_ensemble_from_crop=lambda *_a, **_kw: {},
+        embed_ensemble_batch=lambda crops, **_kw: [{} for _ in crops],
+        embed_secondary=lambda _img: (_unit(1234, 512), "arcface-r100"),
+    )
+
+    def run() -> int:
+        result = _backfill_ensemble_embeddings(db=db, config_store=cfg, profile="default",
+                                               preview_key=None, face_engine=engine)
+        return result["aux_backfilled"]
+
+    assert run() == 0 and loaded == []
+    engine.active_secondary_model_info = lambda: ("arcface-r100", "legacy")
+    engine.active_face_stack_info = lambda: {"role_filter_ready": True}
+    assert run() == 2 and loaded == ["a.jpg", "ref.jpg"]
+    assert run() == 0 and len(loaded) == 2
+    with db.read() as conn:
+        assert conn.execute("SELECT aux_model_id FROM face_observations").fetchone()[0] == "arcface-r100"
+        assert conn.execute("SELECT aux_reference_model_id FROM actresses").fetchone()[0] == "arcface-r100"
+    db.close()
+
+
+def test_saved_tracks_merge_strongest_match_without_bridging_costars(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    basis = np.eye(128, dtype=np.float32)
+    # The middle track looks slightly like the first, and more like the last.
+    # The two outer tracks have no visual support for a merge.
+    bridge = 0.51 * basis[0] + 0.72 * basis[1] + np.sqrt(1 - 0.51**2 - 0.72**2) * basis[2]
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
+        for vector in (basis[0], bridge, basis[1]):
+            _seed_obs(conn, vid, _seed_actress(conn), vector)
+    for run in range(2):
+        result = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+        with db.read() as conn:
+            first, middle, last = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY id")]
+        assert first != middle == last
+        assert result["groups_merged"] == (1 if not run else 0)
+    db.close()
+
+
+def test_tracklet_and_sheet_replay_respect_existing_identities() -> None:
+    base = _unit(1240, 128)
+    common = dict(source_kind="frame", embedding=base, tracklet_id="burst1", det_score=0.95, sharpness=90)
+    for first, second in [
+        (dict(_existing_aid=10), dict(_existing_aid=11)),
+        (dict(female_prob=0.97), dict(female_prob=0.02)),
+        (dict(adaface=_unit(1241, 512)), dict(adaface=_unit(1242, 512), embedding=_with_cos(base, 0.54, 1243))),
+    ]:
+        obs, _ = _assign_within_video_groups([
+            {**common, "frame_key": "v1:f1", **first}, {**common, "frame_key": "v1:f2", **second}
+        ])
+        assert obs[0]["local_group"] != obs[1]["local_group"]
+
+
+def test_multiple_locked_videos_can_each_support_an_unlocked_pose(tmp_path: Path) -> None:
+    cfg = ConfigStore(tmp_path)
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        aid = _seed_actress(conn)
+        for i, identity in enumerate([1, 2, 2, 3]):
+            fn = f"ABC-{3000 + i}.mp4"
+            vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
+            _seed_obs(conn, vid, aid, _unit(1250 + identity, 128))
+            if i < 2:
+                conn.execute("UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1 WHERE id = ?", (aid, vid))
+    result = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
+    assert result["groups_split"] == 1 and result["groups_merged"] == 0
+    with db.read() as conn:
+        owners = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY id")]
+        assert owners[:3] == [aid, aid, aid] and owners[3] != aid
+    db.close()
+
+
+def test_reference_keeps_less_sharp_subject_during_costar_split(tmp_path: Path) -> None:
+    from framekeep.grouping import _audit_and_separate_misgrouped_videos
+
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "pair.mp4"), "pair.mp4")
+        aid = _seed_actress(conn)
+        ref = _unit(1411, 128)
+        conn.execute("UPDATE actresses SET reference_embedding = ? WHERE id = ?", (ref.tobytes(), aid))
+        _seed_obs(conn, vid, aid, ref, frame_key="same", sharpness=20)
+        _seed_obs(conn, vid, aid, _unit(1412, 128), frame_key="same", sharpness=100)
+        result = _audit_and_separate_misgrouped_videos(conn)
+        owners = [r[0] for r in conn.execute("SELECT actress_id FROM face_observations ORDER BY id")]
+        assert owners[0] == aid and owners[1] != aid
+        assert result["groups_split"] == 1 and result["named_ejected"] == 0
+    db.close()
+
+
+def test_rescan_restores_manual_separation_and_preserves_locked_cover(tmp_path: Path) -> None:
+    from framekeep.grouping import _prune_noise_and_orphan_actresses
+
+    cfg = ConfigStore(tmp_path / "cfg")
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    still = tmp_path / "still.jpg"
+    cv2.imwrite(str(still), np.full((180, 300, 3), 100, np.uint8))
+    emb = _unit(1511, 128)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        vid = _seed_video(conn, sid, str(tmp_path / "missing.mp4"), "missing.mp4")
+        target = _seed_actress(conn)
+        other = _seed_actress(conn, is_named=True, name="Other")
+        locked = _seed_actress(conn, cover_rel="selected.jpg")
+        conn.execute("UPDATE actresses SET cover_locked = 1 WHERE id = ?", (locked,))
+        conn.execute("INSERT INTO actress_exclusions VALUES (?, ?, 'manual_separation', 0, ?)", (target, other, time.time()))
+        _seed_obs(conn, vid, target, emb, source_kind="still")
+        _seed_obs(conn, vid, locked, _unit(1512, 128), source_kind="still")
+        video = dict(conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone())
+    face = SimpleNamespace(w=64, h=64, x=60, y=30, score=.95, sharpness=60., yaw_est=0., pitch_est=0.)
+    engine = SimpleNamespace(detector_kind="yunet", detect_faces=lambda *a, **kw: [face],
+                             align_and_embed=lambda *_: (np.full((112, 112, 3), 120, np.uint8), emb))
+    scan_video_faces(db=db, config_store=cfg, face_engine=engine, profile="default", preview_key=None,
+                     video_row={**video, "still_path": str(still)}, force=True)
+    with db.tx() as conn:
+        _prune_noise_and_orphan_actresses(conn)
+        assert [r[0] for r in conn.execute("SELECT actress_id FROM face_observations")] == [target]
+        assert conn.execute("SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ?", (target, other)).fetchone()
+        assert conn.execute("SELECT cover_asset_rel FROM actresses WHERE id = ?", (locked,)).fetchone()[0] == "selected.jpg"
+    db.close()
+
+
+def test_majority_cannot_override_locked_portrait_or_conflicting_identity_model(tmp_path: Path) -> None:
+    from framekeep.grouping import _audit_and_separate_misgrouped_videos
+
+    db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
+    with db.tx() as conn:
+        sid = _seed_source(conn, str(tmp_path))
+        for locked in (True, False):
+            portrait = f"portrait-{locked}.jpg"
+            aid = _seed_actress(conn, name=None if locked else "Named", is_named=not locked, cover_rel=portrait)
+            conn.execute("UPDATE actresses SET cover_locked = ? WHERE id = ?", (locked, aid))
+            target = _unit(1550, 128)
+            other = _with_cos(target, 0.10 if locked else 0.53, 1551)
+            w = _unit(1552, 512)
+            for i in range(4):
+                fn = f"{locked}-{i}.mp4"
+                vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
+                _seed_obs(conn, vid, aid, target if i == 0 else other, crop_rel=portrait if i == 0 else None,
+                          emb_w=None if locked else (w if i == 0 else -w))
+            _audit_and_separate_misgrouped_videos(conn)
+            assert conn.execute("SELECT actress_id FROM face_observations WHERE crop_asset_rel = ?", (portrait,)).fetchone()[0] == aid
+            assert conn.execute("SELECT COUNT(*) FROM face_observations WHERE actress_id = ?", (aid,)).fetchone()[0] == 1
+    db.close()

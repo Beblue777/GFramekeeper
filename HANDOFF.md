@@ -1,14 +1,62 @@
 # GFramekeep handoff
 
-Updated 28 December 2026, 11:55 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 28 December 2026, 13:01 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### GFramekeep 1.0.6 release
+
+**Completed** — Packaged both Actress Auto Grouping audits below. Updated version metadata and checks in `backend/`, `frontend/`, `src-tauri/` and `companion/GFramekeep/` (build 1006). Updated `scripts/create_patch.py`, `scripts/package_installer.nsi`, `scripts/package_release.py`, `README.md`, `docs/BUILD.md`, `docs/INSTALL_AND_UPDATE.md`, `docs/BENCHMARK_RESULTS.json` and this handoff. The installer, cumulative patch, Xcode source ZIP, SHA-256 checksums and release manifest are in `dist/` outside Git. Previous 1.0.5 outputs were saved in `.toolchains/dist-1.0.5/`.
+
+**Current state** — All 193 backend, 22 UI and 10 Rust tests passed. TypeScript, Vite and Tauri release builds passed. The executable reports 1.0.6. The isolated runtime verified six bundled packs and returned HTTP 200 with version 1.0.6 at `/api/health`. All three package hashes and both ZIP integrity checks passed. The patch upgraded disposable copies of the affected 1.0.4 and 1.0.5 files to match the new stage and reported `already_applied` on repeat.
+
+**Next step** — After the user chooses to update, verify repeat grouping and manual corrections on a disposable representative catalogue in both profile modes. See the audit notes below for specific cases.
+
+**Watchouts** — No push, live install or live library changes. The Xcode archive needs a Mac to compile and sign. Existing Python deprecations and linker warnings for missing debug symbols were nonfatal. NSIS required running `scripts/package_release.py --skip-stage` outside the sandbox after Windows error 623. Earlier audit and package sections describe historical states.
+
+### Actress Auto Grouping audit, round 2
+
+**Completed** — This pass builds on the uncommitted round 1 work below.
+
+- In `backend/framekeep/grouping.py`, named groups can use a representative pose near the automatic cover. Borderline matches require support from distinct videos already matched directly. Locked portraits, explicit references, locked credits and contradictory model evidence constrain these decisions. Large unnamed groups check the retained video first and search alternatives in blocks of 128.
+- Saved tracks must agree across every pair before combining within a video. A tracking sequence cannot override dissimilar faces or separate saved owners on sheet refresh. Uploaded references help keep the correct subject during co-star splits. A primary lock protects its owner without turning every co-star into a trusted example.
+- Rescans match prior identities with manual separations and locked covers using the available models. Partial refreshes retain same-frame exclusions between surviving tracks, even when the original shared frame was discarded. Cleanup preserves locked portraits. Primary credit now ranks qualifying tracks and only writes changed appearances.
+- Model backfill checks the dedicated AdaFace and W600K fields. Legacy ArcFace or CLIP can fill missing observations and reference faces even when role or occlusion inference is active.
+- Added 10 regression tests in `backend/tests/test_v0301_grouping_audit_fixes.py`. Extended the real model repeat check in `backend/tests/test_grouping_and_benchmarks.py` and the partial rescan test in `backend/tests/test_v104_face_scan_and_grouping_audit.py`. The suite regenerated `docs/BENCHMARK_RESULTS.json`. Updated `HANDOFF.md`. The changes in `backend/framekeep/api.py` are from round 1.
+
+**Measurements against round 1** — Four passes over 400 cached Olivetti faces in temporary databases, with and without CLIP, using either no names or one named example per person, produced the same 1,766 true pairs on pass one and 1,775 of 1,800 from pass two onward, with zero false pairs. On runs three and four the named fixture went from 13 splits and 13 remerges with 1,043 SQLite row changes per run to zero for each. The unnamed fixture went from 800 row changes to zero. A separate check on 2,000 complete W600K observations with a stub engine went from 2,000 crop loads and 2,000 writes to zero of each. Peak traced memory for auditing one synthetic 1,600-video group with a cover fell from 70.78 to 15.24 MiB. Neither version split that group.
+
+**Current state** — All 193 backend tests passed in 138.56 seconds with existing pytest-asyncio and Starlette warnings. All 22 UI tests and the TypeScript/Vite production build passed. The suite's 15,024-group benchmark recovered all 4,000 planted pairs with zero false pairs in 8.601 seconds, using 101.25 MiB peak traced memory.
+
+**Next step** — Before packaging, run the source worker on a disposable copy of a representative catalogue in each profile mode. Compare owners and exclusions after a sheet refresh, a forced rescan and repeated Auto-group runs. Include manual separations, locked portraits, mixed co-stars and partially populated models.
+
+**Watchouts** — No live profile or installed app was changed. These benchmarks do not establish real catalogue accuracy. The cached fixture still missed 25 true pairs. The first two passes can differ as newly merged groups supply additional evidence. Both rounds remain local and uncommitted on `6d285ed`. No version, schema or release artifact changes.
+
+### Actress Auto Grouping audit after 1.0.5, round 1
+
+**Completed** — The working tree extends `6d285ed`. These changes are local and uncommitted. The 1.0.5 packages and installed app are unchanged.
+
+- In `backend/framekeep/grouping.py`, a shared video no longer counts as independent filename or folder evidence. An opposing co-star role estimate blocks borderline matches while allowing strong SFace evidence. Same-frame and manual exclusions still take priority. Multiple co-stars can separate in one pass, and splits transfer original same-frame constraints even when the corresponding frames were discarded by the exemplar cap.
+- The saved-face audit checks each available model independently for protected identities and keeps unnamed matches supported by both AdaFace and W600K. Sheet promotion checks exclusions and role conflicts. Grouping checks constraints again at merge time, reports committed merges and actual vision calls, and rolls back an interrupted audit transaction.
+- Candidate retrieval now filters entire similarity blocks before selecting neighbors and includes three-exemplar cases. The scorer reuses rival decisions, computes cohort statistics in batches, and avoids retaining full scores for vetoed pairs. Saved observations are decoded only where needed during the audit and consolidation.
+- In `backend/framekeep/api.py`, choosing an existing co-star changes the primary credit while retaining both face tracks. Moving a track transfers its same-frame constraints for that video only.
+- Added 11 regression tests in `backend/tests/test_v0301_grouping_audit_fixes.py`. The scale test regenerated `docs/BENCHMARK_RESULTS.json`. This handoff records the measurements and release boundary.
+
+**Measurements** — With one OpenBLAS thread, the same 15,024-group fixture took 19.315 seconds on `6d285ed` and 8.491 seconds during the audit. Peak traced memory fell from 220.76 to 101.24 MiB. Both runs found all 4,000 planted pairs with zero false pairs. Both versions also recovered 1,766 of 1,800 pairs with zero false pairs on 400 cached Olivetti embeddings, with or without CLIP. The tracked JSON records the latest suite run, whose elapsed time varies.
+
+**Current state** — Full backend pytest passed all 183 tests in 140.60 seconds with the existing pytest-asyncio and Starlette deprecation warnings. All 22 desktop UI tests and the TypeScript/Vite production build passed. The final suite measured 8.794 seconds and 101.25 MiB on the 15,024-group fixture. Scores matched the release on 1,000 randomized multi-model pairs.
+
+**Next step** — Run Auto-group saved faces twice on a disposable copy of a representative library using the source worker. Check multipart videos, co-stars, manual moves and partial model coverage. Compare actual assignments and split/merge counts between runs before packaging.
+
+**Watchouts** — No live profile was regrouped. Synthetic and cached face results do not establish accuracy on the user's catalogue. Cancellation rolls back the active audit. Later stages retain already committed work, including completed merge batches. Rerun Auto-group to finish after a cancellation. Version pins, schema, release artifacts and companion sources are unchanged.
+
+### Packaged baseline
 
 **Local baseline** — The first commit on `master` was `82f4d17`, “Initial baseline before multi-agent workflow” (145 files). Git has no configured remote. The baseline includes the catalogue search and model setup fixes described in section 3.
 
 **Release** — Packaged artifacts in `dist/` are version **1.0.5** (companion build **1005**, database schema **11**). The currently installed PC app is still **1.0.4** at `%LOCALAPPDATA%\Programs\GFramekeep` and was left unchanged. Apply `dist/GFramekeep-1.0.5-patch.zip` or run `dist/GFramekeep-1.0.5-x64-setup.exe` after quitting that app.
 
-**Latest changes** — Version pins are 1.0.5 / 1005. Actress Auto Grouping keeps FC2 multipart IDs when a part suffix follows the catalog number, keeps unnamed folder/filename-corroborated groups across a second auto-group, and counts `videos_reassigned` from actual primary-actress changes. After the folder/face/grouping/tagging audit and a second optimization pass, Folder Scanning relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash, metadata tags ignore generic filename tokens such as `pro` and `finish`, analysis prunes stale metadata tags, CLIP scores every sampled frame, Face Scan skips regrouping when no video needed a new scan, and iOS Job Status shows analysis failures and scan warnings. Config schema 3 still migrates an existing `multi-model-vision` tagger to CLIP once.
+**Packaged changes** — Version pins are 1.0.5 / 1005. Actress Auto Grouping keeps FC2 multipart IDs when a part suffix follows the catalog number, keeps unnamed folder/filename-corroborated groups across a second auto-group, and counts `videos_reassigned` from actual primary-actress changes. After the folder/face/grouping/tagging audit and a second optimization pass, Folder Scanning relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash, metadata tags ignore generic filename tokens such as `pro` and `finish`, analysis prunes stale metadata tags, CLIP scores every sampled frame, Face Scan skips regrouping when no video needed a new scan, and iOS Job Status shows analysis failures and scan warnings. Config schema 3 still migrates an existing `multi-model-vision` tagger to CLIP once.
 
 **Other agents** — After the baseline commit, git contains `1a624f8` “Antigravity: finished auth screen” (`HANDOFF.md` only) and `de4a001` AdaFace/StashTag SHA-256 pin fix. The four tracked `init*.mp4` files are untouched. The 1.0.5 version bump, grouping audit, packaging edits, tagging-default changes, and both feature audits are committed on `master` and included in the `dist/` packages.
 
@@ -183,7 +231,7 @@ Verified against [`dist/RELEASE_CHECKSUMS.txt`](dist/RELEASE_CHECKSUMS.txt) and 
 
 ## 4. Next steps
 
-1. **Leave installation to the user.** The 1.0.5 source is committed and the `dist/` packages match it. Do not push or install unless asked.
+1. **Leave installation to the user.** The `dist/` packages match the committed 1.0.5 source. The later grouping audit above requires a new build. Do not push or install unless asked.
 2. **Update the installed PC app.** Quit GFramekeep, then either run `dist/GFramekeep-1.0.5-x64-setup.exe` or apply the patch:
    ```powershell
    $install = "$env:LOCALAPPDATA\Programs\GFramekeep"

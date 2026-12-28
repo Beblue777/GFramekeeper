@@ -1,8 +1,10 @@
-# GFramekeep 1.0.5 — Install & Update Guide
+# GFramekeep 1.0.6 — Install & Update Guide
 
 ## 1. Clean Windows PC Installation & Automatic Framekeep Migration
 
-Run `GFramekeep-1.0.5-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA%\Programs\GFramekeep\GFramekeep.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+Run `GFramekeep-1.0.6-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA%\Programs\GFramekeep\GFramekeep.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+
+> **New in 1.0.6** (Schema 11, Companion Build 1006) — Actress Auto Grouping keeps co-stars separate, preserves manual corrections during rescans, and avoids reprocessing unchanged face data. Large groups use less memory.
 
 > **New in 1.0.5**: Catalogue search, model checksum, and grouping stability (Schema 11, Companion Build 1005) — Unicode case/accent search with literal `_` and `%`, Retry and cached-result labels, AdaFace IR-101 and StashTag file SHA-256 pins, update checks that treat 64-character Hugging Face ETags as revision IDs, FC2 multipart IDs kept when a part suffix follows the catalog number, unnamed folder/filename-corroborated groups preserved across a second auto-group, `videos_reassigned` counted from actual primary-actress changes, empty llama-server vision replies reported clearly, renamed or moved videos relinked during folder scans, CLIP as the default tagger with stale-tag cleanup, and AI Settings guidance for each feature.
 
@@ -34,10 +36,10 @@ When upgrading from **Framekeep**, the installer and app automatically:
 - To create your encrypted **Super User** profile, click **Super User** in the top-left sidebar and set a password (minimum 8 characters; Argon2id key derivation encrypts both the SQLCipher database and private thumbnails/face crops/screenshot sheets).
 - If an older single-library database is detected, GFramekeep prompts you to explicitly choose **Default** or **Super User** before moving any contents.
 
-## 3. Applying a Small Cumulative Patch (`GFramekeep-1.0.5-patch.zip`)
-From an installed Framekeep/GFramekeep 0.15.0–1.0.4 folder:
+## 3. Applying a Small Cumulative Patch (`GFramekeep-1.0.6-patch.zip`)
+From an installed Framekeep/GFramekeep 0.15.0–1.0.5 folder:
 ```powershell
-"<InstallDir>\runtime\python\python.exe" apply_patch.py GFramekeep-1.0.5-patch.zip "<InstallDir>"
+"<InstallDir>\runtime\python\python.exe" apply_patch.py GFramekeep-1.0.6-patch.zip "<InstallDir>"
 ```
 The patcher validates target compatibility, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
 

@@ -600,6 +600,12 @@ def test_dual_model_arcface_recovery_veto_and_unified_video_crop_backfill(tmp_pa
             (vid, a_main),
         ).fetchone()[0]
         assert promoted == 2
+    # Native 512-D rows intentionally have no legacy aux copy. A second run
+    # must not reopen crops or count them as new backfills.
+    repeat = auto_group_saved_faces(
+        db=db, config_store=rt.config_store, profile="default", preview_key=None, face_engine=rt.face_engine,
+    )
+    assert repeat["aux_backfilled"] == repeat["w600k_backfilled"] == 0
     rt.shutdown()
 
 

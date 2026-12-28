@@ -187,7 +187,7 @@ def _seed_obs(
 
 # 1. Schema v11 migration & multi-video actress_exclusions
 def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
-    assert APP_VERSION == "1.0.5"
+    assert APP_VERSION == "1.0.6"
     assert SCHEMA_VERSION == 11
 
     # Create a real v10 database by opening ProfileDatabase, rolling back migration 11 to v10 layout, then re-opening
@@ -461,6 +461,15 @@ def test_scan_video_faces_offline_sig_and_sheet_only(tmp_path: Path):
         emb_a = _unit(11)
         emb_b = _orth(emb_a, _unit(12))
         _seed_obs(db, vid, aid_core, emb_a, source_kind="frame", frame_key=f"v{vid}:f0")
+        # The shared video frame was dropped by the exemplar cap. A sheet
+        # refresh must keep its exclusion while retiring the old sheet pair.
+        retained = _seed_actress(db)
+        replaced = _seed_actress(db, is_named=1, name="Old sheet")
+        _seed_obs(db, vid, retained, _unit(13), frame_key=f"v{vid}:f1")
+        _seed_obs(db, vid, replaced, _unit(14), source_kind="sheet_tile", frame_key=f"v{vid}:sheet:old")
+        with db.tx() as conn:
+            conn.executemany("INSERT INTO actress_exclusions VALUES (?, ?, 'same_frame', ?, ?)",
+                             [(aid_core, other, vid, time.time()) for other in (retained, replaced)])
 
         lm = [(20.0, 20.0), (50.0, 20.0), (35.0, 38.0), (24.0, 52.0), (46.0, 52.0)]
         f1 = DetectedFace(x=10, y=10, w=50, h=55, score=0.95, landmarks=lm, sharpness=80.0, yaw_est=0.0, pitch_est=0.0, raw_row=np.zeros(15, dtype=np.float32))
@@ -486,11 +495,12 @@ def test_scan_video_faces_offline_sig_and_sheet_only(tmp_path: Path):
         assert res_so.get("sheet_only") is True
         with db.read() as conn:
             # Core obs still belongs to Alice
-            core_a = conn.execute("SELECT actress_id FROM face_observations WHERE video_id = ? AND source_kind = 'frame'", (vid,)).fetchone()[0]
-            assert core_a == aid_core
-            # Sheet co-star created same_frame exclusion
-            sf_cnt = conn.execute("SELECT COUNT(*) FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?", (vid,)).fetchone()[0]
-            assert sf_cnt >= 1
+            core_ids = {r[0] for r in conn.execute("SELECT actress_id FROM face_observations WHERE video_id = ? AND source_kind = 'frame'", (vid,))}
+            assert core_ids == {aid_core, retained}
+            pairs = {tuple(r) for r in conn.execute("SELECT actress_a, actress_b FROM actress_exclusions WHERE reason = 'same_frame' AND video_id = ?", (vid,))}
+            assert (aid_core, retained) in pairs
+            assert (aid_core, replaced) not in pairs
+            assert any(a == aid_core and b not in (retained, replaced) for a, b in pairs)
     finally:
         db.close()
 

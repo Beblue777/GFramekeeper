@@ -57,7 +57,7 @@ def _seed_actress(db, name: str = "Test Actress", cover_rel: str | None = None) 
 
 
 def test_version_and_schema():
-    assert APP_VERSION == "1.0.5"
+    assert APP_VERSION == "1.0.6"
     assert SCHEMA_VERSION == 11
 
 

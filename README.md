@@ -1,8 +1,12 @@
-# GFramekeep 1.0.5
+# GFramekeep 1.0.6
 
 GFramekeep is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
 
-**What's new in 1.0.5**  
+**What's new in 1.0.6**
+
+Actress Auto Grouping keeps co-stars separate, preserves manual corrections during rescans, and avoids reprocessing unchanged face data. Large groups use less memory.
+
+**What's new in 1.0.5**
 Catalogue searches treat `_` and `%` literally, match Unicode names and aliases, and find labels such as `Unidentified #3`. AdaFace IR-101 and StashTag downloads verify the real file SHA-256. Actress Auto Grouping keeps FC2 multipart titles together and no longer splits unnamed folder-matched groups on the next auto-group pass. Folder Scanning keeps the same catalogue entry when a video is renamed or moved, Auto Tagging defaults to CLIP and cleans up stale tags, and AI Settings explains how each feature uses the installed models.
 
 ## Get started
@@ -28,7 +32,7 @@ Catalogue searches treat `_` and `%` literally, match Unicode names and aliases,
 | Windows desktop | [Tauri v2 and Rust](src-tauri/src/) | Starts and supervises the local worker, handles native windows and tray mode |
 | Catalogue interface | [React and TypeScript](frontend/src/) | Search, filters, saved collections, AI controls, background job status |
 | Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 11, media scanning, model inference, LAN API and streaming |
-| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1005, TLS pinning, encrypted local cache, Direct Play and HLS |
+| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1006, TLS pinning, encrypted local cache, Direct Play and HLS |
 
 ## Development
 

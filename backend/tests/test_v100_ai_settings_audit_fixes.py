@@ -18,7 +18,7 @@ from framekeep.vision_ai import LlamaServerBackend
 
 
 def test_v100_settings_validation_deprecated_and_reset_folder(tmp_path: Path):
-    assert APP_VERSION == "1.0.5"
+    assert APP_VERSION == "1.0.6"
     rt = FramekeepRuntime(data_dir=tmp_path / "d100")
     try:
         c = TestClient(rt.app)

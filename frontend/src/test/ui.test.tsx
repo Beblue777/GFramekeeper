@@ -909,7 +909,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.5', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.6', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
