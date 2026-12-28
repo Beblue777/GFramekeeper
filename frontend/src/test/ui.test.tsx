@@ -4,6 +4,20 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from '../App';
 import { clearAllClientCaches, getCachedPage } from '../api/cache';
 
+vi.mock('hls.js', () => {
+  class Hls {
+    static isSupported() {
+      return true;
+    }
+    static Events = { ERROR: 'hlsError', MANIFEST_PARSED: 'hlsManifestParsed' };
+    loadSource() {}
+    attachMedia() {}
+    on() {}
+    destroy() {}
+  }
+  return { default: Hls };
+});
+
 function jsonResp(data: any, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -513,6 +527,175 @@ describe('Framekeep Catalogue UI guarantees', () => {
     await waitFor(() => expect(screen.getByTestId('detail-play-btn')).toHaveTextContent('Resume 0:45'));
     fireEvent.click(screen.getByTestId('detail-play-btn'));
     await waitFor(() => expect(screen.getByTestId('pc-video-player')).toBeInTheDocument());
+    expect(screen.getByTestId('pc-open-external-player')).toBeInTheDocument();
+  });
+
+  it('shows card progress and loads Continue Watching by recent playback', async () => {
+    const requests: string[] = [];
+    const sampleVideo = {
+      id: 7,
+      source_id: 1,
+      filename: 'Halfway.mp4',
+      title: 'Halfway',
+      path: 'C:\\Videos\\Halfway.mp4',
+      ext: 'mp4',
+      size_bytes: 1000,
+      duration: 200,
+      width: 1280,
+      height: 720,
+      video_codec: 'h264',
+      audio_codec: 'aac',
+      res_bucket: '720p',
+      thumbnail_rel: null,
+      thumbnail_locked: false,
+      thumbnail_search_exhausted: false,
+      playback_position_sec: 50,
+      playback_updated_at: 20,
+      has_still: false,
+      has_sheet: false,
+      watched: false,
+      rating: null,
+      primary_actress_id: null,
+      primary_actress_name: null,
+      primary_actress_locked: false,
+      tags: [],
+      added_at: 1,
+      updated_at: 1,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/api/videos')) {
+        return jsonResp({
+          profile: 'default', epoch: 1, page: 1, page_size: 48, total: 1, total_pages: 1,
+          items: [sampleVideo],
+          facets: { formats: ['mp4'], keywords: [], actresses: [], pending_tag_count: 0 },
+        });
+      }
+      return jsonResp({});
+    });
+
+    render(<App />);
+    const bar = await screen.findByTestId('watch-progress-7');
+    expect(bar.querySelector('span')?.getAttribute('style')).toContain('25%');
+    fireEvent.click(screen.getByTestId('continue-watching-toggle'));
+    await waitFor(() => {
+      expect(requests.some((url) => url.includes('continue_watching=true') && url.includes('sort_by=continue_watching'))).toBe(true);
+    });
+    expect(screen.getByTestId('active-filter-chips')).toHaveTextContent('Continue Watching');
+  });
+
+  it('falls back to local HLS for HEVC and after a direct-play error', async () => {
+    const bodies: any[] = [];
+    const hevc = {
+      id: 9,
+      source_id: 1,
+      filename: 'Hevc.mp4',
+      title: 'HEVC Clip',
+      path: 'C:\\Videos\\Hevc.mp4',
+      ext: 'mp4',
+      size_bytes: 1000,
+      duration: 180,
+      width: 1920,
+      height: 1080,
+      video_codec: 'hevc',
+      audio_codec: 'aac',
+      res_bucket: '1080p',
+      thumbnail_rel: null,
+      thumbnail_locked: false,
+      thumbnail_search_exhausted: false,
+      playback_position_sec: 0,
+      has_still: false,
+      has_sheet: false,
+      watched: false,
+      rating: null,
+      primary_actress_id: null,
+      primary_actress_name: null,
+      primary_actress_locked: false,
+      tags: [],
+      added_at: 1,
+      updated_at: 1,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/stream-url')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        bodies.push(body);
+        return jsonResp({
+          stream_token: body.force_hls ? 'hls-tok' : 'direct-tok',
+          direct_play_url: body.force_hls ? null : 'http://127.0.0.1:18421/api/stream/direct-tok/direct',
+          share_original_url: 'http://127.0.0.1:18421/api/stream/direct-tok/original',
+          master_m3u8_url: 'http://127.0.0.1:18421/api/stream/hls-tok/master.m3u8',
+          codec: body.force_hls ? 'h264' : 'hevc',
+          force_hls: Boolean(body.force_hls),
+        });
+      }
+      if (url.includes('/api/videos/9')) return jsonResp({ video: hevc });
+      if (url.includes('/api/videos')) {
+        return jsonResp({
+          profile: 'default', epoch: 1, page: 1, page_size: 48, total: 1, total_pages: 1,
+          items: [hevc],
+          facets: { formats: ['mp4'], keywords: [], actresses: [], pending_tag_count: 0 },
+        });
+      }
+      if (url.includes('/revoke')) return jsonResp({ revoked: true });
+      return jsonResp({});
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByTitle('Play video'));
+    await waitFor(() => expect(screen.getByTestId('pc-hls-note')).toBeInTheDocument());
+    expect(bodies[0]).toMatchObject({ force_hls: true, codec: 'h264', supported_codecs: ['h264'] });
+    expect(screen.getByTestId('pc-video-player')).toHaveAttribute('data-playback-mode', 'hls');
+    expect(screen.getByTestId('pc-open-external-player')).toBeInTheDocument();
+    fireEvent.error(screen.getByTestId('pc-video-player-video'));
+    await waitFor(() => expect(screen.getByTestId('pc-video-player')).toHaveAttribute('data-playback-mode', 'failed'));
+    expect(screen.getByTestId('pc-video-player-error')).toHaveTextContent('Open it in the PC media player');
+  });
+
+  it('asks the backend to refresh thumbnails for one folder', async () => {
+    const posts: Array<{ url: string; body: any }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) {
+        return jsonResp({
+          sources: [{ id: 3, path: 'D:\\Library', name: 'Library', status: 'online', video_count: 2, unreadable_count: 0 }],
+        });
+      }
+      if (url.includes('/api/videos/unreadable')) return jsonResp({ items: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/api/thumbnails/refresh') && init?.method === 'POST') {
+        posts.push({ url, body: JSON.parse(String(init.body)) });
+        return jsonResp({ job: { id: 'job_thumbs', job_type: 'thumbnail_refresh', status: 'running', summary: {} } });
+      }
+      if (url.includes('/api/videos')) {
+        return jsonResp({ profile: 'default', epoch: 1, page: 1, page_size: 48, total: 0, total_pages: 1, items: [], facets: { formats: [], keywords: [], actresses: [], pending_tag_count: 0 } });
+      }
+      return jsonResp({});
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Folders/ }));
+    fireEvent.click(await screen.findByTestId('refresh-folder-thumbnails-3'));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({ source_id: 3, blocking: false });
+    expect(await screen.findByText(/Locked thumbnails stay in place/)).toBeInTheDocument();
   });
 
   it('switches Actresses view between Small, Medium, Large, and List and runs AI auto/manual model update checks', async () => {

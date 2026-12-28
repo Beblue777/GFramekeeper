@@ -176,6 +176,20 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
               <button onClick={() => handleScan('incremental', s.id)}>Scan new/changed</button>
               <button onClick={() => handleScan('full', s.id)}>Rescan all</button>
               <button
+                data-testid={`refresh-folder-thumbnails-${s.id}`}
+                title="Regenerate face thumbnails in this folder. Locked thumbnails stay in place."
+                onClick={() => {
+                  apiRequest('/api/thumbnails/refresh', {
+                    method: 'POST',
+                    body: JSON.stringify({ source_id: s.id, blocking: false }),
+                  })
+                    .then(() => setNotice(`Refreshing thumbnails in ${s.name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`))
+                    .catch((err) => setError(err?.message || 'Could not refresh thumbnails'));
+                }}
+              >
+                <RefreshCw size={13} /> Refresh thumbnails
+              </button>
+              <button
                 className="btn-danger"
                 onClick={() => onRequestDelete({ kind: 'folder', sourceId: s.id, title: s.name, pcPath: s.path })}
               >

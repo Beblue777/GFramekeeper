@@ -129,6 +129,23 @@ func companionActressGridColumns(width: CGFloat, sizeMode: String) -> [GridItem]
     return Array(repeating: GridItem(.flexible(), spacing: spacing), count: count)
 }
 
+struct WatchProgressBar: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.white.opacity(0.32))
+                Rectangle()
+                    .fill(GFramekeepTheme.accent)
+                    .frame(width: max(2, proxy.size.width * CGFloat(min(1, max(0, fraction)))))
+            }
+        }
+        .frame(height: 3)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Editorial Video Grid Card combining auto-fitted face thumbnail (left 58%) and
 /// top-cropped screenshot sheet / still preview (right 42%) inside one grid square.
 struct CompanionVideoGridCard: View {
@@ -186,6 +203,11 @@ struct CompanionVideoGridCard: View {
                             .padding(isSmall ? 5 : 7)
                         }
                         .frame(width: leftW, height: geo.size.height)
+                        .overlay(alignment: .bottom) {
+                            if let fraction = resumableWatchFraction(position: video.playback_position_sec, duration: video.duration) {
+                                WatchProgressBar(fraction: fraction)
+                            }
+                        }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -477,6 +499,20 @@ struct CompanionVideosView: View {
                         .pickerStyle(.menu)
                         .onChange(of: appState.videoFilters.rating) { _, _ in page = 1; scheduleReload() }
 
+                        Button {
+                            let turningOn = !(appState.videoFilters.continueWatching || appState.videoFilters.sortBy == "continue_watching")
+                            appState.videoFilters.continueWatching = turningOn
+                            appState.videoFilters.sortBy = turningOn ? "continue_watching" : "recent"
+                            page = 1
+                            scheduleReload()
+                        } label: {
+                            Text("Continue Watching")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(appState.videoFilters.continueWatching ? GFramekeepTheme.accent : GFramekeepTheme.mutedSage)
+                        .font(.caption)
+                        .accessibilityIdentifier("continue-watching-toggle")
+
                         Picker("Sort", selection: $appState.videoFilters.sortBy) {
                             Text("Recent").tag("recent")
                             Text("Name").tag("name")
@@ -485,9 +521,14 @@ struct CompanionVideosView: View {
                             Text("Rating").tag("rating")
                             Text("Watched first").tag("watched_first")
                             Text("Unwatched first").tag("unwatched_first")
+                            Text("Continue watching").tag("continue_watching")
                         }
                         .pickerStyle(.menu)
-                        .onChange(of: appState.videoFilters.sortBy) { _, _ in page = 1; scheduleReload() }
+                        .onChange(of: appState.videoFilters.sortBy) { _, newValue in
+                            appState.videoFilters.continueWatching = (newValue == "continue_watching")
+                            page = 1
+                            scheduleReload()
+                        }
 
                         Button(appState.videoFilters.sortDir == "desc" ? "↓ Desc" : "↑ Asc") {
                             appState.videoFilters.sortDir = appState.videoFilters.sortDir == "desc" ? "asc" : "desc"
@@ -865,6 +906,9 @@ struct CompanionVideosView: View {
         }
         if !f.watched.isEmpty { qItems.append(URLQueryItem(name: "watched", value: f.watched)) }
         if !f.rating.isEmpty { qItems.append(URLQueryItem(name: "rating", value: f.rating)) }
+        if f.continueWatching || f.sortBy == "continue_watching" {
+            qItems.append(URLQueryItem(name: "continue_watching", value: "true"))
+        }
         comps.queryItems = qItems
         guard let reqPath = comps.string else { return }
 
@@ -943,6 +987,16 @@ struct CompanionVideosView: View {
         if !f.rating.isEmpty {
             chips.append(("Rating: \(f.rating)", { appState.videoFilters.rating = ""; page = 1; scheduleReload() }))
         }
+        if f.continueWatching || f.sortBy == "continue_watching" {
+            chips.append(("Continue Watching", {
+                appState.videoFilters.continueWatching = false
+                if appState.videoFilters.sortBy == "continue_watching" {
+                    appState.videoFilters.sortBy = "recent"
+                }
+                page = 1
+                scheduleReload()
+            }))
+        }
         return chips
     }
 
@@ -959,6 +1013,11 @@ struct CompanionVideosView: View {
                     )
                 }
                 .frame(width: 98, height: 58)
+                .overlay(alignment: .bottom) {
+                    if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
+                        WatchProgressBar(fraction: fraction)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 if v.has_sheet {
@@ -2527,6 +2586,9 @@ struct CompanionFoldersView: View {
                             Button("Scan New") { Task { await scan("/api/scan/incremental", sourceId: s.id) } }
                                 .buttonStyle(.bordered)
                                 .font(.caption)
+                            Button("Refresh Thumbnails") { Task { await refreshThumbnails(sourceId: s.id) } }
+                                .buttonStyle(.bordered)
+                                .font(.caption)
                             Button("Rescan All") { Task { await scan("/api/scan/full", sourceId: s.id) } }
                                 .buttonStyle(.bordered)
                                 .font(.caption)
@@ -2710,6 +2772,19 @@ struct CompanionFoldersView: View {
                 path: endpoint, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
             notice = "Scan job queued — check Job Status."
+        } catch {
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func refreshThumbnails(sourceId: Int) async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["source_id": sourceId, "blocking": false])
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/thumbnails/refresh", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+            )
+            notice = "Refreshing thumbnails. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed."
         } catch {
             appState.handleAPIError(error)
         }
@@ -3676,6 +3751,7 @@ struct CompanionJobsView: View {
         case "scan_full": return "Full Rescan"
         case "bulk_sheets": return "Bulk Screenshot Sheets"
         case "bulk_stills": return "Bulk Stills / Covers"
+        case "thumbnail_refresh": return "Refresh Thumbnails"
         case "duplicate_index": return "Duplicate Indexing"
         case "check_model_updates": return "Check Model Updates"
         default:
@@ -3770,6 +3846,8 @@ struct CompanionJobsView: View {
                         if let fo = sum["folder_assisted_merges"]?.intValue, fo > 0 { summaryChip("Folder: \(fo)") }
                         if let vc = sum["vision_calls"]?.intValue { summaryChip("Vision: \(vc)") }
                         if let gen = sum["generated"]?.intValue { summaryChip("Generated: \(gen)") }
+                        if let refreshed = sum["refreshed"]?.intValue { summaryChip("Refreshed: \(refreshed)") }
+                        if let locked = sum["skipped_locked"]?.intValue { summaryChip("Locked, kept: \(locked)") }
                         if let added = sum["added"]?.intValue { summaryChip("Added: \(added)") }
                         if let up = sum["updated"]?.intValue { summaryChip("Updated: \(up)") }
                         if let relinked = sum["relinked"]?.intValue, relinked > 0 { summaryChip("Relinked: \(relinked)") }

@@ -889,12 +889,30 @@ button.chip-dismiss {
 }
 
 .video-card-media {
+  position: relative;
   display: grid;
   grid-template-columns: 1.4fr 1fr;
   gap: 2px;
   background: var(--bg-media-well);
   aspect-ratio: 16 / 5.3;
   width: 100%;
+}
+
+.watch-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.32);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.watch-progress > span {
+  display: block;
+  height: 100%;
+  background: #0a84ff;
 }
 
 .video-card-thumb-btn,
@@ -1304,9 +1322,14 @@ button.chip-dismiss {
   white-space: nowrap;
 }
 
-.pc-video-player-resume {
+.pc-video-player-resume,
+.pc-video-player-note {
   font-size: 12px;
   color: #d1d1d6;
+}
+
+.pc-video-player-note {
+  padding: 0 12px;
 }
 
 .pc-video-player video {

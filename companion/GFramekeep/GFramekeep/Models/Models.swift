@@ -630,6 +630,15 @@ struct CollectionsResponse: Codable, Sendable {
     let collections: [CollectionDTO]
 }
 
+/// Resume point used by GFramekeep 1.0.7: under 5s, or the last 12s / 96% of duration, starts over.
+func resumableWatchFraction(position: Double?, duration: Double?) -> Double? {
+    let pos = position ?? 0
+    let dur = duration ?? 0
+    guard pos >= 5, dur > 0 else { return nil }
+    if pos >= max(0, dur - 12) || pos / dur >= 0.96 { return nil }
+    return min(1, pos / dur)
+}
+
 struct CompanionVideoFilters: Equatable {
     var q: String = ""
     var sourceId: Int? = nil
@@ -643,6 +652,7 @@ struct CompanionVideoFilters: Equatable {
     var sortBy: String = "recent"
     var sortDir: String = "desc"
     var groupByActress: Bool = false
+    var continueWatching: Bool = false
 
     func toFilterDictionary() -> [String: Any] {
         var d: [String: Any] = [
@@ -655,7 +665,8 @@ struct CompanionVideoFilters: Equatable {
             "rating": rating,
             "sort_by": sortBy,
             "sort_dir": sortDir,
-            "group_by_actress": groupByActress
+            "group_by_actress": groupByActress,
+            "continue_watching": continueWatching || sortBy == "continue_watching"
         ]
         d["source_id"] = sourceId.map { $0 as Any } ?? NSNull()
         d["actress_id"] = actressId.map { $0 as Any } ?? NSNull()
@@ -677,6 +688,7 @@ struct CompanionVideoFilters: Equatable {
         f.sortBy = raw["sort_by"]?.stringValue ?? "recent"
         f.sortDir = raw["sort_dir"]?.stringValue ?? "desc"
         f.groupByActress = raw["group_by_actress"]?.boolValue ?? false
+        f.continueWatching = raw["continue_watching"]?.boolValue ?? (f.sortBy == "continue_watching")
         return f
     }
 }

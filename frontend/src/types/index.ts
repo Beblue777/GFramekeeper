@@ -175,6 +175,7 @@ export interface CatalogueFilterState {
   sort_by: string;
   sort_dir: 'asc' | 'desc';
   group_by_actress: boolean;
+  continue_watching: boolean;
 }
 
 export interface JobRecord {

@@ -1,8 +1,24 @@
 # GFramekeep handoff
 
-Updated 28 December 2026, 21:44 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 28 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### PC HLS fallback, Continue Watching, and folder/actress thumbnail refresh
+
+**Completed** — Three catalogue improvements on top of 1.0.7. Version pins stay 1.0.7 / companion build 1007 / schema 12. No installer, patch, or Xcode package was built.
+
+- PC playback in `frontend/src/components/VideoPlayerModal.tsx` tries direct play for H.264, and uses the existing HLS pipeline for HEVC/AV1 or after a direct-play error. `force_hls` on `POST /api/videos/{id}/stream-url` (`backend/framekeep/streaming.py`, `backend/framekeep/api.py`) negotiates H.264 fMP4 and skips Direct Play. `hls.js` is loaded only when that fallback starts. The video element still writes `PUT /api/videos/{id}/playback`, so watch progress survives an app restart. **Open in media player** stays on the player bar if HLS also fails or the user wants the OS player.
+- Continue Watching is a catalogue view on PC and iOS. `GET /api/videos?continue_watching=true` (or `sort_by=continue_watching`) keeps videos with `playback_position_sec >= 5` and orders them by `playback_updated_at`. Positions under 5 seconds, or in the last 12 seconds / 96% of duration, are still stored as 0 and do not appear. Cards on PC (`WatchProgressBar`) and iOS (`WatchProgressBar` in `CatalogueViews.swift`, including actress video cards) draw a thin progress bar only for a resumable position.
+- `POST /api/thumbnails/refresh` with `source_id` or `actress_id` runs a `thumbnail_refresh` job. It calls `refresh_thumbnails_batch` in `backend/framekeep/thumbnails.py`, which reuses `generate_thumbnails_for_video` (face-aware sampling, scoring, duplicate skip). A locked main thumbnail is restored if generation replaces or unlocks it. The job summary reports `refreshed`, `skipped_locked`, and `failed`. PC Folders and actress details, and the iOS folder list and actress detail, start that job. Job Status labels it Refresh Thumbnails.
+
+Touched: `backend/framekeep/api.py`, `backend/framekeep/streaming.py`, `backend/framekeep/thumbnails.py`, `backend/tests/test_v108_hls_continue_thumbnails.py`, `frontend/src/playback.ts`, `frontend/src/components/VideoPlayerModal.tsx`, `frontend/src/components/WatchProgressBar.tsx`, `frontend/src/App.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/FoldersView.tsx`, `frontend/src/components/JobStatusView.tsx`, `frontend/src/styles/theme.css`, `frontend/src/test/playback.test.ts`, `frontend/src/test/ui.test.tsx`, `frontend/package.json`, `companion/GFramekeep/GFramekeep/Models/Models.swift`, `companion/GFramekeep/GFramekeep/Networking/CompanionCacheStore.swift`, `companion/GFramekeep/GFramekeep/Views/CatalogueViews.swift`, `companion/GFramekeep/GFramekeep/Views/ActressAndMediaViews.swift`.
+
+**Current state** — New backend tests in `test_v108_hls_continue_thumbnails.py` passed (4) along with `test_v107_playback_resume.py`. Frontend Vitest passed 28 tests. `tsc && vite build` passed; HLS is a separate chunk. A full backend run on this Linux VM was 184 passed, 21 failed, 1 skipped. The failures are the existing ONNX-weight tests (weights are gitignored) and HLS encode tests that hardcode `h264_nvenc` (this VM has no CUDA/`libcuda.so.1`). They are not from this change. Rust tests were not executed here. Cargo 1.83 cannot parse the current crate index (`edition2024` on `atk`), and this VM is not a Windows Tauri build machine. iOS was not compiled.
+
+**Next step** — On Windows, play an HEVC or AV1 file in GFramekeep and confirm it stays in the app via HLS, then quit and reopen to confirm resume. Confirm H.264 still direct-plays, and that **Open in media player** still works. Open Continue Watching after leaving a video past 5 seconds. Run Refresh thumbnails on one folder and one actress and confirm a locked main thumbnail does not change. Compile the companion in Xcode. Re-run the full backend suite on the Windows machine that has the ONNX weights and NVENC. Package only if the user asks.
+
+**Watchouts** — This Linux VM cannot compile the Xcode companion or the Windows Tauri shell. Cargo 1.83 fails before the Rust tests compile because the crate index now requires `edition2024`. It also cannot load the gitignored ONNX packs. `h264_nvenc` encode tests fail here because FFmpeg is built with NVENC but `libcuda.so.1` is missing. Do not add a new `.swift` file; the Xcode project is still 17 Swift files. Batch refresh re-locks and restores the main thumbnail that was locked when that video's refresh started, including when generation clears the lock. Continue Watching uses the same 5-second and near-end rule as 1.0.7. iOS callers must leave `force_hls` false so Direct Play and HEVC/AV1 stay available. No version bump and no packaging scripts were run.
 
 ### GFramekeep 1.0.7 release
 

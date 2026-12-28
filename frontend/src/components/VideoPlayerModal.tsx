@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { apiRequest, formatDuration, getApiBase, openLocalVideoNative, withIpcToken } from '../api/client';
+import { pcStreamRequest, webViewCanDirectPlay } from '../playback';
 import type { VideoItem } from '../types';
 
 interface VideoPlayerModalProps {
-  video: Pick<VideoItem, 'id' | 'title' | 'path' | 'duration' | 'playback_position_sec'>;
+  video: Pick<VideoItem, 'id' | 'title' | 'path' | 'duration' | 'playback_position_sec' | 'video_codec'>;
   onClose: () => void;
 }
 
@@ -13,7 +14,12 @@ interface StreamUrlResponse {
   direct_play_url: string | null;
   share_original_url: string;
   master_m3u8_url: string;
+  codec?: string;
+  force_hls?: boolean;
 }
+
+type PlayMode = 'direct' | 'hls';
+type HlsHandle = { destroy: () => void };
 
 function absolutize(url: string): string {
   if (!url) return '';
@@ -21,15 +27,24 @@ function absolutize(url: string): string {
   return withIpcToken(`${getApiBase()}${url.startsWith('/') ? url : `/${url}`}`);
 }
 
+const HLS_NOTE = 'Playing through a local HLS stream so watch progress stays in GFramekeep.';
+const FAIL_NOTE = 'This video could not be played in the app. Open it in the PC media player instead.';
+
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClose }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<HlsHandle | null>(null);
   const tokenRef = useRef<string | null>(null);
   const lastSavedRef = useRef(0);
   const playbackStartedRef = useRef(false);
   const reachedResumeRef = useRef(false);
   const resumeAtRef = useRef(Number(video.playback_position_sec || 0));
-  const [src, setSrc] = useState('');
+  const modeRef = useRef<PlayMode>('direct');
+  const hlsTriedRef = useRef(false);
+  const failedRef = useRef(false);
+  const aliveRef = useRef(true);
+  const [mode, setMode] = useState<PlayMode>('direct');
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   const [resumeAt, setResumeAt] = useState(Number(video.playback_position_sec || 0));
   const [ready, setReady] = useState(false);
 
@@ -47,42 +62,104 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     }
   };
 
+  const destroyHls = () => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+  };
+
+  const revokeToken = (token: string | null) => {
+    if (!token) return;
+    void apiRequest(`/api/stream/${token}/revoke`, { method: 'POST' }).catch(() => {});
+  };
+
+  const attachSource = async (url: string, nextMode: PlayMode) => {
+    const el = videoRef.current;
+    destroyHls();
+    modeRef.current = nextMode;
+    setMode(nextMode);
+    setError('');
+    setReady(false);
+    if (!el || !aliveRef.current) return;
+    const nativeHls = el.canPlayType('application/vnd.apple.mpegurl') !== '';
+    if (nextMode === 'hls' && !nativeHls) {
+      const { default: Hls } = await import('hls.js');
+      if (!aliveRef.current || videoRef.current !== el) return;
+      if (Hls.isSupported()) {
+        el.removeAttribute('src');
+        const hls = new Hls({ enableWorker: false, capLevelToPlayerSize: true });
+        hlsRef.current = hls;
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (data?.fatal) {
+            failedRef.current = true;
+            setError(FAIL_NOTE);
+          }
+        });
+        hls.loadSource(url);
+        hls.attachMedia(el);
+        return;
+      }
+    }
+    el.src = url;
+  };
+
+  const openStream = async (forceHls: boolean, codec: string | null | undefined) => {
+    const stream = await apiRequest<StreamUrlResponse>(`/api/videos/${video.id}/stream-url`, {
+      method: 'POST',
+      body: JSON.stringify(pcStreamRequest(codec, forceHls)),
+    });
+    if (!aliveRef.current) {
+      revokeToken(stream.stream_token);
+      return;
+    }
+    const previous = tokenRef.current;
+    tokenRef.current = stream.stream_token;
+    if (previous && previous !== stream.stream_token) revokeToken(previous);
+    const wantsHls = forceHls || !stream.direct_play_url;
+    const playUrl = wantsHls ? stream.master_m3u8_url : (stream.direct_play_url || stream.master_m3u8_url);
+    if (wantsHls) {
+      hlsTriedRef.current = true;
+      modeRef.current = 'hls';
+      setNote(HLS_NOTE);
+    } else {
+      modeRef.current = 'direct';
+      setNote('');
+    }
+    await attachSource(absolutize(playUrl), wantsHls ? 'hls' : 'direct');
+  };
+
   useEffect(() => {
     let cancelled = false;
+    aliveRef.current = true;
+    hlsTriedRef.current = false;
+    failedRef.current = false;
     (async () => {
       try {
         const detail = await apiRequest<{ video: VideoItem }>(`/api/videos/${video.id}`);
-        if (!cancelled) {
-          const nextResume = Number(detail.video.playback_position_sec || 0);
-          resumeAtRef.current = nextResume;
-          setResumeAt(nextResume);
-        }
-        const stream = await apiRequest<StreamUrlResponse>(`/api/videos/${video.id}/stream-url`, {
-          method: 'POST',
-          body: JSON.stringify({
-            quality: 'native',
-            codec: 'auto',
-            supported_codecs: ['h264', 'hevc', 'av1'],
-            container: 'fmp4',
-            for_share: false,
-          }),
-        });
         if (cancelled) return;
-        tokenRef.current = stream.stream_token;
-        const playUrl = stream.direct_play_url || stream.share_original_url;
-        setSrc(absolutize(playUrl));
+        const nextResume = Number(detail.video.playback_position_sec || 0);
+        resumeAtRef.current = nextResume;
+        setResumeAt(nextResume);
+        const codec = detail.video.video_codec || video.video_codec || null;
+        const startWithHls = !webViewCanDirectPlay(codec);
+        await openStream(startWithHls, codec);
       } catch (err: any) {
-        if (!cancelled) setError(err?.message || 'Could not start playback');
+        if (!cancelled) {
+          failedRef.current = true;
+          setError(err?.message || 'Could not start playback');
+        }
       }
     })();
     return () => {
       cancelled = true;
+      aliveRef.current = false;
       const el = videoRef.current;
       if (el) void saveProgress(el.currentTime || 0, el.duration || undefined);
+      destroyHls();
       const tok = tokenRef.current;
-      if (tok) {
-        void apiRequest(`/api/stream/${tok}/revoke`, { method: 'POST' }).catch(() => {});
-      }
+      tokenRef.current = null;
+      revokeToken(tok);
     };
   }, [video.id]);
 
@@ -97,8 +174,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
+  const handleMediaError = () => {
+    if (failedRef.current) return;
+    if (modeRef.current === 'direct' && !hlsTriedRef.current) {
+      hlsTriedRef.current = true;
+      const codec = video.video_codec || null;
+      void openStream(true, codec).catch((err: any) => {
+        failedRef.current = true;
+        setError(err?.message || FAIL_NOTE);
+      });
+      return;
+    }
+    failedRef.current = true;
+    setError(FAIL_NOTE);
+  };
+
+  const openExternal = () => {
+    const el = videoRef.current;
+    if (el) void saveProgress(el.currentTime || 0, el.duration || undefined);
+    void openLocalVideoNative(video.path).catch(() => {});
+  };
+
   return (
-    <div className="modal-backdrop" onClick={onClose} data-testid="pc-video-player">
+    <div className="modal-backdrop" onClick={onClose} data-testid="pc-video-player" data-playback-mode={error ? 'failed' : mode}>
       <div
         className="pc-video-player"
         onClick={(e) => e.stopPropagation()}
@@ -108,23 +206,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
           {resumeAt >= 5 && (
             <span className="pc-video-player-resume">Resume at {formatDuration(resumeAt)}</span>
           )}
+          <button type="button" data-testid="pc-open-external-player" onClick={openExternal}>
+            Open in media player
+          </button>
           <button type="button" onClick={onClose} data-testid="pc-video-player-close">
             <X size={14} /> Close
           </button>
         </div>
+        {note && !error && (
+          <div className="pc-video-player-note" data-testid="pc-hls-note">{note}</div>
+        )}
         {error ? (
-          <div className="panel panel-warn" style={{ margin: 16 }}>
+          <div className="panel panel-warn" style={{ margin: 16 }} data-testid="pc-video-player-error">
             {error}
-            <div style={{ marginTop: 10 }}>
-              <button type="button" onClick={() => openLocalVideoNative(video.path).catch(() => {})}>
-                Open in media player
-              </button>
-            </div>
           </div>
         ) : (
           <video
             ref={videoRef}
-            src={src || undefined}
             controls
             autoPlay
             playsInline
@@ -158,7 +256,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
               const el = e.currentTarget;
               void saveProgress(el.duration || 0, el.duration || undefined);
             }}
-            onError={() => setError('This video could not be played in the app. Open it in the PC media player instead.')}
+            onError={handleMediaError}
           />
         )}
         {!ready && !error && <div className="pc-video-player-loading">Preparing playback…</div>}

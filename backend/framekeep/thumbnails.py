@@ -2418,6 +2418,110 @@ def generate_thumbnails_for_video(
     }
 
 
+def _restore_locked_main_thumbnail(
+    db: Any,
+    video_id: int,
+    thumbnail_rel: Optional[str],
+    thumbnail_timestamp: Any,
+) -> None:
+    """Put a locked main thumbnail back if a refresh replaced or unlocked it."""
+    with db.tx() as conn:
+        conn.execute(
+            """
+            UPDATE videos
+            SET thumbnail_rel = ?, thumbnail_timestamp = ?, thumbnail_locked = 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (thumbnail_rel, thumbnail_timestamp, time.time(), video_id),
+        )
+
+
+def refresh_thumbnails_batch(
+    *,
+    db: Any,
+    config_store: ConfigStore,
+    face_engine: Optional[FaceEngine],
+    profile: str,
+    preview_key: Optional[bytes],
+    video_rows: list[dict[str, Any]],
+    progress_cb: Optional[Any] = None,
+    cancel_check: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Refresh face thumbnails for a folder or actress group.
+
+    Reuses generate_thumbnails_for_video (face-aware sampling, scoring, duplicate skip).
+    A locked main thumbnail is restored afterwards and never left unlocked or replaced.
+    Unlocked videos take the newly scored main thumbnail. The summary counts refreshed,
+    skipped_locked, and failed videos.
+    """
+    total = len(video_rows)
+    refreshed = 0
+    skipped_locked = 0
+    failed = 0
+    failures: list[dict[str, Any]] = []
+
+    def _report(done: int) -> None:
+        if progress_cb is None:
+            return
+        summary = {
+            "total": total,
+            "refreshed": refreshed,
+            "skipped_locked": skipped_locked,
+            "failed": failed,
+        }
+        stage = (
+            f"Refreshing thumbnails {done}/{total} — "
+            f"{refreshed} refreshed, {skipped_locked} locked, {failed} failed"
+        )
+        progress_cb(stage, (done / float(total)) if total else 1.0, summary)
+
+    _report(0)
+    for idx, row in enumerate(video_rows):
+        if cancel_check is not None and cancel_check():
+            break
+        video_id = int(row["id"])
+        was_locked = bool(int(row.get("thumbnail_locked") or 0))
+        saved_rel = row.get("thumbnail_rel")
+        saved_ts = row.get("thumbnail_timestamp")
+        try:
+            video_path = Path(str(row.get("path") or ""))
+            if not video_path.is_file():
+                raise FileNotFoundError("Original video file is unavailable.")
+            generate_thumbnails_for_video(
+                db=db,
+                conn=None,
+                config_store=config_store,
+                face_engine=face_engine,
+                profile=profile,
+                preview_key=preview_key,
+                video_row=row,
+                find_more=False,
+            )
+            if was_locked:
+                _restore_locked_main_thumbnail(db, video_id, saved_rel, saved_ts)
+                skipped_locked += 1
+            else:
+                refreshed += 1
+        except Exception as exc:
+            if was_locked:
+                try:
+                    _restore_locked_main_thumbnail(db, video_id, saved_rel, saved_ts)
+                except Exception:
+                    pass
+            failed += 1
+            if len(failures) < 20:
+                failures.append({"video_id": video_id, "error": str(exc)})
+        _report(idx + 1)
+
+    return {
+        "total": total,
+        "refreshed": refreshed,
+        "skipped_locked": skipped_locked,
+        "failed": failed,
+        "failures": failures,
+    }
+
+
 def parse_face_scan_timestamp(source_ref: Optional[str]) -> Optional[float]:
     raw = str(source_ref or "").strip().lower()
     if raw.endswith("s"):

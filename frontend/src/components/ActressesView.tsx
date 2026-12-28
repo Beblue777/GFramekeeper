@@ -5,6 +5,7 @@ import {
 import { apiRequest, assetUrl, formatDuration, openSheetViewerNative, sheetImageUrl, stillImageUrl } from '../api/client';
 import { fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage, type FetchCachedResult } from '../api/cache';
 import { CatalogueStatus, type PageState } from './CatalogueStatus';
+import { WatchProgressBar } from './WatchProgressBar';
 import {
   PAGE_SIZE_OPTIONS,
   type ActressItem,
@@ -451,6 +452,20 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             <ArrowLeft size={14} /> Back to Actresses
           </button>
           <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              data-testid="refresh-actress-thumbnails"
+              title="Regenerate face thumbnails for this actress. Locked thumbnails stay in place."
+              onClick={() => {
+                apiRequest('/api/thumbnails/refresh', {
+                  method: 'POST',
+                  body: JSON.stringify({ actress_id: a.id, blocking: false }),
+                })
+                  .then(() => setNotice(`Refreshing thumbnails for ${a.display_name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`))
+                  .catch((err) => setNotice(err?.message || 'Could not refresh thumbnails'));
+              }}
+            >
+              <Image size={14} /> Refresh thumbnails
+            </button>
             <button onClick={() => handleToggleFav(a)}>
               <Heart size={14} fill={a.is_favorite ? 'var(--accent-rose)' : 'none'} color={a.is_favorite ? 'var(--accent-rose)' : undefined} />
               {a.is_favorite ? 'Favorited' : 'Favorite'}
@@ -670,6 +685,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
                   </span>
                 </button>
+                <WatchProgressBar video={v} />
               </div>
               <div className="video-card-body" onClick={() => onOpenVideo(v.id)} style={{ cursor: 'pointer' }}>
                 <div className="video-card-title">{v.title}</div>
