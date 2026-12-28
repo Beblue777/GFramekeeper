@@ -284,9 +284,11 @@ describe('Framekeep Catalogue UI guarantees', () => {
 
     render(<App />);
     fireEvent.click(await screen.findByText('AI Settings'));
-    await waitFor(() => expect(screen.getByTestId('ai-model-folder-input')).toHaveValue('D:\\CustomAIModels'));
-    expect(screen.getByTestId('ai-tagger-select')).toHaveValue('multi-model-vision');
-    expect(screen.getByTestId('ai-review-mode-select')).toHaveValue('selective');
+    await waitFor(() => expect(screen.getByTestId('ai-tagger-select')).toHaveValue('multi-model-vision'));
+    fireEvent.click(screen.getByTestId('ai-settings-tab-faces'));
+    expect(screen.getByTestId('ai-review-preset-selective')).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByTestId('ai-settings-tab-models'));
+    expect(screen.getByTestId('ai-model-folder-input')).toHaveValue('D:\\CustomAIModels');
     // Must NEVER fire PUT during mount/hydration!
     expect(putCalls.length).toBe(0);
   });
@@ -800,6 +802,8 @@ describe('Framekeep Catalogue UI guarantees', () => {
 
     fireEvent.click(screen.getByText('AI Settings'));
     await waitFor(() => expect(checkCalls).toBe(1));
+    await waitFor(() => expect(screen.getByTestId('ai-updates-available-pill')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('ai-updates-available-pill'));
     await waitFor(() => expect(screen.getByTestId('ai-apply-all-updates-btn')).toBeInTheDocument());
 
     fireEvent.click(screen.getByTestId('ai-check-updates-btn'));
@@ -1370,6 +1374,8 @@ describe('Framekeep Catalogue UI guarantees', () => {
     });
 
     render(<AISettingsView profile="default" epoch={1} sources={[]} downloadUpdates={{}} />);
+    await waitFor(() => expect(screen.getByTestId('ai-settings-tab-models')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('ai-settings-tab-models'));
     await waitFor(() => expect(screen.getByText('AdaFace IR-101')).toBeInTheDocument());
     expect(screen.getByRole('button', { name: /^Download$/i })).toBeInTheDocument();
   });
@@ -1537,8 +1543,12 @@ describe('Framekeep Catalogue UI guarantees', () => {
     render(<App />);
     fireEvent.click(await screen.findByText('AI Settings'));
     await waitFor(() => expect(screen.getByRole('button', { name: /Apply recommended setup/i })).toBeInTheDocument());
+    expect(screen.queryByTestId('ai-feature-pipeline-overview')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ai-how-it-works-toggle'));
     expect(screen.getByTestId('ai-feature-pipeline-overview')).toBeInTheDocument();
-    expect(screen.getByTestId('ai-review-mode-select')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ai-settings-tab-faces'));
+    expect(screen.getByTestId('ai-review-mode-presets')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ai-settings-tab-tagging'));
     expect(screen.getByTestId('tagging-mode-general-btn')).not.toHaveClass('is-selected');
     fireEvent.click(screen.getByRole('button', { name: /Apply recommended setup/i }));
     await waitFor(() => expect(putBodies.length).toBe(1));
@@ -1550,5 +1560,215 @@ describe('Framekeep Catalogue UI guarantees', () => {
     });
     await waitFor(() => expect(screen.getByTestId('ai-tagger-select')).toHaveValue('clip-vit-b32'));
     expect(screen.getByTestId('tagging-mode-general-btn')).toHaveClass('is-selected');
+  });
+
+  it('redesigns AI Settings into a status strip, sub-tabs, preset cards, and inline pack downloads', async () => {
+    const putBodies: any[] = [];
+    const downloadCalls: string[] = [];
+    const missingVisionPack = {
+      id: 'multi-model-vision',
+      name: 'Multi-model Vision Review',
+      version: '0.15.3',
+      installed_version: null,
+      family: 'vision_review',
+      tagger_category: 'review',
+      tasks: ['vision_review'],
+      purpose: '3-stage VLM',
+      best_use_case: 'Grouping review',
+      license_name: 'Apache-2.0',
+      bundled_eligible: false,
+      approx_disk_mb: 17400,
+      approx_vram_mb: 10500,
+      approx_ram_mb: 16384,
+      component_models: ['Qwen2.5-VL 7B', 'MiniCPM-V 4.5', 'Qwen3.5-9B'],
+      ready: false,
+      state: 'Not Installed',
+      source_location: null,
+      update_available: false,
+      missing_files: ['qwen.gguf'],
+      corrupt_files: [],
+      total_download_bytes: 17000000000,
+    };
+    const clipPack = {
+      id: 'clip-vit-b32',
+      name: 'CLIP ViT-B/32',
+      version: 'v1',
+      installed_version: 'v1',
+      family: 'tagger',
+      tagger_category: 'general',
+      tasks: ['visual_tagging'],
+      purpose: 'Standard',
+      best_use_case: 'General',
+      license_name: 'MIT',
+      bundled_eligible: true,
+      approx_disk_mb: 89,
+      approx_vram_mb: 550,
+      approx_ram_mb: 900,
+      component_models: [],
+      ready: true,
+      state: 'Ready',
+      source_location: 'bundled',
+      update_available: false,
+      missing_files: [],
+      corrupt_files: [],
+      total_download_bytes: 89000000,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        putBodies.push(body);
+        return jsonResp({
+          profile: 'default',
+          settings: {
+            model_folder: 'D:\\Models',
+            selected_tagger: body.selected_tagger ?? 'clip-vit-b32',
+            review_mode: body.review_mode ?? 'selective',
+            use_vision_for_faces: body.use_vision_for_faces ?? true,
+            combine_adult_with_clip: true,
+            prefer_gpu: true,
+          },
+          installed_models_bytes: 89000000,
+          vision_runtime_available: true,
+          hardware: {
+            gpus: [{ name: 'NVIDIA GeForce RTX 5090', vram_total_mb: 32607, vram_free_mb: 29000 }],
+            system_ram_total_mb: 65536,
+            model_disk_free_mb: 500000,
+            recommended_pack: 'clip-vit-b32',
+            recommended_review_mode: 'selective',
+            recommended_use_vision_for_faces: false,
+            recommendation_note: 'CLIP tagging is recommended on this GPU.',
+            setup_profiles: [],
+          },
+          packs: [clipPack, missingVisionPack],
+          downloads: {},
+          updates_available_count: 2,
+          active_readiness: { model_id: 'clip-vit-b32', model_name: 'CLIP ViT-B/32', review_mode: 'single', ready: true, state: 'Ready', reasons: [] },
+        });
+      }
+      if (url.includes('/api/ai/models/multi-model-vision/download')) {
+        downloadCalls.push(url);
+        return jsonResp({
+          download: {
+            pack_id: 'multi-model-vision',
+            state: 'Downloading',
+            current_file: 'qwen.gguf',
+            file_index: 1,
+            file_count: 6,
+            bytes_received: 1000,
+            bytes_total: 17000000000,
+            percent: 1,
+            speed_bps: 1000,
+            retries: 0,
+            error: null,
+          },
+        });
+      }
+      if (url.includes('/api/health')) {
+        return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+      }
+      if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/collections')) return jsonResp({ collections: [] });
+      if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
+      if (url.includes('/api/ai/settings')) {
+        return jsonResp({
+          profile: 'default',
+          settings: {
+            model_folder: 'D:\\Models',
+            selected_tagger: 'clip-vit-b32',
+            review_mode: 'selective',
+            use_vision_for_faces: true,
+            combine_adult_with_clip: true,
+            prefer_gpu: true,
+          },
+          installed_models_bytes: 89000000,
+          vision_runtime_available: true,
+          hardware: {
+            gpus: [{ name: 'NVIDIA GeForce RTX 5090', vram_total_mb: 32607, vram_free_mb: 29000 }],
+            system_ram_total_mb: 65536,
+            model_disk_free_mb: 500000,
+            recommended_pack: 'clip-vit-b32',
+            recommended_review_mode: 'selective',
+            recommended_use_vision_for_faces: false,
+            recommendation_note: 'CLIP tagging is recommended on this GPU.',
+            setup_profiles: [],
+          },
+          packs: [clipPack, missingVisionPack],
+          downloads: {},
+          updates_available_count: 2,
+          active_readiness: { model_id: 'clip-vit-b32', model_name: 'CLIP ViT-B/32', review_mode: 'single', ready: true, state: 'Ready', reasons: [] },
+        });
+      }
+      return jsonResp({ profile: 'default', epoch: 1, page: 1, page_size: 48, total: 0, total_pages: 1, items: [], facets: { formats: [], keywords: [], pending_tag_count: 0 } });
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('AI Settings'));
+    await waitFor(() => expect(screen.getByTestId('ai-status-strip')).toBeInTheDocument());
+    expect(screen.getByTestId('ai-status-gpu')).toHaveTextContent('RTX 5090');
+    expect(screen.getByTestId('ai-status-packs')).toHaveTextContent('1 pack ready');
+    expect(screen.getByTestId('ai-updates-available-pill')).toHaveTextContent('Updates available (2)');
+    expect(screen.getByTestId('ai-settings-subtabs')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-settings-panel-tagging')).toBeInTheDocument();
+    expect(screen.queryByTestId('ai-settings-panel-faces')).not.toBeInTheDocument();
+    expect(screen.queryByText('How each feature uses these settings')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('ai-how-it-works-toggle'));
+    expect(screen.getByText('How each feature uses these settings')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('ai-settings-tab-faces'));
+    expect(screen.getByTestId('ai-settings-panel-faces')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Advanced Face & Hardware Pipeline/i }));
+    expect(screen.getByText('Tilted & angled faces')).toBeInTheDocument();
+    expect(screen.getByText('Detects ±40° and ±90° poses; slightly slower scan')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-review-preset-selective')).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByTestId('ai-review-preset-qwen_only'));
+    await waitFor(() => expect(putBodies.some((b) => b.review_mode === 'qwen_only')).toBe(true));
+    expect(screen.getByTestId('ai-vision-pack-warning')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ai-download-vision-pack-btn'));
+    await waitFor(() => expect(downloadCalls.length).toBe(1));
+
+    fireEvent.click(screen.getByTestId('ai-settings-tab-tagging'));
+    expect(screen.queryByTestId('ai-download-active-btn')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('ai-updates-available-pill'));
+    expect(screen.getByTestId('ai-settings-panel-models')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-model-folder-input')).toBeInTheDocument();
+    expect(screen.getByText('Local Model Packs (2)')).toBeInTheDocument();
+  });
+
+  it('shows an inline Download pack button when Vision Review is missing even if the runtime is also missing', async () => {
+    const { AISettingsView } = await import('../components/AISettingsView');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/ai/settings')) {
+        return jsonResp({
+          profile: 'default',
+          settings: {
+            model_folder: 'D:\\Models',
+            selected_tagger: 'clip-vit-b32',
+            review_mode: 'selective',
+            use_vision_for_faces: true,
+            prefer_gpu: true,
+          },
+          vision_runtime_available: false,
+          hardware: { gpus: [], system_ram_total_mb: 16384, model_disk_free_mb: 50000, recommendation_note: 'ok', setup_profiles: [] },
+          packs: [
+            { id: 'clip-vit-b32', name: 'CLIP ViT-B/32', version: 'v1', installed_version: 'v1', family: 'tagger', tagger_category: 'general', tasks: ['visual_tagging'], purpose: 'Standard', best_use_case: 'General', license_name: 'MIT', bundled_eligible: true, approx_disk_mb: 89, approx_vram_mb: 550, approx_ram_mb: 900, component_models: [], ready: true, state: 'Ready', source_location: 'bundled', update_available: false, missing_files: [], corrupt_files: [], total_download_bytes: 89000000 },
+            { id: 'multi-model-vision', name: 'Multi-model Vision Review', version: '0.15.3', installed_version: null, family: 'vision_review', tagger_category: 'review', tasks: ['vision_review'], purpose: '3-stage VLM', best_use_case: 'Grouping review', license_name: 'Apache-2.0', bundled_eligible: false, approx_disk_mb: 17400, approx_vram_mb: 10500, approx_ram_mb: 16384, component_models: [], ready: false, state: 'Not Installed', source_location: null, update_available: false, missing_files: ['qwen.gguf'], corrupt_files: [], total_download_bytes: 17000000000 },
+          ],
+          downloads: {},
+          active_readiness: { model_id: 'clip-vit-b32', model_name: 'CLIP ViT-B/32', review_mode: 'single', ready: true, state: 'Ready', reasons: [] },
+        });
+      }
+      return jsonResp({});
+    });
+
+    render(<AISettingsView profile="default" epoch={1} sources={[]} downloadUpdates={{}} />);
+    await waitFor(() => expect(screen.getByTestId('ai-settings-tab-faces')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('ai-settings-tab-faces'));
+    expect(screen.getByTestId('ai-vision-pack-warning')).toHaveTextContent('Multi-model weights are not installed yet');
+    expect(screen.getByTestId('ai-download-vision-pack-btn')).toBeInTheDocument();
   });
 });

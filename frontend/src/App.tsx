@@ -30,6 +30,8 @@ import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { WatchProgressBar } from './components/WatchProgressBar';
+import { VideoHoverThumb } from './components/VideoHoverThumb';
+import { VideoQuickDrawer } from './components/VideoQuickDrawer';
 import { ActressesView } from './components/ActressesView';
 import { AISettingsView } from './components/AISettingsView';
 import { DuplicatesView } from './components/DuplicatesView';
@@ -138,6 +140,12 @@ export const App: React.FC = () => {
   const [inlineSheet, setInlineSheet] = useState<{ videoId: number; title: string } | null>(null);
   const [stillPreview, setStillPreview] = useState<{ id: number; v?: string | number } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
+  const [focusedVideoId, setFocusedVideoId] = useState<number | null>(null);
+  const [drawerVideoId, setDrawerVideoId] = useState<number | null>(null);
+  const [batchTag, setBatchTag] = useState('');
+  const [batchActressId, setBatchActressId] = useState('');
   const [showSaveCollectionModal, setShowSaveCollectionModal] = useState(false);
 
   // Shared collections, sources, jobs, downloads, toasts
@@ -722,12 +730,14 @@ export const App: React.FC = () => {
         else if (stillPreview !== null) setStillPreview(null);
         else if (inlineSheet) setInlineSheet(null);
         else if (showSaveCollectionModal || deleteTarget || showProfileModal || legacyInfo?.detected) return;
+        else if (drawerVideoId !== null) setDrawerVideoId(null);
+        else if (selectedIds.length > 0) setSelectedIds([]);
         else if (selectedVideoId !== null || selectedActressId !== null) handleBack();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tab, selectedVideoId, selectedActressId, stillPreview, inlineSheet, playingVideo, showSaveCollectionModal, deleteTarget, showProfileModal, legacyInfo?.detected, handleBack]);
+  }, [tab, selectedVideoId, selectedActressId, stillPreview, inlineSheet, playingVideo, showSaveCollectionModal, deleteTarget, showProfileModal, legacyInfo?.detected, handleBack, drawerVideoId, selectedIds.length]);
 
   const handleSaveCollection = () => {
     setShowSaveCollectionModal(true);
@@ -816,6 +826,46 @@ export const App: React.FC = () => {
       handleOpenVideo(v.id);
     }
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (tab !== 'videos' || selectedVideoId !== null) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+      if (isEditable || playingVideo || inlineSheet || stillPreview || deleteTarget) return;
+      const pageIds = videos.map((item) => item.id);
+      if (pageIds.length === 0) return;
+      const current = focusedVideoId && pageIds.includes(focusedVideoId) ? focusedVideoId : pageIds[0];
+      const idx = pageIds.indexOf(current);
+      const focused = videos.find((item) => item.id === current);
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedVideoId(pageIds[Math.min(pageIds.length - 1, idx + 1)]);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedVideoId(pageIds[Math.max(0, idx - 1)]);
+      } else if (e.key === 'Enter' && focused) {
+        e.preventDefault();
+        setDrawerVideoId(focused.id);
+      } else if (e.key === ' ' && focused) {
+        e.preventDefault();
+        setPlayingVideo(focused);
+      } else if ((e.key === 's' || e.key === 'S') && focused) {
+        e.preventDefault();
+        void handleOpenSheetForVideo(focused);
+      } else if (focused && e.key >= '1' && e.key <= '5') {
+        const rating = e.key === '1' ? 'Kinda Bad' : e.key === '2' ? 'Decent' : e.key === '3' ? 'Pretty Good' : 'Best';
+        void apiRequest(`/api/videos/${focused.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) })
+          .then(() => {
+            setVideos((prev) => prev.map((item) => item.id === focused.id ? { ...item, rating } : item));
+            invalidateProfileCache(profile);
+          })
+          .catch((err) => pushToast(err?.message || 'Could not save rating', 'err'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tab, selectedVideoId, videos, focusedVideoId, playingVideo, inlineSheet, stillPreview, deleteTarget, profile]);
 
   const activeJob = jobs.find((j) => j.status === 'running' || j.status === 'queued') || jobs[0];
 
@@ -1085,6 +1135,7 @@ export const App: React.FC = () => {
                 <Play size={14} /> Continue Watching
               </button>
 
+              <div className="sort-control" data-testid="sort-control">
               <select
                 value={filters.continue_watching ? 'continue_watching' : filters.sort_by}
                 onChange={(e) => {
@@ -1111,9 +1162,11 @@ export const App: React.FC = () => {
               <button
                 onClick={() => updateFilter('sort_dir', filters.sort_dir === 'desc' ? 'asc' : 'desc')}
                 title="Toggle sort direction"
+                aria-label="Toggle sort direction"
               >
-                {filters.sort_dir === 'desc' ? '↓ Desc' : '↑ Asc'}
+                {filters.sort_dir === 'desc' ? '↓' : '↑'}
               </button>
+              </div>
 
               <button
                 className={filters.group_by_actress ? 'btn-primary' : ''}
@@ -1257,6 +1310,7 @@ export const App: React.FC = () => {
 
             {activeFilterChips.length > 0 && (
               <div className="active-chips-bar" data-testid="active-filter-chips">
+                <span className="badge" data-testid="filter-result-count">{videoTotal} result{videoTotal === 1 ? '' : 's'}</span>
                 {activeFilterChips.map((chip) => (
                   <button key={chip.key} className="badge badge-accent chip-dismiss" onClick={chip.clear}>
                     {chip.label} <X size={11} />
@@ -1323,24 +1377,82 @@ export const App: React.FC = () => {
                       {section.items.map((v) => (
                         <article
                           key={v.id}
-                          className={videoViewMode === 'list' ? 'video-list-row' : 'video-card'}
+                          className={`${videoViewMode === 'list' ? 'video-list-row' : 'video-card'}${selectedIds.includes(v.id) ? ' is-selected' : ''}${focusedVideoId === v.id ? ' is-focused' : ''}`}
                           data-testid={`video-card-${v.id}`}
+                          onMouseEnter={() => setFocusedVideoId(v.id)}
                         >
                           {/* Main Face Thumbnail FIRST + separately clickable Screenshot Sheet / Still BESIDE it in 1 card */}
                           <div className="video-card-media">
-                            <button
-                              className="video-card-thumb-btn"
-                              onClick={() => handleOpenVideo(v.id)}
-                              title={`Open details: ${v.title}`}
-                            >
-                              {v.thumbnail_rel ? (
-                                <img src={assetUrl(profile, v.thumbnail_rel, v.updated_at)} alt={v.title} loading="lazy" decoding="async" />
-                              ) : (
-                                <div className="media-placeholder"><Film size={22} /><span>Thumbnail</span></div>
-                              )}
+                            <label className="video-select-check" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                className="checkbox-native"
+                                checked={selectedIds.includes(v.id)}
+                                aria-label={`Select ${v.title}`}
+                                onChange={(e) => {
+                                  const pageIds = groupedSections.flatMap((s) => s.items.map((item) => item.id));
+                                  if (e.nativeEvent instanceof MouseEvent && (e.nativeEvent as MouseEvent).shiftKey && lastSelectedId != null) {
+                                    const a = pageIds.indexOf(lastSelectedId);
+                                    const b = pageIds.indexOf(v.id);
+                                    if (a >= 0 && b >= 0) {
+                                      const [lo, hi] = a < b ? [a, b] : [b, a];
+                                      const range = pageIds.slice(lo, hi + 1);
+                                      setSelectedIds((prev) => Array.from(new Set([...prev, ...range])));
+                                      setLastSelectedId(v.id);
+                                      return;
+                                    }
+                                  }
+                                  setSelectedIds((prev) => prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]);
+                                  setLastSelectedId(v.id);
+                                }}
+                              />
+                            </label>
+                            <div className="video-card-thumb-wrap">
+                              <VideoHoverThumb video={v} profile={profile} onOpen={() => handleOpenVideo(v.id)} />
                               <span className="media-chip">{formatDuration(v.duration)}</span>
                               {v.watched && <span className="media-chip-left">Watched</span>}
-                            </button>
+                              <div className="video-card-hover-actions" data-testid={`video-hover-actions-${v.id}`}>
+                                <button type="button" title="Play" onClick={(e) => { e.stopPropagation(); setPlayingVideo(v); }}><Play size={13} /></button>
+                                <button type="button" title="Open sheet" onClick={(e) => { e.stopPropagation(); void handleOpenSheetForVideo(v); }}><Grid size={13} /></button>
+                                <button
+                                  type="button"
+                                  title={v.watched ? 'Mark unwatched' : 'Mark watched'}
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    const nextWatched = !v.watched;
+                                    try {
+                                      await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ watched: nextWatched }) });
+                                      setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, watched: nextWatched } : item));
+                                      invalidateProfileCache(profile);
+                                    } catch (err: any) {
+                                      pushToast(err?.message || 'Could not update watch status', 'err');
+                                    }
+                                  }}
+                                >
+                                  {v.watched ? <Eye size={13} /> : <EyeOff size={13} />}
+                                </button>
+                                <button type="button" title="Quick view" onClick={(e) => { e.stopPropagation(); setDrawerVideoId(v.id); }}>View</button>
+                                {RATING_OPTIONS.map((rating, idx) => (
+                                  <button
+                                    key={rating}
+                                    type="button"
+                                    title={`Rate ${rating}`}
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      try {
+                                        await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) });
+                                        setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, rating } : item));
+                                        invalidateProfileCache(profile);
+                                      } catch (err: any) {
+                                        pushToast(err?.message || 'Could not save rating', 'err');
+                                      }
+                                    }}
+                                  >
+                                    {idx + 1}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
 
                             <button
                               className="video-card-still-btn"
@@ -1426,6 +1538,14 @@ export const App: React.FC = () => {
                 ))
               )}
 
+              {showVideos && videos.length > 0 && (
+                <div className="selection-toolbar" data-testid="selection-toolbar">
+                  <button onClick={() => setSelectedIds(groupedSections.flatMap((s) => s.items.map((item) => item.id)))}>Select all on page</button>
+                  <button onClick={() => setSelectedIds([])} disabled={selectedIds.length === 0}>Clear selection</button>
+                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{selectedIds.length} selected</span>
+                </div>
+              )}
+
               {/* Catalogue Pagination Bar */}
               {showVideos && <div className="pagination-bar" data-testid="video-pagination">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1445,6 +1565,71 @@ export const App: React.FC = () => {
                 </div>
               </div>}
             </div>
+            {drawerVideoId !== null && selectedVideoId === null && (
+              <VideoQuickDrawer
+                videoId={drawerVideoId}
+                profile={profile}
+                onClose={() => setDrawerVideoId(null)}
+                onExpand={() => { const id = drawerVideoId; setDrawerVideoId(null); if (id) handleOpenVideo(id); }}
+                onPlay={() => {
+                  const found = videos.find((item) => item.id === drawerVideoId);
+                  if (found) setPlayingVideo(found);
+                }}
+                onMutated={() => { invalidateProfileCache(profile); setRefreshToken((t) => t + 1); }}
+              />
+            )}
+            {selectedIds.length > 0 && (
+              <div className="batch-action-bar" data-testid="batch-action-bar">
+                <strong>{selectedIds.length} selected</strong>
+                <input value={batchTag} onChange={(e) => setBatchTag(e.target.value)} placeholder="Tag" aria-label="Batch tag" />
+                <button onClick={async () => {
+                  if (!batchTag.trim()) return;
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'add_tags', tags: [batchTag.trim()] }) });
+                  setBatchTag('');
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}>Add tag</button>
+                <button onClick={async () => {
+                  if (!batchTag.trim()) return;
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'remove_tags', tags: [batchTag.trim()] }) });
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}>Remove tag</button>
+                <select value={batchActressId} onChange={(e) => setBatchActressId(e.target.value)} aria-label="Assign actress">
+                  <option value="">Assign actress</option>
+                  {(facets.actresses || []).map((af) => <option key={af.id} value={af.id}>{af.display_name}</option>)}
+                </select>
+                <button disabled={!batchActressId} onClick={async () => {
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'assign_actress', actress_id: Number(batchActressId) }) });
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}>Assign</button>
+                <button onClick={async () => {
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_watched' }) });
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}>Mark watched</button>
+                <button onClick={async () => {
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_unwatched' }) });
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}>Mark unwatched</button>
+                <button onClick={async () => {
+                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'refresh_thumbnails' }) });
+                  pushToast('Started thumbnail refresh for the selection');
+                }}>Refresh thumbnails</button>
+                <button className="btn-danger" onClick={() => {
+                  const chosen = videos.filter((item) => selectedIds.includes(item.id));
+                  setDeleteTarget({
+                    kind: 'video',
+                    videoId: selectedIds[0],
+                    videoIds: selectedIds,
+                    title: chosen.length === 1 ? chosen[0].title : `${selectedIds.length} selected videos`,
+                    pcPath: chosen.length === 1 ? chosen[0].path : `${selectedIds.length} catalogue entries`,
+                  });
+                }}>Delete</button>
+              </div>
+            )}
           </>
         ) : tab === 'folders' ? (
           <FoldersView

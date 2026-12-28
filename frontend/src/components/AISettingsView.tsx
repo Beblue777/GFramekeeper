@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Cpu, Download, Folder, FolderOpen,
-  Info, Pause, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2,
+  HardDrive, Info, Pause, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2,
 } from 'lucide-react';
 import { apiRequest, formatBytes, pickFolderNative } from '../api/client';
 import { invalidateProfileCache } from '../api/cache';
@@ -15,6 +15,40 @@ interface AISettingsViewProps {
 }
 
 type PackFilter = 'all' | 'tagging' | 'face' | 'installed';
+type SettingsTab = 'tagging' | 'faces' | 'models';
+type ReviewMode = 'selective' | 'qwen_only' | 'full_review';
+
+const REVIEW_PRESETS: Array<{
+  id: ReviewMode;
+  title: string;
+  badge?: string;
+  speed: string;
+  size: string;
+  accuracy: string;
+}> = [
+  {
+    id: 'selective',
+    title: 'Selective',
+    badge: 'Default',
+    speed: 'Fastest of the three',
+    size: 'Full pack · ~10.5 GB VRAM peak',
+    accuracy: 'Escalates only when a face pair is uncertain',
+  },
+  {
+    id: 'qwen_only',
+    title: 'Qwen-only',
+    speed: 'Faster single-model pass',
+    size: '~6 GB download · lower VRAM',
+    accuracy: 'Uses Qwen2.5-VL 7B only',
+  },
+  {
+    id: 'full_review',
+    title: 'Full review',
+    speed: 'Slowest',
+    size: 'Full pack · ~10.5 GB VRAM peak',
+    accuracy: 'Runs all 3 models on every pair',
+  },
+];
 
 function formatEta(bytesRemaining: number, speedBps: number): string {
   if (!speedBps || speedBps <= 1024 || bytesRemaining <= 0) return '';
@@ -22,6 +56,49 @@ function formatEta(bytesRemaining: number, speedBps: number): string {
   if (sec < 60) return `~${sec}s left`;
   if (sec < 3600) return `~${Math.floor(sec / 60)}m ${sec % 60}s left`;
   return `~${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
+}
+
+function resolvePackState(pack: ModelPack, dl?: DownloadStatus) {
+  const dlIsActive = Boolean(
+    dl && (dl.state === 'Connecting' || dl.state === 'Downloading' || dl.state === 'Verifying' || dl.state === 'Paused' || dl.state === 'Failed'),
+  );
+  const state = dlIsActive
+    ? dl!.state
+    : (dl?.state === 'Ready' && !pack.ready ? pack.state : (dl?.state && dl.state !== 'Not Installed' ? dl.state : pack.state));
+  const activeDl = state === 'Connecting' || state === 'Downloading' || state === 'Verifying';
+  return { state, activeDl, dlIsActive };
+}
+
+function ToggleRow({
+  checked,
+  onChange,
+  title,
+  subtitle,
+  testId,
+  extra,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  title: string;
+  subtitle: string;
+  testId?: string;
+  extra?: React.ReactNode;
+}) {
+  return (
+    <label className="ai-toggle-row">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        data-testid={testId}
+      />
+      <span className="ai-toggle-copy">
+        <span className="ai-toggle-title">{title}</span>
+        <span className="ai-toggle-subtitle">{subtitle}</span>
+      </span>
+      {extra}
+    </label>
+  );
 }
 
 export const AISettingsView: React.FC<AISettingsViewProps> = ({
@@ -35,7 +112,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [visionRuntimeAvailable, setVisionRuntimeAvailable] = useState<boolean>(true);
   const [selectedTagger, setSelectedTagger] = useState('');
   const [combineAdultWithClip, setCombineAdultWithClip] = useState(true);
-  const [reviewMode, setReviewMode] = useState<'selective' | 'qwen_only' | 'full_review'>('selective');
+  const [reviewMode, setReviewMode] = useState<ReviewMode>('selective');
   const [useVisionForFaces, setUseVisionForFaces] = useState(true);
   const [preferGpu, setPreferGpu] = useState(true);
   const [faceEnsembleEnabled, setFaceEnsembleEnabled] = useState(true);
@@ -56,6 +133,8 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [applyingUpdates, setApplyingUpdates] = useState(false);
   const [showAdvancedPipeline, setShowAdvancedPipeline] = useState(false);
+  const [showHowItWorks, setShowHowItWorks] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('tagging');
   const [packFilter, setPackFilter] = useState<PackFilter>('all');
   const [confirmRemovePackId, setConfirmRemovePackId] = useState<string | null>(null);
 
@@ -351,6 +430,11 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     }
   };
 
+  const selectReviewMode = (mode: ReviewMode) => {
+    setReviewMode(mode);
+    saveSettings({ review_mode: mode });
+  };
+
   const visiblePacks = useMemo(() => {
     return packs.filter((p) => {
       // Hide deprecated legacy packs (e.g. arcface-r100) unless already installed on disk
@@ -361,6 +445,41 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
       return true;
     });
   }, [packs, packFilter]);
+
+  const renderInlinePackAction = (pack: ModelPack | undefined, testId: string) => {
+    if (!pack) return null;
+    const dl = downloads[pack.id];
+    const { state, activeDl } = resolvePackState(pack, dl);
+    if (pack.ready && state === 'Ready' && !pack.update_available) return null;
+    if (activeDl && dl) {
+      return (
+        <div className="ai-inline-progress" data-testid={`${testId}-progress`}>
+          <span>{state} · {dl.percent.toFixed(0)}%</span>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${Math.min(100, dl.percent)}%` }} />
+          </div>
+          <button type="button" className="btn-quiet" onClick={() => setSettingsTab('models')}>
+            Open Models &amp; Storage
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className="ai-inline-actions">
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={() => handleDownloadAction(pack.id, 'download')}
+          data-testid={testId}
+        >
+          <Download size={13} /> {state === 'Paused' ? 'Resume pack' : state === 'Failed' ? 'Retry pack' : 'Download pack'}
+        </button>
+        <button type="button" className="btn-quiet" onClick={() => setSettingsTab('models')}>
+          Open Models &amp; Storage
+        </button>
+      </div>
+    );
+  };
 
   if (!initialized) {
     return (
@@ -402,13 +521,38 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     && modelFolder.trim().replace(/[\\/]+$/, '').toLowerCase() !== defaultModelFolder.trim().replace(/[\\/]+$/, '').toLowerCase(),
   );
 
+  const readyPackCount = packs.filter((p) => p.ready).length;
+  const gpu = hardware?.gpus?.[0];
+  const gpuLabel = gpu
+    ? `${gpu.name} · ${(gpu.vram_total_mb / 1024).toFixed(1)} GB VRAM`
+    : hardware
+      ? 'No NVIDIA GPU · DirectML / CPU'
+      : 'Hardware not reported';
+
+  const applyRecommended = () => {
+    if (!hardware?.recommended_pack) return;
+    saveSettings(
+      {
+        selected_tagger: hardware.recommended_pack,
+        review_mode: hardware.recommended_review_mode || 'selective',
+        prefer_gpu: Boolean(hardware.gpus?.length),
+        use_vision_for_faces: Boolean(
+          hardware.recommended_use_vision_for_faces
+          ?? (multiModelReady && (hardware.max_vram_mb || 0) >= 10000),
+        ),
+        combine_adult_with_clip: true,
+      },
+      `Applied recommended setup (${hardware.recommended_pack} tagging · ${hardware.recommended_review_mode || 'selective'} grouping review).`,
+    );
+  };
+
   return (
     <div className="content-scroll">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+      <div className="ai-settings-header">
         <div>
           <h1>AI Settings</h1>
-          <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-            Local models for folder scanning follow-up, face scanning, actress grouping, and video auto-tagging
+          <div className="ai-settings-subtitle">
+            Local models for face scanning, actress grouping, and video auto-tagging
           </div>
         </div>
         <button onClick={handleRefresh}><RefreshCw size={14} /> Refresh models</button>
@@ -417,289 +561,198 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
       {notice && <div className="panel panel-notice">{notice}</div>}
       {error && <div className="panel panel-danger">{error}</div>}
 
-      <div className="panel" data-testid="ai-feature-pipeline-overview">
-        <h3 style={{ marginTop: 0, marginBottom: 8 }}>How each feature uses these settings</h3>
-        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-          <div><strong>Folder Scanning</strong> does not run AI models. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full rescan then re-analyzes tags with the active tagger.</div>
-          <div style={{ marginTop: 6 }}><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. If no video needed a new scan, grouping is left to Auto-Group.</div>
-          <div style={{ marginTop: 6 }}><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 borderline pairs and only adds a merge on a confident match.</div>
-          <div style={{ marginTop: 6 }}><strong>Auto Tagging</strong> uses the active tagger below. CLIP ViT-B/32 is the default for general scenes. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT when StashTag is not installed. The 3-step vision pack is optional review tagging, not the bulk default.</div>
+      <div className="ai-status-strip" data-testid="ai-status-strip">
+        <div className="ai-status-metrics">
+          <div className="ai-status-metric">
+            <Cpu size={15} />
+            <span data-testid="ai-status-gpu">{gpuLabel}</span>
+          </div>
+          <div className="ai-status-metric">
+            <HardDrive size={15} />
+            <span data-testid="ai-status-packs">
+              {readyPackCount} pack{readyPackCount === 1 ? '' : 's'} ready · {formatBytes(installedModelsBytes)} installed
+            </span>
+          </div>
         </div>
-      </div>
-
-      {/* Section 1: Model Storage & Updates */}
-      <div className="panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>PC Model Weights Folder</h3>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Stored in folder: <strong>{formatBytes(installedModelsBytes)}</strong>
-          </span>
-        </div>
-        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 0 }}>
-          Verified weights in this folder are recognized automatically across both profiles without sharing catalogue data.
-        </p>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <input
-            type="text"
-            value={modelFolder}
-            onChange={(e) => {
-              modelFolderDirtyRef.current = true;
-              setModelFolder(e.target.value);
-            }}
-            data-testid="ai-model-folder-input"
-            style={{ flex: '1 1 280px' }}
-          />
-          <button onClick={handleBrowseFolder}><Folder size={14} /> Browse</button>
-          <button
-            className="btn-primary"
-            onClick={() => saveSettings({ model_folder: modelFolder }, 'Model folder saved.')}
-            data-testid="ai-model-folder-save"
-          >
-            Save path
-          </button>
-          <button onClick={handleOpenModelFolder} title="Open model folder in Windows Explorer">
-            <FolderOpen size={14} /> Open folder
-          </button>
-          {isCustomFolder && (
+        <div className="ai-status-actions">
+          {updatesAvailableCount > 0 && (
             <button
-              onClick={() => saveSettings({ reset_model_folder: true }, 'Reset to default model folder.')}
-              title="Reset to default GFramekeep models folder"
+              type="button"
+              className="ai-updates-pill"
+              data-testid="ai-updates-available-pill"
+              onClick={() => setSettingsTab('models')}
             >
-              <RotateCcw size={13} /> Reset default
+              Updates available ({updatesAvailableCount})
+            </button>
+          )}
+          {hardware?.recommended_pack && (
+            <button type="button" onClick={applyRecommended}>
+              <Sparkles size={13} /> Apply recommended setup
             </button>
           )}
         </div>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 10,
-            flexWrap: 'wrap',
-            marginTop: 12,
-            paddingTop: 10,
-            borderTop: '1px solid var(--border-subtle)',
-          }}
-        >
-          <div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={autoCheckUpdates}
-                onChange={(e) => saveSettings({ auto_check_model_updates: e.target.checked })}
-                data-testid="ai-auto-check-updates-checkbox"
-              />
-              <span>Automatically check for AI model updates every 24 hours</span>
-            </label>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-              Last checked:{' '}
-              {lastUpdateCheckAt ? new Date(lastUpdateCheckAt * 1000).toLocaleString() : 'Never checked'}
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              onClick={() => handleCheckUpdates(false)}
-              disabled={checkingUpdates}
-              data-testid="ai-check-updates-btn"
-            >
-              <RefreshCw size={13} /> {checkingUpdates ? 'Checking…' : 'Check for updates'}
-            </button>
-            {updatesAvailableCount > 0 && (
-              <button
-                className="btn-primary"
-                onClick={handleApplyAllUpdates}
-                disabled={applyingUpdates}
-                data-testid="ai-apply-all-updates-btn"
-              >
-                <Download size={13} />{' '}
-                {applyingUpdates ? 'Applying…' : `Download & apply all (${updatesAvailableCount})`}
-              </button>
-            )}
-          </div>
-        </div>
       </div>
-
-      {/* Section 2: Hardware & Recommended Setup */}
-      {hardware && (
-        <div className="panel">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
-            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0 }}>
-              <Cpu size={17} /> Detected Hardware &amp; Recommended Setup
-            </h3>
-            {hardware.recommended_pack && (
-              <button
-                onClick={() =>
-                  saveSettings(
-                    {
-                      selected_tagger: hardware.recommended_pack,
-                      review_mode: hardware.recommended_review_mode || 'selective',
-                      prefer_gpu: Boolean(hardware.gpus?.length),
-                      use_vision_for_faces: Boolean(
-                        hardware.recommended_use_vision_for_faces
-                        ?? (multiModelReady && (hardware.max_vram_mb || 0) >= 10000),
-                      ),
-                      combine_adult_with_clip: true,
-                    },
-                    `Applied recommended setup (${hardware.recommended_pack} tagging · ${hardware.recommended_review_mode || 'selective'} grouping review).`,
-                  )
-                }
-              >
-                <Sparkles size={13} /> Apply recommended setup
-              </button>
-            )}
-          </div>
-          <div style={{ fontSize: 13, marginBottom: 8 }}>
-            {hardware.gpus?.length > 0 ? (
-              hardware.gpus.map((g: any, idx: number) => (
-                <div key={idx}>
-                  GPU: <strong>{g.name}</strong> ({(g.vram_total_mb / 1024).toFixed(1)} GB VRAM total, {(g.vram_free_mb / 1024).toFixed(1)} GB free)
-                </div>
-              ))
-            ) : (
-              <div>GPU: <strong>No NVIDIA CUDA GPU detected</strong> (DirectML / CPU lightweight ONNX mode available)</div>
-            )}
-            <div>
-              System RAM: <strong>{(hardware.system_ram_total_mb / 1024).toFixed(1)} GB</strong> ·{' '}
-              Free disk on model drive: <strong>{(hardware.model_disk_free_mb / 1024).toFixed(1)} GB</strong>
-            </div>
-          </div>
-          <div className="badge badge-green" style={{ whiteSpace: 'normal', padding: '6px 10px', lineHeight: 1.4 }}>
-            {hardware.recommendation_note}
-          </div>
-        </div>
+      {hardware?.recommendation_note && (
+        <div className="ai-recommendation-note">{hardware.recommendation_note}</div>
       )}
 
-      {/* Section 3: Auto-Tagging & Multi-Model Vision Review */}
-      <div className="panel">
-        <h3 style={{ marginBottom: 10 }}>Video Auto-Tagging</h3>
-
-        <div style={{ marginBottom: 12 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>Auto-Tagging Style</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 10 }}>
-            <button
-              type="button"
-              data-testid="tagging-mode-general-btn"
-              className={`glass-choice-card ${!isAdultSelected && !isReviewSelected ? 'is-selected' : ''}`}
-              onClick={() => {
-                setSelectedTagger('clip-vit-b32');
-                saveSettings({ selected_tagger: 'clip-vit-b32' });
-              }}
-            >
-              <strong style={{ fontSize: 13 }}>Standard Tagging (CLIP ViT-B/32)</strong>
-              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 400 }}>
-                Included · Fast scene, setting, attire, POV, lingerie, and production style keywords.
-              </span>
-            </button>
-            <button
-              type="button"
-              data-testid="tagging-mode-adult-btn"
-              className={`glass-choice-card ${isAdultSelected ? 'is-selected' : ''}`}
-              onClick={() => {
-                if (!isAdultSelected) {
-                  setSelectedTagger(preferredAdultId);
-                  saveSettings({ selected_tagger: preferredAdultId });
-                }
-              }}
-            >
-              <strong style={{ fontSize: 13 }}>Adult-Movie Auto-Tagging</strong>
-              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 400 }}>
-                StashTag 28 acts/positions plus CLIP, or Adult-Content ViT for Explicit/Suggestive/General.
-              </span>
-            </button>
+      <div className="ai-how-it-works">
+        <button
+          type="button"
+          className="btn-quiet ai-how-it-works-toggle"
+          data-testid="ai-how-it-works-toggle"
+          aria-expanded={showHowItWorks}
+          onClick={() => setShowHowItWorks((v) => !v)}
+        >
+          {showHowItWorks ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+          <Info size={14} /> How it works
+        </button>
+        {showHowItWorks && (
+          <div className="panel ai-how-it-works-body" data-testid="ai-feature-pipeline-overview">
+            <h3>How each feature uses these settings</h3>
+            <div className="ai-how-it-works-copy">
+              <div><strong>Folder Scanning</strong> does not run AI models. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full rescan then re-analyzes tags with the active tagger.</div>
+              <div><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. If no video needed a new scan, grouping is left to Auto-Group.</div>
+              <div><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 borderline pairs and only adds a merge on a confident match.</div>
+              <div><strong>Auto Tagging</strong> uses the active tagger on the Auto-Tagging tab. CLIP ViT-B/32 is the default for general scenes. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT when StashTag is not installed. The 3-step vision pack is optional review tagging, not the bulk default.</div>
+            </div>
           </div>
-        </div>
+        )}
+      </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
-          <label>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>Active Local Tagging Model</div>
-            <select
-              value={selectedTagger}
-              data-testid="ai-tagger-select"
-              onChange={(e) => {
-                setSelectedTagger(e.target.value);
-                saveSettings({ selected_tagger: e.target.value });
-              }}
-              style={{ width: '100%' }}
-            >
-              {generalPacks.length > 0 && (
-                <optgroup label="General / Standard (Included)">
-                  {generalPacks.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
-                  ))}
-                </optgroup>
+      <div className="segmented-glass ai-settings-tabs" role="tablist" aria-label="AI Settings sections" data-testid="ai-settings-subtabs">
+        {([
+          ['tagging', 'Auto-Tagging', 'ai-settings-tab-tagging'],
+          ['faces', 'Face & Grouping', 'ai-settings-tab-faces'],
+          ['models', 'Models & Storage', 'ai-settings-tab-models'],
+        ] as Array<[SettingsTab, string, string]>).map(([id, label, testId]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={settingsTab === id}
+            className={settingsTab === id ? 'is-active' : ''}
+            data-testid={testId}
+            onClick={() => setSettingsTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {settingsTab === 'tagging' && (
+        <div data-testid="ai-settings-panel-tagging">
+          <div className="panel">
+            <h3 className="ai-panel-title">Video Auto-Tagging</h3>
+
+            <div className="ai-choice-block">
+              <div className="ai-field-label">Auto-Tagging Style</div>
+              <div className="ai-choice-grid">
+                <button
+                  type="button"
+                  data-testid="tagging-mode-general-btn"
+                  className={`glass-choice-card ${!isAdultSelected && !isReviewSelected ? 'is-selected' : ''}`}
+                  onClick={() => {
+                    setSelectedTagger('clip-vit-b32');
+                    saveSettings({ selected_tagger: 'clip-vit-b32' });
+                  }}
+                >
+                  <strong>Standard Tagging (CLIP ViT-B/32)</strong>
+                  <span>Included · Fast scene, setting, attire, POV, lingerie, and production style keywords.</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="tagging-mode-adult-btn"
+                  className={`glass-choice-card ${isAdultSelected ? 'is-selected' : ''}`}
+                  onClick={() => {
+                    if (!isAdultSelected) {
+                      setSelectedTagger(preferredAdultId);
+                      saveSettings({ selected_tagger: preferredAdultId });
+                    }
+                  }}
+                >
+                  <strong>Adult-Movie Auto-Tagging</strong>
+                  <span>StashTag 28 acts/positions plus CLIP, or Adult-Content ViT for Explicit/Suggestive/General.</span>
+                </button>
+              </div>
+            </div>
+
+            <label className="ai-select-field">
+              <div className="ai-field-label">Active Local Tagging Model</div>
+              <select
+                value={selectedTagger}
+                data-testid="ai-tagger-select"
+                onChange={(e) => {
+                  setSelectedTagger(e.target.value);
+                  saveSettings({ selected_tagger: e.target.value });
+                }}
+              >
+                {generalPacks.length > 0 && (
+                  <optgroup label="General / Standard (Included)">
+                    {generalPacks.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
+                    ))}
+                  </optgroup>
+                )}
+                {adultPacks.length > 0 && (
+                  <optgroup label="Adult Movie Auto-Tagging">
+                    {adultPacks.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
+                    ))}
+                  </optgroup>
+                )}
+                {reviewPacks.length > 0 && (
+                  <optgroup label="Optional Vision Review tagging">
+                    {reviewPacks.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
+                    ))}
+                  </optgroup>
+                )}
+                {lightweightPacks.length > 0 && (
+                  <optgroup label="Lightweight Object Taggers">
+                    {lightweightPacks.map((p) => (
+                      <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              {activePack && (
+                <div className="ai-field-help">{activePack.purpose}</div>
               )}
-              {adultPacks.length > 0 && (
-                <optgroup label="Adult Movie Auto-Tagging">
-                  {adultPacks.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
-                  ))}
-                </optgroup>
-              )}
-              {reviewPacks.length > 0 && (
-                <optgroup label="Optional Vision Review tagging">
-                  {reviewPacks.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
-                  ))}
-                </optgroup>
-              )}
-              {lightweightPacks.length > 0 && (
-                <optgroup label="Lightweight Object Taggers">
-                  {lightweightPacks.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name} ({p.ready ? 'Ready' : p.state})</option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-            {activePack && (
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                {activePack.purpose}
+            </label>
+
+            {isAdultOnnx && (
+              <div data-testid="combine-adult-clip-row">
+                <ToggleRow
+                  checked={combineAdultWithClip}
+                  testId="ai-combine-adult-clip-checkbox"
+                  title="Pair with CLIP ViT-B/32"
+                  subtitle="Adds scene, attire, and production tags alongside adult labels"
+                  onChange={(next) => {
+                    setCombineAdultWithClip(next);
+                    saveSettings({ combine_adult_with_clip: next });
+                  }}
+                />
               </div>
             )}
-          </label>
 
-        </div>
+            {activePack && !activePack.ready && (
+              <div className="ai-inline-warn" data-testid="ai-tagger-missing-pack">
+                <div>
+                  <AlertCircle size={14} /> {activePack.name} is not installed yet. Download it to run Auto-Tagging with this model.
+                </div>
+                {renderInlinePackAction(activePack, 'ai-download-active-btn')}
+              </div>
+            )}
 
-        {isAdultOnnx && (
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }} data-testid="combine-adult-clip-row">
-            <input
-              type="checkbox"
-              checked={combineAdultWithClip}
-              data-testid="ai-combine-adult-clip-checkbox"
-              onChange={(e) => {
-                setCombineAdultWithClip(e.target.checked);
-                saveSettings({ combine_adult_with_clip: e.target.checked });
-              }}
-            />
-            <span>
-              Also pair with bundled CLIP ViT-B/32 for scene, attire &amp; production tags (logged in models used)
-            </span>
-          </label>
-        )}
-
-        {/* Clear Explanation of Multi-Model Vision Review */}
-        <div className="glass-well" style={{ marginTop: 12, fontSize: 12.5, lineHeight: 1.5 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
-            <Info size={14} /> What is Multi-Model Vision Review &amp; when should I use it?
-          </div>
-          <div style={{ color: 'var(--text-secondary)' }}>
-            Runs up to three local multimodal vision LLMs <strong>one at a time</strong> via <code>llama-server</code> (peak ~10.5 GB VRAM, ~17.4 GB disk):{' '}
-            <strong>Qwen2.5-VL 7B</strong> goes first, <strong>MiniCPM-V 4.5</strong> reviews uncertain or borderline results, and{' '}
-            <strong>Qwen3.5-9B</strong> breaks disagreements. Use it for{' '}
-            <strong>2×2 multi-pose face-match verification</strong> during Auto Grouping, not Face Scan.
-          </div>
-          <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>
-            <strong>Best used for:</strong> A second opinion on borderline face pairs on 20–32 GB GPUs in{' '}
-            <em>Selective review</em> mode. For bulk tagging, use <strong>StashTag</strong> plus <strong>CLIP ViT-B/32</strong> for adult catalogues, or CLIP alone for general scenes.
-          </div>
-        </div>
-
-        {readiness && (
-          <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }} data-testid="ai-readiness-banner">
-            {readiness.ready ? (
-              <span className="badge badge-green"><CheckCircle2 size={13} /> &nbsp;Active model ready: {readiness.model_name} ({readiness.review_mode})</span>
-            ) : (
-              <>
-                <span className="badge badge-danger"><AlertCircle size={13} /> &nbsp;Not ready: {readiness.reasons?.join('; ')}</span>
+            {readiness?.ready && (
+              <div className="ai-readiness-row" data-testid="ai-readiness-banner">
+                <span className="badge badge-green"><CheckCircle2 size={13} /> Active model ready: {readiness.model_name} ({readiness.review_mode})</span>
+              </div>
+            )}
+            {readiness && !readiness.ready && !(activePack && !activePack.ready) && (
+              <div className="ai-readiness-row" data-testid="ai-readiness-banner">
+                <span className="badge badge-danger"><AlertCircle size={13} /> Not ready: {readiness.reasons?.join('; ')}</span>
                 {activePack && !activeDlRunning && (
                   <button
                     type="button"
@@ -710,178 +763,250 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                     <Download size={13} /> Download {activePack.name} now
                   </button>
                 )}
-              </>
+              </div>
             )}
           </div>
-        )}
-      </div>
 
-      {/* Section 4: Face AI & Actress Grouping Pipeline */}
-      <div className="panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>Face AI &amp; Actress Grouping Pipeline</h3>
-          {faceStack ? (
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <span className="badge badge-green" data-testid="ai-face-stack-badge">Detector: {faceStack.detector}</span>
-              <span className={`badge ${faceStack.adaface_ready || faceStack.w600k_ready ? 'badge-green' : ''}`}>
-                Backbones: {faceStack.backbones.join(' + ')}
-              </span>
-              <span className="badge">ONNX EP: {faceStack.active_provider}</span>
-            </div>
-          ) : secondaryFace ? (
-            <span className={`badge ${secondaryFace.is_upgraded ? 'badge-green' : ''}`} data-testid="ai-secondary-face-badge">
-              Dual-Model Face AI: SFace + {secondaryFace.name}
-            </span>
-          ) : null}
-        </div>
-
-        <div className="glass-well" style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12, lineHeight: 1.45 }}>
-          <strong>How grouping works:</strong> 1) Detect faces (SCRFD-10GF / YuNet) → 2) Filter occluded faces &amp; prioritize female leads (age-free) →{' '}
-          3) Extract normalized embeddings ({faceStack ? faceStack.backbones.join(' + ') : 'ArcFace W600K + SFace'}) →{' '}
-          4) Group with AS-Norm calibration, graph constraints, and optional folder/filename clues
-          {useVisionForFaces ? ' → 5) Borderline pairs reviewed via Multi-model 2×2 montages (when installed).' : '.'}
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              type="checkbox"
-              checked={filterMaleCostars}
-              onChange={(e) => {
-                setFilterMaleCostars(e.target.checked);
-                saveSettings({ filter_male_costars: e.target.checked });
-              }}
-            />
-            <span>Prioritize female actress over male co-stars (age-free presentation filter)</span>
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              type="checkbox"
-              checked={hideMaleCostarGroups}
-              onChange={(e) => {
-                setHideMaleCostarGroups(e.target.checked);
-                saveSettings({ hide_male_costar_groups: e.target.checked });
-              }}
-            />
-            <span>Hide unnamed 0-video male co-star cards in Actresses</span>
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <input
-              type="checkbox"
-              checked={useVisionForFaces}
-              data-testid="ai-face-review-checkbox"
-              onChange={(e) => {
-                setUseVisionForFaces(e.target.checked);
-                saveSettings({ use_vision_for_faces: e.target.checked });
-              }}
-            />
-            <span>Use Multi-model Vision Review (2×2 multi-pose montages) for borderline face matches</span>
-            <span className={`badge ${multiModelReady ? 'badge-green' : 'badge-warn'}`} style={{ fontSize: 10.5 }}>
-              {multiModelReady ? 'Ready' : visionRuntimeAvailable ? 'Needs Multi-model pack' : 'Runtime missing'}
-            </span>
-          </label>
-          {showReviewMode && (
-            <label>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>
-                Grouping Vision Review Mode
-              </div>
-              <select
-                value={reviewMode}
-                data-testid="ai-review-mode-select"
-                onChange={(e) => {
-                  const m = e.target.value as 'selective' | 'qwen_only' | 'full_review';
-                  setReviewMode(m);
-                  saveSettings({ review_mode: m });
-                }}
-                style={{ width: '100%' }}
-              >
-                <option value="selective">Selective review (Default — escalate on uncertainty/disagreement)</option>
-                <option value="qwen_only">Qwen-only (Qwen2.5-VL 7B only · smaller ~6 GB download)</option>
-                <option value="full_review">Full review (All 3 models sequentially on every item)</option>
+          <div className="panel">
+            <h3 className="ai-panel-title">Catalogue Analysis</h3>
+            <p className="ai-panel-lead">
+              Run the active tagger on videos already in this profile. Preview first to see how many files will be analyzed.
+            </p>
+            <div className="ai-analysis-controls">
+              <select value={scope} onChange={(e) => { setScope(e.target.value as 'all' | 'source'); setPreview(null); }}>
+                <option value="all">Entire active profile catalogue</option>
+                <option value="source">Specific source folder</option>
               </select>
-              {!multiModelReady && (
-                <div style={{ fontSize: 11.5, color: 'var(--warn-700, #9a6700)', marginTop: 4 }}>
-                  {!visionRuntimeAvailable
-                    ? 'llama-server runtime missing — install/reinstall GFramekeep to enable Multi-model Vision Review.'
-                    : 'Multi-model weights not installed yet — download the pack below to activate VLM review.'}
-                </div>
+              {scope === 'source' && (
+                <select value={scopeSourceId} onChange={(e) => { setScopeSourceId(e.target.value); setPreview(null); }}>
+                  <option value="">Choose folder…</option>
+                  {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
               )}
-            </label>
-          )}
-        </div>
-
-        {/* Collapsible Advanced Face & Hardware Pipeline */}
-        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
-          <button
-            type="button"
-            className="btn-quiet"
-            onClick={() => setShowAdvancedPipeline((v) => !v)}
-            style={{ padding: '4px 0', fontSize: 12.5, fontWeight: 600 }}
-          >
-            {showAdvancedPipeline ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-            Advanced Face &amp; Hardware Pipeline
-          </button>
-
-          {showAdvancedPipeline && (
-            <div style={{ marginTop: 10 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 8, fontSize: 13 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={faceEnsembleEnabled}
-                    onChange={(e) => {
-                      setFaceEnsembleEnabled(e.target.checked);
-                      saveSettings({ face_ensemble_enabled: e.target.checked });
-                    }}
-                  />
-                  <span>SCRFD-10GF detector + 512-D ensemble</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={enableRotatedDetection}
-                    onChange={(e) => {
-                      setEnableRotatedDetection(e.target.checked);
-                      saveSettings({ enable_rotated_face_detection: e.target.checked });
-                    }}
-                  />
-                  <span>Tilted/reclining face detection (±40° / ±90°)</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={enableTemporalTracklets}
-                    onChange={(e) => {
-                      setEnableTemporalTracklets(e.target.checked);
-                      saveSettings({ enable_temporal_tracklets: e.target.checked });
-                    }}
-                  />
-                  <span>Temporal micro-burst face tracklets</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={enableAsnormGraph}
-                    onChange={(e) => {
-                      setEnableAsnormGraph(e.target.checked);
-                      saveSettings({ enable_asnorm_graph_clustering: e.target.checked });
-                    }}
-                  />
-                  <span>AS-Norm calibration &amp; graph clustering</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={preferGpu}
-                    onChange={(e) => {
-                      setPreferGpu(e.target.checked);
-                      saveSettings({ prefer_gpu: e.target.checked });
-                    }}
-                  />
-                  <span>Prefer GPU / DirectML acceleration</span>
-                </label>
+              <button
+                onClick={handlePreviewAnalysis}
+                disabled={scope === 'source' && !scopeSourceId}
+                data-testid="preview-analysis-btn"
+              >
+                Preview analysis
+              </button>
+              <button
+                className="btn-primary"
+                onClick={handleRunAnalysis}
+                disabled={!readiness?.ready || (scope === 'source' && !scopeSourceId)}
+                data-testid="run-analysis-btn"
+              >
+                <Sparkles size={14} /> Analyze existing catalogue
+              </button>
+            </div>
+            <ToggleRow
+              checked={includePrev}
+              title="Include previously analyzed files"
+              subtitle="Re-runs the active tagger on videos that already have visual tags"
+              onChange={(next) => { setIncludePrev(next); setPreview(null); }}
+            />
+            {scope === 'source' && !scopeSourceId && (
+              <div className="ai-warn-text">
+                Select a folder above to preview or analyze just that source.
               </div>
-              <div style={{ marginTop: 10 }}>
+            )}
+
+            {preview && (
+              <div className="glass-well ai-preview-box" data-testid="analysis-preview-box">
+                <div><strong>Scope:</strong> {preview.scope} · <strong>Videos to analyze:</strong> {preview.video_count}</div>
+                <div><strong>Active model / mode:</strong> {preview.model_name} ({preview.review_mode})</div>
+                <div><strong>Previously analyzed by this model:</strong> {preview.previously_analyzed_count} (included: {preview.include_previously_analyzed ? 'Yes' : 'No'})</div>
+                <div>
+                  <strong>Readiness:</strong>{' '}
+                  {preview.ready ? (
+                    <span className="badge badge-green">Ready — will invoke {preview.model_name}</span>
+                  ) : (
+                    <span className="badge badge-danger">Blocked — {preview.reasons?.join('; ')} (no silent fallback)</span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {settingsTab === 'faces' && (
+        <div data-testid="ai-settings-panel-faces">
+          <div className="panel">
+            <div className="ai-panel-head">
+              <h3 className="ai-panel-title">Face &amp; Grouping</h3>
+              {faceStack ? (
+                <div className="ai-badge-row">
+                  <span className="badge badge-green" data-testid="ai-face-stack-badge">Detector: {faceStack.detector}</span>
+                  <span className={`badge ${faceStack.adaface_ready || faceStack.w600k_ready ? 'badge-green' : ''}`}>
+                    Backbones: {faceStack.backbones.join(' + ')}
+                  </span>
+                  <span className="badge">ONNX EP: {faceStack.active_provider}</span>
+                </div>
+              ) : secondaryFace ? (
+                <span className={`badge ${secondaryFace.is_upgraded ? 'badge-green' : ''}`} data-testid="ai-secondary-face-badge">
+                  Dual-Model Face AI: SFace + {secondaryFace.name}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="glass-well ai-grouping-note">
+              <strong>How grouping works:</strong> Detect faces, keep the female lead, extract embeddings
+              ({faceStack ? faceStack.backbones.join(' + ') : 'ArcFace W600K + SFace'}), then cluster with AS-Norm
+              {useVisionForFaces ? ' and optional Multi-model Vision Review on borderline pairs.' : '.'}
+            </div>
+
+            <div className="ai-toggle-stack">
+              <ToggleRow
+                checked={filterMaleCostars}
+                title="Prioritize female leads"
+                subtitle="Keeps unnamed male co-stars from becoming the primary actress"
+                onChange={(next) => {
+                  setFilterMaleCostars(next);
+                  saveSettings({ filter_male_costars: next });
+                }}
+              />
+              <ToggleRow
+                checked={hideMaleCostarGroups}
+                title="Hide empty male co-star cards"
+                subtitle="Removes unnamed 0-video male groups from Actresses"
+                onChange={(next) => {
+                  setHideMaleCostarGroups(next);
+                  saveSettings({ hide_male_costar_groups: next });
+                }}
+              />
+              <ToggleRow
+                checked={useVisionForFaces}
+                testId="ai-face-review-checkbox"
+                title="Multi-model Vision Review"
+                subtitle="Checks up to 40 borderline face pairs during Auto Grouping"
+                extra={(
+                  <span className={`badge ${multiModelReady ? 'badge-green' : 'badge-warn'}`}>
+                    {multiModelReady ? 'Ready' : visionRuntimeAvailable ? 'Needs Multi-model pack' : 'Runtime missing'}
+                  </span>
+                )}
+                onChange={(next) => {
+                  setUseVisionForFaces(next);
+                  saveSettings({ use_vision_for_faces: next });
+                }}
+              />
+            </div>
+
+            {showReviewMode && (
+              <div className="ai-review-block">
+                <div className="ai-field-label">Grouping Vision Review Mode</div>
+                <div
+                  className="ai-review-presets"
+                  role="radiogroup"
+                  aria-label="Grouping Vision Review Mode"
+                  data-testid="ai-review-mode-presets"
+                >
+                  {REVIEW_PRESETS.map((preset, idx) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={reviewMode === preset.id}
+                      tabIndex={reviewMode === preset.id ? 0 : -1}
+                      data-testid={`ai-review-preset-${preset.id}`}
+                      className={`glass-choice-card ai-review-preset ${reviewMode === preset.id ? 'is-selected' : ''}`}
+                      onClick={() => selectReviewMode(preset.id)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+                        e.preventDefault();
+                        const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+                        const next = REVIEW_PRESETS[(idx + delta + REVIEW_PRESETS.length) % REVIEW_PRESETS.length];
+                        selectReviewMode(next.id);
+                        const group = e.currentTarget.parentElement;
+                        const buttons = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                        buttons?.[REVIEW_PRESETS.findIndex((p) => p.id === next.id)]?.focus();
+                      }}
+                    >
+                      <span className="ai-review-preset-head">
+                        <strong>{preset.title}</strong>
+                        {preset.badge && <span className="badge badge-accent">{preset.badge}</span>}
+                      </span>
+                      <span>{preset.speed}</span>
+                      <span>{preset.size}</span>
+                      <span>{preset.accuracy}</span>
+                    </button>
+                  ))}
+                </div>
+                {!multiModelReady && (
+                  <div className="ai-inline-warn" data-testid="ai-vision-pack-warning">
+                    <div>
+                      {!visionRuntimeAvailable && multiModelPack && !multiModelPack.ready
+                        ? 'llama-server runtime is missing, and Multi-model weights are not installed yet. Download the pack now; Vision Review still needs the GFramekeep runtime.'
+                        : !visionRuntimeAvailable
+                          ? 'llama-server runtime missing — install or reinstall GFramekeep to enable Multi-model Vision Review.'
+                          : 'Multi-model weights are not installed yet. Download the pack to activate Vision Review.'}
+                    </div>
+                    {multiModelPack && !multiModelPack.ready && renderInlinePackAction(multiModelPack, 'ai-download-vision-pack-btn')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="panel">
+            <button
+              type="button"
+              className="btn-quiet ai-advanced-toggle"
+              onClick={() => setShowAdvancedPipeline((v) => !v)}
+            >
+              {showAdvancedPipeline ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              Advanced Face &amp; Hardware Pipeline
+            </button>
+
+            {showAdvancedPipeline && (
+              <div className="ai-advanced-body">
+                <div className="ai-toggle-stack">
+                  <ToggleRow
+                    checked={faceEnsembleEnabled}
+                    title="SCRFD detector + ensemble"
+                    subtitle="Uses the stronger detector and 512-D face embeddings"
+                    onChange={(next) => {
+                      setFaceEnsembleEnabled(next);
+                      saveSettings({ face_ensemble_enabled: next });
+                    }}
+                  />
+                  <ToggleRow
+                    checked={enableRotatedDetection}
+                    title="Tilted & angled faces"
+                    subtitle="Detects ±40° and ±90° poses; slightly slower scan"
+                    onChange={(next) => {
+                      setEnableRotatedDetection(next);
+                      saveSettings({ enable_rotated_face_detection: next });
+                    }}
+                  />
+                  <ToggleRow
+                    checked={enableTemporalTracklets}
+                    title="Temporal face tracklets"
+                    subtitle="Follows a face across nearby frames for stabler grouping"
+                    onChange={(next) => {
+                      setEnableTemporalTracklets(next);
+                      saveSettings({ enable_temporal_tracklets: next });
+                    }}
+                  />
+                  <ToggleRow
+                    checked={enableAsnormGraph}
+                    title="AS-Norm graph clustering"
+                    subtitle="Calibrates match scores and blocks weak chain merges"
+                    onChange={(next) => {
+                      setEnableAsnormGraph(next);
+                      saveSettings({ enable_asnorm_graph_clustering: next });
+                    }}
+                  />
+                  <ToggleRow
+                    checked={preferGpu}
+                    title="Prefer GPU acceleration"
+                    subtitle="Uses DirectML or CUDA when available, then falls back to CPU"
+                    onChange={(next) => {
+                      setPreferGpu(next);
+                      saveSettings({ prefer_gpu: next });
+                    }}
+                  />
+                </div>
                 <button
                   type="button"
                   onClick={() =>
@@ -902,218 +1027,228 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   <RotateCcw size={13} /> Reset to recommended defaults
                 </button>
               </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Section 5: Catalogue Analysis */}
-      <div className="panel">
-        <h3 style={{ marginBottom: 10 }}>Catalogue Analysis</h3>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
-          <select value={scope} onChange={(e) => { setScope(e.target.value as 'all' | 'source'); setPreview(null); }}>
-            <option value="all">Entire active profile catalogue</option>
-            <option value="source">Specific source folder</option>
-          </select>
-          {scope === 'source' && (
-            <select value={scopeSourceId} onChange={(e) => { setScopeSourceId(e.target.value); setPreview(null); }}>
-              <option value="">Choose folder…</option>
-              {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          )}
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-            <input type="checkbox" className="checkbox-native" checked={includePrev} onChange={(e) => { setIncludePrev(e.target.checked); setPreview(null); }} />
-            Include previously analyzed files
-          </label>
-          <button
-            onClick={handlePreviewAnalysis}
-            disabled={scope === 'source' && !scopeSourceId}
-            data-testid="preview-analysis-btn"
-          >
-            Preview analysis
-          </button>
-          <button
-            className="btn-primary"
-            onClick={handleRunAnalysis}
-            disabled={!readiness?.ready || (scope === 'source' && !scopeSourceId)}
-            data-testid="run-analysis-btn"
-          >
-            <Sparkles size={14} /> Analyze existing catalogue
-          </button>
-        </div>
-        {scope === 'source' && !scopeSourceId && (
-          <div style={{ fontSize: 12, color: 'var(--warn-700, #9a6700)', marginBottom: 8 }}>
-            Select a folder above to preview or analyze just that source.
+            )}
           </div>
-        )}
+        </div>
+      )}
 
-        {preview && (
-          <div className="glass-well" style={{ fontSize: 13 }} data-testid="analysis-preview-box">
-            <div><strong>Scope:</strong> {preview.scope} · <strong>Videos to analyze:</strong> {preview.video_count}</div>
-            <div><strong>Active model / mode:</strong> {preview.model_name} ({preview.review_mode})</div>
-            <div><strong>Previously analyzed by this model:</strong> {preview.previously_analyzed_count} (included: {preview.include_previously_analyzed ? 'Yes' : 'No'})</div>
-            <div style={{ marginTop: 4 }}>
-              <strong>Readiness:</strong>{' '}
-              {preview.ready ? (
-                <span className="badge badge-green">Ready — will invoke {preview.model_name}</span>
-              ) : (
-                <span className="badge badge-danger">Blocked — {preview.reasons?.join('; ')} (no silent fallback)</span>
+      {settingsTab === 'models' && (
+        <div data-testid="ai-settings-panel-models">
+          <div className="panel">
+            <div className="ai-panel-head">
+              <h3 className="ai-panel-title">PC Model Weights Folder</h3>
+              <span className="ai-muted">
+                Stored in folder: <strong>{formatBytes(installedModelsBytes)}</strong>
+              </span>
+            </div>
+            <p className="ai-panel-lead">
+              Verified weights in this folder are recognized automatically across both profiles without sharing catalogue data.
+            </p>
+            <div className="ai-folder-row">
+              <input
+                type="text"
+                value={modelFolder}
+                onChange={(e) => {
+                  modelFolderDirtyRef.current = true;
+                  setModelFolder(e.target.value);
+                }}
+                data-testid="ai-model-folder-input"
+              />
+              <button onClick={handleBrowseFolder}><Folder size={14} /> Browse</button>
+              <button
+                className="btn-primary"
+                onClick={() => saveSettings({ model_folder: modelFolder }, 'Model folder saved.')}
+                data-testid="ai-model-folder-save"
+              >
+                Save path
+              </button>
+              <button onClick={handleOpenModelFolder} title="Open model folder in Windows Explorer">
+                <FolderOpen size={14} /> Open folder
+              </button>
+              {isCustomFolder && (
+                <button
+                  onClick={() => saveSettings({ reset_model_folder: true }, 'Reset to default model folder.')}
+                  title="Reset to default GFramekeep models folder"
+                >
+                  <RotateCcw size={13} /> Reset default
+                </button>
               )}
             </div>
+            <div className="ai-update-controls">
+              <div>
+                <ToggleRow
+                  checked={autoCheckUpdates}
+                  testId="ai-auto-check-updates-checkbox"
+                  title="Check for model updates every 24 hours"
+                  subtitle="Looks for newer weights without changing the catalogue"
+                  onChange={(next) => saveSettings({ auto_check_model_updates: next })}
+                />
+                <div className="ai-muted">
+                  Last checked:{' '}
+                  {lastUpdateCheckAt ? new Date(lastUpdateCheckAt * 1000).toLocaleString() : 'Never checked'}
+                </div>
+              </div>
+              <div className="ai-inline-actions">
+                <button
+                  onClick={() => handleCheckUpdates(false)}
+                  disabled={checkingUpdates}
+                  data-testid="ai-check-updates-btn"
+                >
+                  <RefreshCw size={13} /> {checkingUpdates ? 'Checking…' : 'Check for updates'}
+                </button>
+                {updatesAvailableCount > 0 && (
+                  <button
+                    className="btn-primary"
+                    onClick={handleApplyAllUpdates}
+                    disabled={applyingUpdates}
+                    data-testid="ai-apply-all-updates-btn"
+                  >
+                    <Download size={13} />{' '}
+                    {applyingUpdates ? 'Applying…' : `Download & apply all (${updatesAvailableCount})`}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-        )}
-      </div>
 
-      {/* Section 6: Local Model Packs with Filter Pills */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
-        <h2 style={{ margin: 0 }}>Local Model Packs ({visiblePacks.length})</h2>
-        <div className="segmented-glass" role="tablist" aria-label="Filter model packs">
-          {([
-            ['all', 'All'],
-            ['tagging', 'Tagging'],
-            ['face', 'Face AI'],
-            ['installed', 'Installed'],
-          ] as Array<[PackFilter, string]>).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={packFilter === id ? 'is-active' : ''}
-              onClick={() => setPackFilter(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
+          <div className="ai-packs-head">
+            <h2>Local Model Packs ({visiblePacks.length})</h2>
+            <div className="segmented-glass" role="tablist" aria-label="Filter model packs">
+              {([
+                ['all', 'All'],
+                ['tagging', 'Tagging'],
+                ['face', 'Face AI'],
+                ['installed', 'Installed'],
+              ] as Array<[PackFilter, string]>).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={packFilter === id ? 'is-active' : ''}
+                  onClick={() => setPackFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {visiblePacks.map((pack) => {
-          const dl = downloads[pack.id];
-          const dlIsActive = dl && (dl.state === 'Connecting' || dl.state === 'Downloading' || dl.state === 'Verifying' || dl.state === 'Paused' || dl.state === 'Failed');
-          const state = dlIsActive
-            ? dl.state
-            : (dl?.state === 'Ready' && !pack.ready ? pack.state : (dl?.state && dl.state !== 'Not Installed' ? dl.state : pack.state));
-          const activeDl = state === 'Connecting' || state === 'Downloading' || state === 'Verifying';
-          const isTaggerPack = pack.family === 'tagger' || pack.family === 'vision_review';
-          const isActiveTagger = isTaggerPack && selectedTagger === pack.id;
-          const isMultiModel = pack.id === 'multi-model-vision';
-          const eta = activeDl && state === 'Downloading' && dl
-            ? formatEta(Math.max(0, dl.bytes_total - dl.bytes_received), dl.speed_bps)
-            : '';
+          <div className="ai-pack-list">
+            {visiblePacks.map((pack) => {
+              const dl = downloads[pack.id];
+              const { state, activeDl } = resolvePackState(pack, dl);
+              const isTaggerPack = pack.family === 'tagger' || pack.family === 'vision_review';
+              const isActiveTagger = isTaggerPack && selectedTagger === pack.id;
+              const isMultiModel = pack.id === 'multi-model-vision';
+              const eta = activeDl && state === 'Downloading' && dl
+                ? formatEta(Math.max(0, dl.bytes_total - dl.bytes_received), dl.speed_bps)
+                : '';
 
-          return (
-            <div key={pack.id} className="panel" style={{ marginBottom: 0 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ flex: '1 1 380px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 15 }}>{pack.name}</strong>
-                    <span className={`badge ${state === 'Ready' ? 'badge-green' : state === 'Failed' ? 'badge-danger' : state === 'Paused' ? 'badge-warn' : ''}`}>
-                      {state}
-                    </span>
-                    {isActiveTagger && <span className="badge badge-accent">Active</span>}
-                    {pack.is_included || pack.source_location === 'bundled' ? (
-                      <span className="badge">
-                        {pack.source_location === 'override' ? 'Included (Updated)' : 'Included'}
-                      </span>
-                    ) : (
-                      <span className="badge">Downloadable</span>
-                    )}
-                    {pack.deprecated && <span className="badge badge-warn">Legacy</span>}
-                    {pack.tagger_category === 'adult' && (
-                      <span className="badge badge-accent">Adult Movie</span>
-                    )}
-                    {isMultiModel && (
-                      <span className={`badge ${visionRuntimeAvailable ? 'badge-green' : 'badge-danger'}`}>
-                        {visionRuntimeAvailable ? 'Runtime: llama-server ready' : 'Runtime: llama-server missing'}
-                      </span>
-                    )}
-                    {pack.remote_status === 'up_to_date' && <span className="badge badge-green">Up to date</span>}
-                    {pack.remote_status === 'unreachable' && <span className="badge badge-warn">Check failed</span>}
-                    {pack.update_available && <span className="badge badge-warn">Update available</span>}
+              return (
+                <div key={pack.id} className="panel ai-pack-row">
+                  <div className="ai-pack-main">
+                    <div className="ai-pack-copy">
+                      <div className="ai-badge-row">
+                        <strong>{pack.name}</strong>
+                        <span className={`badge ${state === 'Ready' ? 'badge-green' : state === 'Failed' ? 'badge-danger' : state === 'Paused' ? 'badge-warn' : ''}`}>
+                          {state}
+                        </span>
+                        {isActiveTagger && <span className="badge badge-accent">Active</span>}
+                        {pack.is_included || pack.source_location === 'bundled' ? (
+                          <span className="badge">
+                            {pack.source_location === 'override' ? 'Included (Updated)' : 'Included'}
+                          </span>
+                        ) : (
+                          <span className="badge">Downloadable</span>
+                        )}
+                        {pack.deprecated && <span className="badge badge-warn">Legacy</span>}
+                        {pack.tagger_category === 'adult' && (
+                          <span className="badge badge-accent">Adult Movie</span>
+                        )}
+                        {isMultiModel && (
+                          <span className={`badge ${visionRuntimeAvailable ? 'badge-green' : 'badge-danger'}`}>
+                            {visionRuntimeAvailable ? 'Runtime: llama-server ready' : 'Runtime: llama-server missing'}
+                          </span>
+                        )}
+                        {pack.remote_status === 'up_to_date' && <span className="badge badge-green">Up to date</span>}
+                        {pack.remote_status === 'unreachable' && <span className="badge badge-warn">Check failed</span>}
+                        {pack.update_available && <span className="badge badge-warn">Update available</span>}
+                      </div>
+                      <div className="ai-pack-purpose">{pack.purpose}</div>
+                      <div className="ai-pack-meta">
+                        {formatBytes(pack.total_download_bytes)} · ~{pack.approx_disk_mb} MB disk · ~{(pack.approx_vram_mb / 1024).toFixed(1)} GB VRAM · {pack.license_name}
+                      </div>
+                      {pack.update_available && pack.update_reason && (
+                        <div className="ai-warn-text">{pack.update_reason}</div>
+                      )}
+                    </div>
+
+                    <div className="ai-pack-actions">
+                      {isTaggerPack && pack.ready && !isActiveTagger && !activeDl && (
+                        <button
+                          onClick={() => saveSettings({ selected_tagger: pack.id }, `Switched active tagger to ${pack.name}.`)}
+                        >
+                          Use as active tagger
+                        </button>
+                      )}
+                      {!activeDl && (!pack.ready || state !== 'Ready' || pack.update_available) && (
+                        <button className="btn-primary" onClick={() => handleDownloadAction(pack.id, 'download')}>
+                          {state === 'Paused' ? <Play size={13} /> : state === 'Failed' ? <RefreshCw size={13} /> : <Download size={13} />}
+                          {state === 'Paused' ? 'Resume' : state === 'Failed' ? 'Retry' : pack.update_available ? 'Download & apply update' : 'Download'}
+                        </button>
+                      )}
+                      {activeDl && (
+                        <>
+                          <button onClick={() => handleDownloadAction(pack.id, 'pause')}><Pause size={13} /> Pause</button>
+                          <button className="btn-danger" onClick={() => handleDownloadAction(pack.id, 'cancel')}><Square size={13} /> Cancel</button>
+                        </>
+                      )}
+                      {state === 'Paused' && (
+                        <button className="btn-danger" onClick={() => handleDownloadAction(pack.id, 'cancel')}>Cancel</button>
+                      )}
+                      {!activeDl && pack.can_uninstall && (
+                        confirmRemovePackId === pack.id ? (
+                          <>
+                            <button className="btn-danger" onClick={() => handleUninstallPack(pack)}>
+                              Confirm {pack.source_location === 'override' ? 'revert' : 'remove'}
+                            </button>
+                            <button onClick={() => setConfirmRemovePackId(null)}>Cancel</button>
+                          </>
+                        ) : (
+                          <button
+                            onClick={() => setConfirmRemovePackId(pack.id)}
+                            title={pack.source_location === 'override' ? 'Delete downloaded update and revert to bundled weights' : 'Remove downloaded weights to free disk space'}
+                          >
+                            <Trash2 size={12} /> {pack.source_location === 'override' ? 'Revert to bundled' : 'Remove'}
+                          </button>
+                        )
+                      )}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 13, marginTop: 4 }}>{pack.purpose}</div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                    <strong>Best for:</strong> {pack.best_use_case}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 11.5, color: 'var(--text-muted)' }}>
-                    <span>Tasks: {pack.tasks.join(', ')}</span> ·{' '}
-                    <span>Size: {formatBytes(pack.total_download_bytes)}</span> ·{' '}
-                    <span>Disk: ~{pack.approx_disk_mb} MB</span> ·{' '}
-                    <span>VRAM: ~{(pack.approx_vram_mb / 1024).toFixed(1)} GB</span> ·{' '}
-                    <span>License: {pack.license_name}</span>
-                  </div>
-                  {pack.update_available && pack.update_reason && (
-                    <div style={{ fontSize: 12, color: 'var(--warn-700, #9a6700)', marginTop: 4 }}>
-                      {pack.update_reason}
+
+                  {(activeDl || state === 'Paused' || (state === 'Failed' && dl?.error)) && dl && (
+                    <div className="ai-pack-progress">
+                      <div className="ai-pack-progress-meta">
+                        <span>
+                          {dl.current_file ? `${dl.current_file} (${dl.file_index}/${dl.file_count})` : state}
+                          {state === 'Downloading' && dl.speed_bps > 0 ? ` · ${formatBytes(dl.speed_bps)}/s` : ''}
+                          {eta ? ` · ${eta}` : ''}
+                        </span>
+                        <span>
+                          {formatBytes(dl.bytes_received)} / {formatBytes(dl.bytes_total)} ({dl.percent.toFixed(1)}%)
+                        </span>
+                      </div>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${Math.min(100, dl.percent)}%` }} />
+                      </div>
+                      {dl.error && <div className="ai-danger-text">{dl.error}</div>}
                     </div>
                   )}
                 </div>
-
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {isTaggerPack && pack.ready && !isActiveTagger && !activeDl && (
-                    <button
-                      onClick={() => saveSettings({ selected_tagger: pack.id }, `Switched active tagger to ${pack.name}.`)}
-                    >
-                      Use as active tagger
-                    </button>
-                  )}
-                  {!activeDl && (!pack.ready || state !== 'Ready' || pack.update_available) && (
-                    <button className="btn-primary" onClick={() => handleDownloadAction(pack.id, 'download')}>
-                      {state === 'Paused' ? <Play size={13} /> : state === 'Failed' ? <RefreshCw size={13} /> : <Download size={13} />}
-                      {state === 'Paused' ? 'Resume' : state === 'Failed' ? 'Retry' : pack.update_available ? 'Download & apply update' : 'Download'}
-                    </button>
-                  )}
-                  {activeDl && (
-                    <>
-                      <button onClick={() => handleDownloadAction(pack.id, 'pause')}><Pause size={13} /> Pause</button>
-                      <button className="btn-danger" onClick={() => handleDownloadAction(pack.id, 'cancel')}><Square size={13} /> Cancel</button>
-                    </>
-                  )}
-                  {state === 'Paused' && (
-                    <button className="btn-danger" onClick={() => handleDownloadAction(pack.id, 'cancel')}>Cancel</button>
-                  )}
-                  {!activeDl && pack.can_uninstall && (
-                    confirmRemovePackId === pack.id ? (
-                      <>
-                        <button className="btn-danger" onClick={() => handleUninstallPack(pack)}>
-                          Confirm {pack.source_location === 'override' ? 'revert' : 'remove'}
-                        </button>
-                        <button onClick={() => setConfirmRemovePackId(null)}>Cancel</button>
-                      </>
-                    ) : (
-                      <button
-                        onClick={() => setConfirmRemovePackId(pack.id)}
-                        title={pack.source_location === 'override' ? 'Delete downloaded update and revert to bundled weights' : 'Remove downloaded weights to free disk space'}
-                      >
-                        <Trash2 size={12} /> {pack.source_location === 'override' ? 'Revert to bundled' : 'Remove'}
-                      </button>
-                    )
-                  )}
-                </div>
-              </div>
-
-              {(activeDl || state === 'Paused' || (state === 'Failed' && dl?.error)) && dl && (
-                <div style={{ marginTop: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4, flexWrap: 'wrap', gap: 6 }}>
-                    <span>
-                      {dl.current_file ? `${dl.current_file} (${dl.file_index}/${dl.file_count})` : state}
-                      {state === 'Downloading' && dl.speed_bps > 0 ? ` · ${formatBytes(dl.speed_bps)}/s` : ''}
-                      {eta ? ` · ${eta}` : ''}
-                    </span>
-                    <span>
-                      {formatBytes(dl.bytes_received)} / {formatBytes(dl.bytes_total)} ({dl.percent.toFixed(1)}%)
-                    </span>
-                  </div>
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${Math.min(100, dl.percent)}%` }} />
-                  </div>
-                  {dl.error && <div style={{ fontSize: 12, color: 'var(--danger-700)', marginTop: 4 }}>{dl.error}</div>}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

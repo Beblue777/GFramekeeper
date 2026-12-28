@@ -49,9 +49,14 @@ from .grouping import (
     _recompute_primary_actresses,
     _transfer_frame_exclusions,
     auto_group_saved_faces,
+    list_anchor_faces,
+    list_borderline_suggestions,
     list_portrait_candidates_for_actress,
     merge_actress_records,
+    pin_anchor_face,
+    resolve_borderline_suggestion,
     run_face_scan_job,
+    unpin_anchor_face,
 )
 from .jobs import JobManager
 from .lan_server import CompanionLANServer, check_windows_firewall_rule, request_windows_firewall_allow
@@ -315,6 +320,25 @@ class StreamUrlReq(BaseModel):
 class ThumbnailRefreshReq(BaseModel):
     source_id: Optional[int] = None
     actress_id: Optional[int] = None
+    video_ids: Optional[list[int]] = None
+    blocking: bool = False
+
+
+class SuggestedMergeResolveReq(BaseModel):
+    action: str
+
+
+class AnchorPinReq(BaseModel):
+    observation_id: Optional[int] = None
+    crop_asset_rel: Optional[str] = None
+
+
+class BulkVideoActionReq(BaseModel):
+    video_ids: list[int]
+    action: str
+    tags: Optional[list[str]] = None
+    actress_id: Optional[int] = None
+    rating: Optional[str] = None
     blocking: bool = False
 
 
@@ -1386,6 +1410,163 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             headers={"ETag": etag, "Cache-Control": "private, no-cache"},
         )
 
+    @app.post("/api/videos/bulk")
+    def bulk_video_action(
+        req: BulkVideoActionReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Apply one catalogue action to a selected set of videos."""
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        ids = [int(v) for v in req.video_ids]
+        if not ids:
+            raise HTTPException(status_code=400, detail="Select at least one video")
+        if len(ids) > 500:
+            raise HTTPException(status_code=400, detail="Select at most 500 videos at once")
+        action = (req.action or "").strip()
+        db = rt.db_for(ctx.profile)
+        now = time.time()
+
+        if action == "refresh_thumbnails":
+            return refresh_thumbnails(
+                ThumbnailRefreshReq(video_ids=ids, blocking=req.blocking),
+                request,
+                authorization,
+                x_framekeep_profile,
+                x_framekeep_epoch,
+            )
+
+        updated = 0
+        with db.tx() as conn:
+            existing = {
+                int(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM videos WHERE id IN ({','.join('?' for _ in ids)})",
+                    ids,
+                ).fetchall()
+            }
+            missing = [vid for vid in ids if vid not in existing]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"Video not found: {missing[0]}")
+
+            if action in ("mark_watched", "mark_unwatched"):
+                flag = 1 if action == "mark_watched" else 0
+                for vid in ids:
+                    conn.execute("UPDATE videos SET watched = ?, updated_at = ? WHERE id = ?", (flag, now, vid))
+                    updated += 1
+            elif action == "set_rating":
+                rating = req.rating
+                if rating is not None and rating not in VALID_RATINGS:
+                    raise HTTPException(status_code=400, detail="Unknown rating")
+                for vid in ids:
+                    conn.execute("UPDATE videos SET rating = ?, updated_at = ? WHERE id = ?", (rating, now, vid))
+                    updated += 1
+            elif action in ("add_tags", "remove_tags"):
+                tags = [canonicalize_tag(t) for t in (req.tags or [])]
+                tags = [t for t in tags if t]
+                if not tags:
+                    raise HTTPException(status_code=400, detail="Provide at least one tag")
+                for vid in ids:
+                    for tag in tags:
+                        if action == "add_tags":
+                            conn.execute(
+                                """
+                                INSERT INTO video_tags (video_id, tag, source, status, confidence, model_used, created_at, updated_at)
+                                VALUES (?, ?, 'manual', 'applied', 1.0, 'user', ?, ?)
+                                ON CONFLICT(video_id, tag) DO UPDATE SET source='manual', status='applied', confidence=1.0, model_used='user', updated_at=excluded.updated_at
+                                """,
+                                (vid, tag, now, now),
+                            )
+                        else:
+                            row = conn.execute(
+                                "SELECT id, source FROM video_tags WHERE video_id = ? AND tag = ?",
+                                (vid, tag),
+                            ).fetchone()
+                            if not row:
+                                continue
+                            if row["source"] == "manual":
+                                conn.execute("DELETE FROM video_tags WHERE id = ?", (row["id"],))
+                            else:
+                                conn.execute(
+                                    "UPDATE video_tags SET status = 'rejected', updated_at = ? WHERE id = ?",
+                                    (now, row["id"]),
+                                )
+                    updated += 1
+            elif action == "assign_actress":
+                if req.actress_id is None:
+                    raise HTTPException(status_code=400, detail="Choose an actress to assign")
+                if not conn.execute("SELECT id FROM actresses WHERE id = ?", (req.actress_id,)).fetchone():
+                    raise HTTPException(status_code=404, detail="Actress not found")
+                for vid in ids:
+                    old = conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (vid,)).fetchone()
+                    _apply_manual_video_actress_move(
+                        conn,
+                        video_id=vid,
+                        old_aid=old["primary_actress_id"] if old else None,
+                        new_aid=int(req.actress_id),
+                        separate_from_current=True,
+                        filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                        now=now,
+                    )
+                    updated += 1
+            else:
+                raise HTTPException(status_code=400, detail="Unknown bulk action")
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": f"bulk_{action}", "count": updated})
+        return {"action": action, "updated": updated, "video_ids": ids}
+
+    @app.get("/api/videos/{video_id}/scrub-frames")
+    def get_video_scrub_frames(
+        video_id: int,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return already-generated preview frames for hover scrubbing."""
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        frames: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add(rel: Optional[str], kind: str) -> None:
+            norm = _norm_rel(rel)
+            if not norm or norm in seen:
+                return
+            seen.add(norm)
+            frames.append({"asset_rel": norm, "kind": kind})
+
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT id, thumbnail_rel, sheet_preview_rel, still_path FROM videos WHERE id = ?",
+                (video_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Video not found")
+            _add(row["thumbnail_rel"], "thumbnail")
+            for cand in conn.execute(
+                """
+                SELECT asset_rel FROM thumbnail_candidates
+                WHERE video_id = ?
+                ORDER BY timestamp_sec ASC, id ASC
+                """,
+                (video_id,),
+            ).fetchall():
+                _add(cand["asset_rel"], "face")
+            for crop in conn.execute(
+                """
+                SELECT crop_asset_rel FROM face_observations
+                WHERE video_id = ? AND crop_asset_rel IS NOT NULL
+                ORDER BY sharpness DESC, id ASC
+                LIMIT 8
+                """,
+                (video_id,),
+            ).fetchall():
+                _add(crop["crop_asset_rel"], "face")
+            _add(row["sheet_preview_rel"], "sheet")
+        return {"video_id": video_id, "frames": frames[:16]}
+
     @app.get("/api/videos/{video_id}")
     def get_video_detail(
         video_id: int,
@@ -2028,8 +2209,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         Locked main thumbnails are never unlocked or replaced. The job summary reports
         refreshed, skipped_locked, and failed counts.
         """
-        if req.source_id is None and req.actress_id is None:
-            raise HTTPException(status_code=400, detail="Choose a folder or an actress to refresh thumbnails.")
+        if req.source_id is None and req.actress_id is None and not req.video_ids:
+            raise HTTPException(status_code=400, detail="Choose a folder, an actress, or selected videos to refresh thumbnails.")
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
         pkey = rt.preview_key_for(ctx.profile)
@@ -2050,6 +2231,11 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             if req.actress_id is not None:
                 clauses.append("primary_actress_id = ?")
                 params.append(int(req.actress_id))
+            if req.video_ids:
+                ids = [int(v) for v in req.video_ids]
+                placeholders = ",".join("?" for _ in ids)
+                clauses.append(f"id IN ({placeholders})")
+                params.extend(ids)
             rows = [
                 dict(r)
                 for r in conn.execute(
@@ -2714,6 +2900,85 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "facets": _get_cached_facets(conn, ctx.profile, cur_epoch, latest_rev),
             }
 
+    @app.get("/api/actresses/suggested-merges")
+    def list_suggested_merges(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            items = list_borderline_suggestions(conn)
+        for item in items:
+            item["crop_a"] = _norm_rel(item.get("crop_a"))
+            item["crop_b"] = _norm_rel(item.get("crop_b"))
+        return {"items": items, "count": len(items)}
+
+    @app.post("/api/actresses/suggested-merges/{suggestion_id}/resolve")
+    def resolve_suggested_merge(
+        suggestion_id: int,
+        req: SuggestedMergeResolveReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = resolve_borderline_suggestion(conn, suggestion_id, (req.action or "").strip())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "resolve_suggested_merge"})
+        return result
+
+    @app.post("/api/actresses/{actress_id}/anchors")
+    def pin_actress_anchor(
+        actress_id: int,
+        req: AnchorPinReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                pinned = pin_anchor_face(
+                    conn,
+                    actress_id,
+                    observation_id=req.observation_id,
+                    crop_asset_rel=req.crop_asset_rel,
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return pinned
+
+    @app.delete("/api/actresses/{actress_id}/anchors/{anchor_id}")
+    def unpin_actress_anchor(
+        actress_id: int,
+        anchor_id: int,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                return unpin_anchor_face(conn, actress_id, anchor_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
     @app.get("/api/actresses/{actress_id}")
     def get_actress_detail(
         actress_id: int,
@@ -2735,6 +3000,19 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             ).fetchall()
             videos = _serialize_video_rows_batch(conn, [dict(v) for v in vrows])
         portraits = list_portrait_candidates_for_actress(db=db, actress_id=actress_id)
+        with db.read() as conn:
+            anchors = list_anchor_faces(conn, actress_id)
+        pinned_obs = {a["observation_id"] for a in anchors if a.get("observation_id") is not None}
+        pinned_crops = {a.get("crop_asset_rel") for a in anchors if a.get("crop_asset_rel")}
+        for portrait in portraits:
+            portrait["pinned"] = bool(
+                (portrait.get("observation_id") in pinned_obs)
+                or (portrait.get("asset_rel") in pinned_crops)
+            )
+            portrait["anchor_id"] = next(
+                (a["id"] for a in anchors if a.get("observation_id") == portrait.get("observation_id") or a.get("crop_asset_rel") == portrait.get("asset_rel")),
+                None,
+            )
         return {
             "profile": ctx.profile,
             "epoch": ctx.epoch,
@@ -2754,6 +3032,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             },
             "videos": videos,
             "portrait_candidates": portraits,
+            "anchor_faces": anchors,
         }
 
     @app.patch("/api/actresses/{actress_id}")
