@@ -4,6 +4,18 @@ Updated 28 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### AI Settings compact status, sub-tabs, and inline pack downloads
+
+**Completed** — AI Settings is no longer a single long scroll. A compact status strip shows detected GPU/VRAM, ready-pack count, installed model disk size, Apply recommended setup, and an Updates available pill when packs need updates. How each feature uses these settings lives in a collapsible How it works drawer. Three sub-tabs split Auto-Tagging (tagger + Catalogue Analysis), Face & Grouping (co-star toggles, Vision Review preset cards, advanced pipeline), and Models & Storage (folder, 24h auto-update, Local Model Packs). Missing-pack warnings include an inline Download pack button. Setting keys, hydration guard, and download/update APIs are unchanged. Version pins stay 1.0.7. No installer, patch, or Xcode package was built.
+
+Touched: `frontend/src/components/AISettingsView.tsx`, `frontend/src/styles/theme.css`, `frontend/src/test/ui.test.tsx`, `HANDOFF.md`.
+
+**Current state** — Frontend Vitest passed 32 tests. `tsc && vite build` passed. A local Vite + worker preview confirmed the status strip, three tabs, How it works drawer, preset cards, and inline Download pack buttons. Backend, Rust, and Xcode were not rebuilt. This Linux VM still cannot load gitignored ONNX packs or compile the Windows/macOS shells.
+
+**Next step** — Open AI Settings on Windows, confirm the status strip and three tabs, apply recommended setup, download a missing pack from an inline warning, and run Catalogue Analysis from the Auto-Tagging tab. Package only if the user asks.
+
+**Watchouts** — Apply recommended setup still enables `use_vision_for_faces` only when the multi-model pack, runtime, and 10+ GB VRAM rule (or the backend `recommended_use_vision_for_faces` flag) say so. Hydration still waits for `initialized` before any PUT. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### Face review queue, pinned anchors, and Videos tab catalogue UX
 
 **Completed** — Auto Grouping now keeps a review queue of borderline pairs, named actresses can pin up to 5 anchor face crops, Face Scan samples more densely around clear frontal windows, and the Videos tab has filter counts, hover scrubbing, multi-select, keyboard navigation, and a quick-view drawer. Schema is 13. Version pins stay 1.0.7 / companion build 1007. No installer, patch, or Xcode package was built.
