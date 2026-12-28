@@ -9,10 +9,12 @@ import { WatchProgressBar } from './WatchProgressBar';
 import {
   PAGE_SIZE_OPTIONS,
   type ActressItem,
+  type AnchorFace,
   type PageSize,
   type PortraitCandidate,
   type ProfileId,
   type SourceFolder,
+  type SuggestedMerge,
   type VideoItem,
 } from '../types';
 
@@ -61,7 +63,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const detailAbortRef = useRef<AbortController | null>(null);
 
   // Drill-down detail state
-  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[] } | null>(null);
+  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[] } | null>(null);
+  const [suggested, setSuggested] = useState<SuggestedMerge[]>([]);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewIndex, setReviewIndex] = useState(0);
   const [aliasDraft, setAliasDraft] = useState('');
   const [actressViewMode, setActressViewMode] = useState<'small' | 'medium' | 'large' | 'list'>(() => {
     try {
@@ -600,38 +605,61 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           </div>
           <div style={{ display: 'flex', gap: 8, overflowX: 'auto', paddingBottom: 6 }}>
             {detail.portrait_candidates.map((pc) => (
-              <button
-                key={pc.asset_rel}
-                onClick={async () => {
-                  try {
-                    await apiRequest(`/api/actresses/${a.id}`, {
-                      method: 'PATCH',
-                      body: JSON.stringify({ cover_asset_rel: pc.asset_rel, cover_source: pc.source }),
-                    });
-                    invalidateProfileCache(profile);
-                    await loadDetail(a.id);
-                  } catch (err: any) {
-                    setNotice(err?.message || 'Could not set portrait');
-                  }
-                }}
-                style={{
-                  padding: 4,
-                  flexDirection: 'column',
-                  flex: '0 0 92px',
-                  borderColor: a.cover_asset_rel === pc.asset_rel ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                  borderWidth: a.cover_asset_rel === pc.asset_rel ? 2 : 1,
-                }}
-              >
-                <img
-                  src={assetUrl(profile, pc.asset_rel)}
-                  alt={pc.source_kind}
-                  decoding="async"
-                  style={{ width: 82, height: 82, objectFit: 'cover', borderRadius: 4 }}
-                />
-                <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                  {pc.source === 'thumbnail' ? 'Thumbnail' : 'Scan crop'}
-                </span>
-              </button>
+              <div key={pc.asset_rel} style={{ flex: '0 0 92px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <button
+                  onClick={async () => {
+                    try {
+                      await apiRequest(`/api/actresses/${a.id}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ cover_asset_rel: pc.asset_rel, cover_source: pc.source }),
+                      });
+                      invalidateProfileCache(profile);
+                      await loadDetail(a.id);
+                    } catch (err: any) {
+                      setNotice(err?.message || 'Could not set portrait');
+                    }
+                  }}
+                  style={{
+                    padding: 4,
+                    flexDirection: 'column',
+                    borderColor: pc.pinned ? 'var(--accent-primary)' : (a.cover_asset_rel === pc.asset_rel ? 'var(--accent-primary)' : 'var(--border-subtle)'),
+                    borderWidth: pc.pinned || a.cover_asset_rel === pc.asset_rel ? 2 : 1,
+                  }}
+                >
+                  <img
+                    src={assetUrl(profile, pc.asset_rel)}
+                    alt={pc.source_kind}
+                    decoding="async"
+                    style={{ width: 82, height: 82, objectFit: 'cover', borderRadius: 4 }}
+                  />
+                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                    {pc.pinned ? 'Pinned anchor' : (pc.source === 'thumbnail' ? 'Thumbnail' : 'Scan crop')}
+                  </span>
+                </button>
+                {pc.observation_id ? (
+                  <button
+                    data-testid={`pin-anchor-${pc.observation_id}`}
+                    onClick={async () => {
+                      try {
+                        if (pc.pinned && pc.anchor_id) {
+                          await apiRequest(`/api/actresses/${a.id}/anchors/${pc.anchor_id}`, { method: 'DELETE' });
+                        } else {
+                          await apiRequest(`/api/actresses/${a.id}/anchors`, {
+                            method: 'POST',
+                            body: JSON.stringify({ observation_id: pc.observation_id }),
+                          });
+                        }
+                        invalidateProfileCache(profile);
+                        await loadDetail(a.id);
+                      } catch (err: any) {
+                        setNotice(err?.message || 'Could not update pinned anchor');
+                      }
+                    }}
+                  >
+                    {pc.pinned ? 'Unpin' : 'Pin anchor'}
+                  </button>
+                ) : null}
+              </div>
             ))}
           </div>
         </div>
@@ -731,10 +759,89 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           >
             <Sparkles size={14} /> Auto-group saved faces
           </button>
+          <button
+            data-testid="review-suggested-merges"
+            onClick={async () => {
+              try {
+                const res = await apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges');
+                setSuggested(res.items || []);
+                setReviewIndex(0);
+                setReviewOpen(true);
+              } catch (err: any) {
+                setNotice(err?.message || 'Could not load suggested merges');
+              }
+            }}
+          >
+            Review suggested merges{suggested.length ? ` (${suggested.length})` : ''}
+          </button>
         </div>
       </div>
 
       {notice && <div className="panel panel-notice">{notice}</div>}
+
+      {reviewOpen && (
+        <div className="panel" data-testid="suggested-merge-review">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h2 style={{ margin: 0 }}>Review suggested merges</h2>
+            <button className="btn-quiet" onClick={() => setReviewOpen(false)} aria-label="Close review"><X size={16} /></button>
+          </div>
+          {suggested.length === 0 ? (
+            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>No borderline pairs are waiting. Run Auto-group saved faces to refresh suggestions.</p>
+          ) : (
+            (() => {
+              const pair = suggested[Math.min(reviewIndex, suggested.length - 1)];
+              const resolve = async (action: 'same_person' | 'different' | 'skip') => {
+                try {
+                  await apiRequest(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
+                    method: 'POST',
+                    body: JSON.stringify({ action }),
+                  });
+                  const next = suggested.filter((item) => item.id !== pair.id);
+                  setSuggested(next);
+                  setReviewIndex((idx) => Math.min(idx, Math.max(0, next.length - 1)));
+                  invalidateProfileCache(profile);
+                } catch (err: any) {
+                  setNotice(err?.message || 'Could not resolve suggestion');
+                }
+              };
+              return (
+                <div
+                  tabIndex={0}
+                  data-testid="suggested-merge-card"
+                  onKeyDown={(e) => {
+                    if (e.key === 's' || e.key === 'S' || e.key === 'ArrowRight') { e.preventDefault(); void resolve('same_person'); }
+                    if (e.key === 'd' || e.key === 'D' || e.key === 'ArrowLeft') { e.preventDefault(); void resolve('different'); }
+                    if (e.key === 'k' || e.key === 'K' || e.key === ' ') { e.preventDefault(); void resolve('skip'); }
+                    if (e.key === 'Escape') setReviewOpen(false);
+                  }}
+                >
+                  <div style={{ color: 'var(--text-secondary)', fontSize: 12.5, marginBottom: 8 }}>
+                    {reviewIndex + 1} of {suggested.length} · score {pair.score.toFixed(3)} · {pair.reason}
+                  </div>
+                  <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <div>
+                      {pair.crop_a ? <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8 }} /> : <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>}
+                      <div><strong>{pair.name_a}</strong></div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{pair.videos_a} videos</div>
+                    </div>
+                    <div>
+                      {pair.crop_b ? <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8 }} /> : <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>}
+                      <div><strong>{pair.name_b}</strong></div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{pair.videos_b} videos</div>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                    <button className="btn-primary" onClick={() => resolve('same_person')}>Same person</button>
+                    <button onClick={() => resolve('different')}>Different</button>
+                    <button onClick={() => resolve('skip')}>Skip</button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>Keys: S same person, D different, Space skip.</div>
+                </div>
+              );
+            })()
+          )}
+        </div>
+      )}
 
       {/* Filter & Merge Bar */}
       <div className="panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, padding: '10px 14px' }}>

@@ -35,7 +35,7 @@ Catalogue searches treat `_` and `%` literally, match Unicode names and aliases,
 | --- | --- | --- |
 | Windows desktop | [Tauri v2 and Rust](src-tauri/src/) | Starts and supervises the local worker, handles native windows and tray mode |
 | Catalogue interface | [React and TypeScript](frontend/src/) | Search, filters, saved collections, AI controls, background job status |
-| Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 12, media scanning, model inference, LAN API and streaming |
+| Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 13, media scanning, model inference, LAN API and streaming |
 | Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1007, TLS pinning, encrypted local cache, Direct Play and HLS |
 
 ## Development

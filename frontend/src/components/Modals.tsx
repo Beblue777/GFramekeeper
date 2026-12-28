@@ -280,6 +280,7 @@ export const LegacyMigrationModal: React.FC<{
 export interface DeleteTarget {
   kind: 'video' | 'folder';
   videoId?: number;
+  videoIds?: number[];
   sourceId?: number;
   title: string;
   pcPath: string;
@@ -315,15 +316,20 @@ export const DeleteConfirmModal: React.FC<{
     setError('');
     try {
       if (target.kind === 'video') {
-        await apiRequest('/api/files/delete-video', {
-          method: 'POST',
-          body: JSON.stringify({
-            video_id: target.videoId,
-            delete_original_file: deleteFiles,
-            permanent,
-            confirmed: confirmed || !needsCheck,
-          }),
-        });
+        const ids = (target.videoIds && target.videoIds.length > 0)
+          ? target.videoIds
+          : (target.videoId != null ? [target.videoId] : []);
+        for (const videoId of ids) {
+          await apiRequest('/api/files/delete-video', {
+            method: 'POST',
+            body: JSON.stringify({
+              video_id: videoId,
+              delete_original_file: deleteFiles,
+              permanent,
+              confirmed: confirmed || !needsCheck,
+            }),
+          });
+        }
       } else {
         await apiRequest('/api/files/delete-folder', {
           method: 'POST',
@@ -350,7 +356,7 @@ export const DeleteConfirmModal: React.FC<{
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--danger-700)' }}>
-            <AlertTriangle size={20} /> {target.kind === 'video' ? 'Delete video' : 'Delete folder'}
+            <AlertTriangle size={20} /> {target.kind === 'video' ? ((target.videoIds && target.videoIds.length > 1) ? `Delete ${target.videoIds.length} videos` : 'Delete video') : 'Delete folder'}
           </h2>
           <button className="btn-quiet" onClick={onClose} disabled={busy}><X size={16} /></button>
         </div>
