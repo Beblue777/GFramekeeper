@@ -404,11 +404,21 @@ class HLSStreamCache:
         src_audio_codec: str = "",
         src_ext: str = "",
         quality: str = "auto",
+        force_hls: bool = False,
     ) -> dict[str, Any]:
-        """Select optimal (codec, container, direct_play) honoring client HW decode & PC encoders."""
+        """Select optimal (codec, container, direct_play) honoring client HW decode & PC encoders.
+
+        `force_hls` is the PC WebView2 path: always H.264 HLS and never Direct Play.
+        WebView2 often cannot decode HEVC/AV1, and a failed direct play cannot report
+        watch progress. iOS callers leave this false so Direct Play and HEVC/AV1 stay available.
+        """
         req_c = (requested_codec or "auto").strip().lower()
         req_cont = (requested_container or "auto").strip().lower()
         enc = self.probe_encoders()
+
+        if force_hls:
+            container = "ts" if req_cont == "ts" else "fmp4"
+            return {"codec": "h264", "container": container, "direct_play": False, "hw_encoders": enc}
 
         # Backward compatibility: legacy callers omitting supported_codecs & asking for auto/auto get H.264 MPEG-TS
         if supported_codecs is None and req_c == "auto" and req_cont == "auto":

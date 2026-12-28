@@ -29,6 +29,7 @@ import { CatalogueStatus, type PageState } from './components/CatalogueStatus';
 import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
+import { WatchProgressBar } from './components/WatchProgressBar';
 import { ActressesView } from './components/ActressesView';
 import { AISettingsView } from './components/AISettingsView';
 import { DuplicatesView } from './components/DuplicatesView';
@@ -55,6 +56,7 @@ const DEFAULT_FILTERS: CatalogueFilterState = {
   sort_by: 'recent',
   sort_dir: 'desc',
   group_by_actress: false,
+  continue_watching: false,
 };
 
 interface NavSnapshot {
@@ -402,10 +404,13 @@ export const App: React.FC = () => {
     const params = new URLSearchParams({
       page: String(targetPage),
       page_size: String(videoPageSize),
-      sort_by: filters.sort_by,
+      sort_by: filters.continue_watching ? 'continue_watching' : filters.sort_by,
       sort_dir: filters.sort_dir,
       group_by_actress: filters.group_by_actress ? 'true' : 'false',
     });
+    if (filters.continue_watching || filters.sort_by === 'continue_watching') {
+      params.set('continue_watching', 'true');
+    }
     if (!includeFacets) params.set('include_facets', 'false');
     if (debouncedQ.trim()) params.set('q', debouncedQ.trim());
     if (filters.source_id !== null) params.set('source_id', String(filters.source_id));
@@ -425,6 +430,7 @@ export const App: React.FC = () => {
     filters.sort_by,
     filters.sort_dir,
     filters.group_by_actress,
+    filters.continue_watching,
     filters.source_id,
     filters.keyword,
     filters.ext,
@@ -444,7 +450,7 @@ export const App: React.FC = () => {
     videoAbortRef.current = ac;
     const seq = ++videoSeqRef.current;
 
-    const facetKey = JSON.stringify([profile, epoch, refreshToken, debouncedQ, filters.source_id, filters.keyword, filters.ext, filters.duration_min, filters.duration_max, filters.resolution, filters.actress_id, filters.uncredited, filters.watched, filters.rating]);
+    const facetKey = JSON.stringify([profile, epoch, refreshToken, debouncedQ, filters.source_id, filters.keyword, filters.ext, filters.duration_min, filters.duration_max, filters.resolution, filters.actress_id, filters.uncredited, filters.watched, filters.rating, filters.continue_watching]);
     const includeFacets = videoPage === 1 || !facetsPopulatedRef.current || lastFacetKeyRef.current !== facetKey;
     const reqPath = buildVideosPath(videoPage, includeFacets);
     const cached = getCachedPage<VideoPage>(profile, epoch, reqPath);
@@ -771,6 +777,20 @@ export const App: React.FC = () => {
   }
   if (filters.watched) activeFilterChips.push({ key: 'watch', label: filters.watched === 'watched' ? 'Watched only' : 'Unwatched only', clear: () => updateFilter('watched', '') });
   if (filters.rating) activeFilterChips.push({ key: 'rate', label: `Rating: ${filters.rating}`, clear: () => updateFilter('rating', '') });
+  if (filters.continue_watching) {
+    activeFilterChips.push({
+      key: 'continue',
+      label: 'Continue Watching',
+      clear: () => {
+        setFilters((prev) => ({
+          ...prev,
+          continue_watching: false,
+          sort_by: prev.sort_by === 'continue_watching' ? 'recent' : prev.sort_by,
+        }));
+        setVideoPage(1);
+      },
+    });
+  }
   if (filters.duration_min || filters.duration_max) {
     activeFilterChips.push({
       key: 'dur',
@@ -1046,9 +1066,36 @@ export const App: React.FC = () => {
                 <SlidersHorizontal size={14} /> Filters
               </button>
 
+              <button
+                className={filters.continue_watching ? 'btn-primary' : ''}
+                data-testid="continue-watching-toggle"
+                title="In-progress videos, most recently played first"
+                onClick={() => {
+                  setFilters((prev) => {
+                    const next = !prev.continue_watching;
+                    return {
+                      ...prev,
+                      continue_watching: next,
+                      sort_by: next ? 'continue_watching' : (prev.sort_by === 'continue_watching' ? 'recent' : prev.sort_by),
+                    };
+                  });
+                  setVideoPage(1);
+                }}
+              >
+                <Play size={14} /> Continue Watching
+              </button>
+
               <select
-                value={filters.sort_by}
-                onChange={(e) => updateFilter('sort_by', e.target.value)}
+                value={filters.continue_watching ? 'continue_watching' : filters.sort_by}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === 'continue_watching') {
+                    setFilters((prev) => ({ ...prev, continue_watching: true, sort_by: 'continue_watching' }));
+                  } else {
+                    setFilters((prev) => ({ ...prev, continue_watching: false, sort_by: value }));
+                  }
+                  setVideoPage(1);
+                }}
                 aria-label="Sort by"
               >
                 <option value="recent">Sort: Recent</option>
@@ -1058,6 +1105,7 @@ export const App: React.FC = () => {
                 <option value="rating">Sort: Rating</option>
                 <option value="watched_first">Sort: Watched first</option>
                 <option value="unwatched_first">Sort: Unwatched first</option>
+                <option value="continue_watching">Sort: Continue watching</option>
               </select>
 
               <button
@@ -1243,11 +1291,22 @@ export const App: React.FC = () => {
               )}
               {!showVideos ? null : videos.length === 0 ? (
                 <div className="panel" style={{ textAlign: 'center', padding: 44 }}>
-                  <h2 style={{ marginBottom: 8 }}>No videos match right now</h2>
-                  <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-                    Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>, or adjust your search and filters.
-                  </p>
-                  <button className="btn-primary" onClick={() => setTab('folders')}>Open Folders</button>
+                  {filters.continue_watching ? (
+                    <>
+                      <h2 style={{ marginBottom: 8 }}>Nothing to continue</h2>
+                      <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+                        Play a video in GFramekeep. Anything you leave in progress shows up here, newest first.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <h2 style={{ marginBottom: 8 }}>No videos match right now</h2>
+                      <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+                        Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>, or adjust your search and filters.
+                      </p>
+                      <button className="btn-primary" onClick={() => setTab('folders')}>Open Folders</button>
+                    </>
+                  )}
                 </div>
               ) : (
                 groupedSections.map((section, idx) => (
@@ -1305,6 +1364,7 @@ export const App: React.FC = () => {
                                 {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
                               </span>
                             </button>
+                            <WatchProgressBar video={v} />
                           </div>
 
                           <div className="video-card-body">

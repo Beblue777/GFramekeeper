@@ -280,6 +280,15 @@ struct CompanionActressDetailView: View {
                                 .font(.caption)
 
                                 Button {
+                                    Task { await refreshThumbnails() }
+                                } label: {
+                                    Label("Refresh Thumbnails", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(GFramekeepTheme.accent)
+                                .font(.caption)
+
+                                Button {
                                     Task { await patchActress(["is_favorite": !act.is_favorite]) }
                                 } label: {
                                     Label(
@@ -440,6 +449,11 @@ struct CompanionActressDetailView: View {
                                                 )
                                             }
                                             .frame(width: 96, height: 56)
+                                            .overlay(alignment: .bottom) {
+                                                if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
+                                                    WatchProgressBar(fraction: fraction)
+                                                }
+                                            }
                                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                                             VStack(alignment: .leading, spacing: 3) {
@@ -543,6 +557,25 @@ struct CompanionActressDetailView: View {
             )
             self.detail = res
         } catch {
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func refreshThumbnails() async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["actress_id": actressId, "blocking": false])
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/thumbnails/refresh",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            statusMessage = "Refreshing thumbnails. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed."
+        } catch {
+            statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
     }

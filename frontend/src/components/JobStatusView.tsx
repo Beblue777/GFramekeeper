@@ -22,6 +22,7 @@ const JOB_TITLES: Record<string, string> = {
   ai_catalogue_analysis: 'AI Catalogue Analysis',
   bulk_sheets: 'Bulk Screenshot Sheets',
   bulk_stills: 'Bulk Stills / Covers',
+  thumbnail_refresh: 'Refresh Thumbnails',
   duplicate_index: 'Duplicate Indexing',
   check_model_updates: 'Check Model Updates',
 };
@@ -133,6 +134,8 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         {s.sidecars_added !== undefined && s.sidecars_added > 0 && <span className="badge">Sidecars +{s.sidecars_added}</span>}
         {s.sidecars_updated !== undefined && s.sidecars_updated > 0 && <span className="badge">Sidecars updated: {s.sidecars_updated}</span>}
         {s.generated !== undefined && <span className="badge badge-green">Generated: {s.generated}</span>}
+        {s.refreshed !== undefined && <span className="badge badge-green">Refreshed: {s.refreshed}</span>}
+        {s.skipped_locked !== undefined && <span className="badge">Locked, kept: {s.skipped_locked}</span>}
         {s.excluded_short !== undefined && <span className="badge">&lt;120s excluded: {s.excluded_short}</span>}
         {s.unreadable !== undefined && s.unreadable > 0 && <span className="badge badge-warn">Unreadable: {s.unreadable}</span>}
         {s.sources_offline !== undefined && s.sources_offline > 0 && <span className="badge badge-warn">Offline sources: {s.sources_offline}</span>}

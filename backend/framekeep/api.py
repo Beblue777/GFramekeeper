@@ -82,6 +82,7 @@ from .thumbnails import (
     generate_ai_cover_for_video,
     generate_still_from_frame,
     generate_thumbnails_for_video,
+    refresh_thumbnails_batch,
     sync_video_sidecars,
 )
 from .vision_ai import LocalAIAnalyzer, MultiModelVisionReviewer
@@ -308,6 +309,13 @@ class StreamUrlReq(BaseModel):
     supported_codecs: Optional[list[str]] = None
     container: str = "auto"  # auto | fmp4 | ts
     for_share: bool = False
+    force_hls: bool = False  # PC WebView2: H.264 HLS, no Direct Play
+
+
+class ThumbnailRefreshReq(BaseModel):
+    source_id: Optional[int] = None
+    actress_id: Optional[int] = None
+    blocking: bool = False
 
 
 # ---- Core Runtime Container ----
@@ -1220,7 +1228,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         uncredited: bool = False,
         watched: Optional[str] = None,     # "watched" | "unwatched"
         rating: Optional[str] = None,      # Best | Pretty Good | Decent | Kinda Bad | unrated
-        sort_by: str = "recent",           # recent | name | duration | actress | rating | watched_first | unwatched_first
+        continue_watching: bool = False,   # in-progress videos, newest playback first
+        sort_by: str = "recent",           # recent | name | duration | actress | rating | watched_first | unwatched_first | continue_watching
         sort_dir: str = "desc",            # asc | desc
         group_by_actress: bool = False,
         include_facets: bool = True,
@@ -1238,7 +1247,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         with db.read() as conn:
             sync_epoch, latest_rev = db.get_sync_cursor(conn)
             q_sig = hashlib.blake2b(
-                f"{q}|{source_id}|{keyword}|{ext}|{duration_min}|{duration_max}|{resolution}|{actress_id}|{uncredited}|{watched}|{rating}|{sort_by}|{sort_dir}|{group_by_actress}|{include_facets}|{page}|{page_size}".encode("utf-8"),
+                f"{q}|{source_id}|{keyword}|{ext}|{duration_min}|{duration_max}|{resolution}|{actress_id}|{uncredited}|{watched}|{rating}|{continue_watching}|{sort_by}|{sort_dir}|{group_by_actress}|{include_facets}|{page}|{page_size}".encode("utf-8"),
                 digest_size=8,
             ).hexdigest()
             etag = f'W/"{ctx.profile}:{sync_epoch}:{latest_rev}:{q_sig}"'
@@ -1297,6 +1306,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 elif rating in VALID_RATINGS:
                     where.append("v.rating = ?")
                     params.append(rating)
+            # Positions under 5s and near-end plays are stored as 0 by PUT /playback.
+            in_progress_view = bool(continue_watching) or sort_by == "continue_watching"
+            if in_progress_view:
+                where.append("COALESCE(v.playback_position_sec, 0) >= 5")
 
             direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
             rating_rank_sql = (
@@ -1312,8 +1325,12 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "rating": f"{rating_rank_sql} {direction}, v.added_at DESC",
                 "watched_first": "v.watched DESC, v.added_at DESC",
                 "unwatched_first": "v.watched ASC, v.added_at DESC",
+                "continue_watching": f"COALESCE(v.playback_updated_at, 0) {direction}, v.id {direction}",
             }
-            order_sql = sort_map.get(sort_by, sort_map["recent"])
+            if in_progress_view:
+                order_sql = f"COALESCE(v.playback_updated_at, 0) {direction}, v.id {direction}"
+            else:
+                order_sql = sort_map.get(sort_by, sort_map["recent"])
             if group_by_actress:
                 order_sql = f"CASE WHEN v.primary_actress_id IS NULL THEN 1 ELSE 0 END ASC, {actress_label_sql} COLLATE NOCASE ASC, {order_sql}"
 
@@ -1997,6 +2014,77 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             return {"total": len(rows), "generated": generated, "failed": failed}
 
         return {"job": rt.jobs.submit(profile=ctx.profile, job_type="bulk_sheets", db=db, blocking=req.blocking, fn=_work)}
+
+    @app.post("/api/thumbnails/refresh")
+    def refresh_thumbnails(
+        req: ThumbnailRefreshReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        """Regenerate face thumbnails for one folder or one actress group.
+
+        Locked main thumbnails are never unlocked or replaced. The job summary reports
+        refreshed, skipped_locked, and failed counts.
+        """
+        if req.source_id is None and req.actress_id is None:
+            raise HTTPException(status_code=400, detail="Choose a folder or an actress to refresh thumbnails.")
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
+        with db.read() as conn:
+            if req.source_id is not None:
+                src = conn.execute("SELECT id, name FROM sources WHERE id = ?", (req.source_id,)).fetchone()
+                if not src:
+                    raise HTTPException(status_code=404, detail="Folder not found")
+            if req.actress_id is not None:
+                act = conn.execute("SELECT id, name FROM actresses WHERE id = ?", (req.actress_id,)).fetchone()
+                if not act:
+                    raise HTTPException(status_code=404, detail="Actress not found")
+            clauses = ["probe_status = 'ok'", "is_missing = 0"]
+            params: list[Any] = []
+            if req.source_id is not None:
+                clauses.append("source_id = ?")
+                params.append(int(req.source_id))
+            if req.actress_id is not None:
+                clauses.append("primary_actress_id = ?")
+                params.append(int(req.actress_id))
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM videos WHERE {' AND '.join(clauses)} ORDER BY id",
+                    params,
+                ).fetchall()
+            ]
+
+        def _work(cb: Any, cancel: Any) -> dict[str, Any]:
+            summary = refresh_thumbnails_batch(
+                db=db,
+                config_store=rt.config_store,
+                face_engine=rt.face_engine,
+                profile=ctx.profile,
+                preview_key=pkey,
+                video_rows=rows,
+                progress_cb=cb,
+                cancel_check=cancel,
+            )
+            summary["source_id"] = req.source_id
+            summary["actress_id"] = req.actress_id
+            return summary
+
+        try:
+            job = rt.jobs.submit(
+                profile=ctx.profile,
+                job_type="thumbnail_refresh",
+                db=db,
+                blocking=req.blocking,
+                exclusive_group="thumbnail_refresh",
+                fn=_work,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return {"job": job}
 
     # ---- Profile-Isolated Image & Asset Serving (Encrypted in-memory decrypt for Super User) ----
 
@@ -3809,6 +3897,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             src_audio_codec=str(row["audio_codec"] or ""),
             src_ext=str(row["ext"] or ""),
             quality=quality,
+            force_hls=bool(req.force_hls),
         )
         eff_codec = neg["codec"]
         eff_container = neg["container"]
@@ -3885,6 +3974,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             "quality": quality,
             "codec": eff_codec,
             "container": eff_container,
+            "direct_play": direct_play,
+            "force_hls": bool(req.force_hls),
             "direct_play_url": direct_url,
             "hw_encoders": neg["hw_encoders"],
             "available_qualities": avail_quals,

@@ -775,6 +775,9 @@ final class CompanionSyncStore: ObservableObject {
             }
             if f.watched == "watched", !v.watched { return false }
             if f.watched == "unwatched", v.watched { return false }
+            if f.continueWatching || f.sortBy == "continue_watching" {
+                if resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) == nil { return false }
+            }
             if !f.rating.isEmpty {
                 if f.rating.lowercased() == "unrated" {
                     if v.rating != nil { return false }
@@ -801,7 +804,8 @@ final class CompanionSyncStore: ObservableObject {
                 let lb = actSortLabel(b)
                 if la != lb { return la < lb }
             }
-            switch f.sortBy {
+            let sortKey = (f.continueWatching || f.sortBy == "continue_watching") ? "continue_watching" : f.sortBy
+            switch sortKey {
             case "name":
                 let cmp = a.title.localizedCaseInsensitiveCompare(b.title)
                 if cmp != .orderedSame { return asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending) }
@@ -827,6 +831,11 @@ final class CompanionSyncStore: ObservableObject {
             case "unwatched_first":
                 if a.watched != b.watched { return !a.watched && b.watched }
                 return (a.added_at ?? 0) > (b.added_at ?? 0)
+            case "continue_watching":
+                let ua = a.playback_updated_at ?? 0
+                let ub = b.playback_updated_at ?? 0
+                if ua != ub { return asc ? (ua < ub) : (ua > ub) }
+                return asc ? (a.id < b.id) : (a.id > b.id)
             default: // "recent"
                 let aa = a.added_at ?? Double(a.id)
                 let ab = b.added_at ?? Double(b.id)
