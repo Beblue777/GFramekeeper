@@ -3854,6 +3854,16 @@ struct CompanionJobsView: View {
                         if let analyzed = sum["analyzed"]?.intValue { summaryChip("Analyzed: \(analyzed)") }
                         if let aiAnalyzed = sum["ai_analyzed"]?.intValue { summaryChip("AI analyzed: \(aiAnalyzed)") }
                         if sum["ai_failed"] == nil, let failed = sum["failed"]?.intValue, failed > 0 { summaryChip("Failed: \(failed)") }
+                        if case let .array(failures)? = sum["failures"], !failures.isEmpty {
+                            let labels = failures.prefix(4).compactMap { item -> String? in
+                                guard case let .object(row) = item else { return nil }
+                                let vid = row["video_id"]?.intValue
+                                let err = row["error"]?.stringValue
+                                if let vid { return err?.isEmpty == false ? "#\(vid) \(err!)" : "#\(vid)" }
+                                return err
+                            }
+                            if !labels.isEmpty { summaryChip("Failed videos: \(labels.joined(separator: "; "))") }
+                        }
                         if let aiFailed = sum["ai_failed"]?.intValue, aiFailed > 0 { summaryChip("AI failed: \(aiFailed)") }
                         if let skipped = sum["videos_skipped"]?.intValue, skipped > 0 { summaryChip("Skipped: \(skipped)") }
                         if case let .array(errors)? = sum["errors"], !errors.isEmpty { summaryChip("Analysis errors: \(errors.count)") }

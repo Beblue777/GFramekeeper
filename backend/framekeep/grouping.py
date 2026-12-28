@@ -290,6 +290,27 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
     return written
 
 
+def cleanup_orphaned_borderline_suggestions(conn: Any) -> int:
+    """Drop pending review rows whose actress records are already gone.
+
+    Closed Same / Different / Skip rows stay so a later Auto Grouping pass cannot
+    reopen a decision after one actress id disappears.
+    """
+    if not _table_exists(conn, "borderline_suggestions"):
+        return 0
+    cur = conn.execute(
+        """
+        DELETE FROM borderline_suggestions
+        WHERE status = 'pending'
+          AND (
+            actress_a NOT IN (SELECT id FROM actresses)
+            OR actress_b NOT IN (SELECT id FROM actresses)
+          )
+        """
+    )
+    return int(cur.rowcount or 0)
+
+
 def remap_borderline_after_merges(conn: Any, merges: list[tuple[int, int, float]], committed: set[int]) -> None:
     """Point pending suggestions at surviving groups and drop pairs that already merged."""
     if not committed or not _table_exists(conn, "borderline_suggestions"):
@@ -400,11 +421,12 @@ def resolve_borderline_suggestion(conn: Any, suggestion_id: int, action: str) ->
         winner, absorbed = b, a
     else:
         winner, absorbed = (a, b) if a < b else (b, a)
-    merged = merge_actress_records(conn, winner, absorbed, is_manual=True)
+    # Close the review row before the merge remaps remaining pending pairs.
     conn.execute(
         "UPDATE borderline_suggestions SET status = 'same', resolved_at = ? WHERE id = ?",
         (now, suggestion_id),
     )
+    merged = merge_actress_records(conn, winner, absorbed, is_manual=True)
     result["status"] = "same"
     result["merge"] = merged
     return result
@@ -444,9 +466,6 @@ def pin_anchor_face(
 ) -> dict[str, Any]:
     if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (actress_id,)).fetchone():
         raise KeyError("Actress not found")
-    count = int(conn.execute("SELECT COUNT(*) FROM actress_anchor_faces WHERE actress_id = ?", (actress_id,)).fetchone()[0])
-    if count >= MAX_PINNED_ANCHORS:
-        raise ValueError(f"An actress can pin at most {MAX_PINNED_ANCHORS} anchor faces")
     obs = None
     if observation_id is not None:
         obs = conn.execute(
@@ -465,6 +484,22 @@ def pin_anchor_face(
         ).fetchone()
     if not obs or int(obs["actress_id"] or 0) != actress_id:
         raise KeyError("Face crop not found on this actress")
+    existing = conn.execute(
+        "SELECT * FROM actress_anchor_faces WHERE actress_id = ? AND observation_id = ?",
+        (actress_id, int(obs["id"])),
+    ).fetchone()
+    if existing:
+        return {
+            "id": int(existing["id"]),
+            "actress_id": actress_id,
+            "observation_id": int(obs["id"]),
+            "crop_asset_rel": existing["crop_asset_rel"],
+            "pose_hint": existing["pose_hint"],
+            "pinned_count": int(conn.execute("SELECT COUNT(*) FROM actress_anchor_faces WHERE actress_id = ?", (actress_id,)).fetchone()[0]),
+        }
+    count = int(conn.execute("SELECT COUNT(*) FROM actress_anchor_faces WHERE actress_id = ?", (actress_id,)).fetchone()[0])
+    if count >= MAX_PINNED_ANCHORS:
+        raise ValueError(f"An actress can pin at most {MAX_PINNED_ANCHORS} anchor faces")
     yaw = float(obs["pose_yaw"] or 0.0)
     pose_hint = "profile" if abs(yaw) >= 0.35 else "frontal"
     conn.execute(
@@ -4107,6 +4142,7 @@ def scan_video_faces(
                 conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (old_aid,))
                 conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (old_aid, old_aid))
                 conn.execute("DELETE FROM actresses WHERE id = ?", (old_aid,))
+                cleanup_orphaned_borderline_suggestions(conn)
 
             new_sheet_set = set(staged_written_rels)
             safe_prune_crops = _batch_filter_unreferenced_crops(conn, set(old_sheet_crop_rels) - new_sheet_set)
@@ -4479,6 +4515,7 @@ def scan_video_faces(
                 conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (old_aid,))
                 conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (old_aid, old_aid))
                 conn.execute("DELETE FROM actresses WHERE id = ?", (old_aid,))
+                cleanup_orphaned_borderline_suggestions(conn)
 
         # Prune superseded crop files and unused pre-encoded cover files in batched IN queries
         new_crop_set = (set(pre_cover_rels.values()) - set(unused_pre_covers)) | set(pre_obs_rels)
@@ -4901,11 +4938,11 @@ def merge_actress_records(
             for row in extra[MAX_PINNED_ANCHORS:]:
                 conn.execute("DELETE FROM actress_anchor_faces WHERE id = ?", (int(row["id"]),))
     if _table_exists(conn, "borderline_suggestions"):
-        conn.execute(
-            "DELETE FROM borderline_suggestions WHERE (actress_a = ? AND actress_b = ?) OR (actress_a = ? AND actress_b = ?)",
-            (*_canon_pair(winner_id, absorbed_id), absorbed_id, winner_id),
-        )
+        # Keep a closed Same/Different/Skip row for the merged pair, and point every
+        # other pending suggestion at the surviving winner.
+        remap_borderline_after_merges(conn, [(winner_id, absorbed_id, 0.0)], {absorbed_id})
     conn.execute("DELETE FROM actresses WHERE id = ?", (absorbed_id,))
+    cleanup_orphaned_borderline_suggestions(conn)
     return {"winner_id": winner_id, "absorbed_id": absorbed_id, "merged": True}
 
 
@@ -4936,6 +4973,7 @@ def _prune_noise_and_orphan_actresses(conn: Any) -> int:
         conn.execute("DELETE FROM video_actress_appearances WHERE actress_id = ?", (aid,))
         conn.execute("DELETE FROM actress_exclusions WHERE actress_a = ? OR actress_b = ?", (aid, aid))
         conn.execute("DELETE FROM actresses WHERE id = ?", (aid,))
+        cleanup_orphaned_borderline_suggestions(conn)
         pruned += 1
     return pruned
 

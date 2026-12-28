@@ -203,6 +203,18 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   }, [profile, epoch]);
 
   useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges')
+      .then((res) => {
+        if (!cancelled) setSuggested(res.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSuggested([]);
+      });
+    return () => { cancelled = true; };
+  }, [profile, epoch, refreshToken, galleryRefresh]);
+
+  useEffect(() => {
     setDetail((prev) => (prev && prev.actress?.id === selectedActressId ? prev : null));
     setDetailError('');
   }, [selectedActressId, profile, epoch]);
@@ -670,19 +682,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           {detail.videos.map((v) => (
             <article key={v.id} className="video-card">
               <div className="video-card-media">
-                <button
-                  className="video-card-thumb-btn"
-                  onClick={() => onOpenVideo(v.id)}
-                  title={`Open details: ${v.title}`}
-                >
-                  {v.thumbnail_rel ? (
-                    <img src={assetUrl(profile, v.thumbnail_rel, v.updated_at)} alt={v.title} loading="lazy" decoding="async" />
-                  ) : (
-                    <div className="media-placeholder"><Film size={22} /><span>Thumbnail</span></div>
-                  )}
-                  <span className="media-chip">{formatDuration(v.duration)}</span>
-                  {v.watched && <span className="media-chip-left">Watched</span>}
-                </button>
+                <div className="video-card-thumb-wrap">
+                  <button
+                    className="video-card-thumb-btn"
+                    onClick={() => onOpenVideo(v.id)}
+                    title={`Open details: ${v.title}`}
+                  >
+                    {v.thumbnail_rel ? (
+                      <img src={assetUrl(profile, v.thumbnail_rel, v.updated_at)} alt={v.title} loading="lazy" decoding="async" />
+                    ) : (
+                      <div className="media-placeholder"><Film size={22} /><span>Thumbnail</span></div>
+                    )}
+                    <span className="media-chip">{formatDuration(v.duration)}</span>
+                    {v.watched && <span className="media-chip-watched">Watched</span>}
+                  </button>
+                  <WatchProgressBar video={v} />
+                </div>
                 <button
                   className="video-card-still-btn"
                   onClick={() => {
@@ -713,7 +728,6 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
                   </span>
                 </button>
-                <WatchProgressBar video={v} />
               </div>
               <div className="video-card-body" onClick={() => onOpenVideo(v.id)} style={{ cursor: 'pointer' }}>
                 <div className="video-card-title">{v.title}</div>
@@ -800,6 +814,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   setSuggested(next);
                   setReviewIndex((idx) => Math.min(idx, Math.max(0, next.length - 1)));
                   invalidateProfileCache(profile);
+                  if (action === 'same_person') refreshGallery();
                 } catch (err: any) {
                   setNotice(err?.message || 'Could not resolve suggestion');
                 }
@@ -809,8 +824,8 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   tabIndex={0}
                   data-testid="suggested-merge-card"
                   onKeyDown={(e) => {
-                    if (e.key === 's' || e.key === 'S' || e.key === 'ArrowRight') { e.preventDefault(); void resolve('same_person'); }
-                    if (e.key === 'd' || e.key === 'D' || e.key === 'ArrowLeft') { e.preventDefault(); void resolve('different'); }
+                    if (e.key === 's' || e.key === 'S') { e.preventDefault(); void resolve('same_person'); }
+                    if (e.key === 'd' || e.key === 'D') { e.preventDefault(); void resolve('different'); }
                     if (e.key === 'k' || e.key === 'K' || e.key === ' ') { e.preventDefault(); void resolve('skip'); }
                     if (e.key === 'Escape') setReviewOpen(false);
                   }}

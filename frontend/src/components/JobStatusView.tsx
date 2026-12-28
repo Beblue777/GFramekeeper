@@ -144,6 +144,14 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         {s.analyzed !== undefined && <span className="badge badge-green">Analyzed: {s.analyzed}</span>}
         {s.ai_analyzed !== undefined && <span className="badge badge-green">AI analyzed: {s.ai_analyzed}</span>}
         {s.failed !== undefined && s.failed > 0 && s.ai_failed === undefined && <span className="badge badge-danger">Failed: {s.failed}</span>}
+        {Array.isArray(s.failures) && s.failures.length > 0 && (
+          <span className="badge badge-danger" data-testid="job-thumbnail-failures">
+            Failed videos: {s.failures.slice(0, 6).map((item: { video_id?: number; error?: string }) => (
+              item.video_id != null ? `#${item.video_id}${item.error ? ` ${item.error}` : ''}` : (item.error || 'unknown')
+            )).join('; ')}
+            {s.failures.length > 6 ? ` (+${s.failures.length - 6} more)` : ''}
+          </span>
+        )}
         {s.ai_failed !== undefined && s.ai_failed > 0 && <span className="badge badge-danger">AI failed: {s.ai_failed}</span>}
         {s.relinked !== undefined && s.relinked > 0 && <span className="badge badge-green">Relinked: {s.relinked}</span>}
         {Array.isArray(s.errors) && s.errors.length > 0 && (

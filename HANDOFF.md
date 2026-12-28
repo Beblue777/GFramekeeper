@@ -4,6 +4,18 @@ Updated 28 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Audit fixes for review queue, HLS fallback, and catalogue UX
+
+**Completed** — Manual merges now remap remaining pending review pairs onto the surviving actress, Same person keeps a durable `status='same'` row, and pending suggestions for deleted actresses are pruned. PC playback keeps the live position when direct play falls back to HLS, and a fatal HLS error tears down the player immediately. Videos multi-select clears on filter, batch, and profile changes. Catalogue shortcuts pause while the quick-view drawer is open. Review Queue arrow keys no longer resolve a pair. Hover actions sit in the card body so thumbnail scrub stays usable, Continue Watching bars stay on the thumbnail, the review badge loads on Actresses open, and Job Status lists thumbnail-refresh failures. Version pins stay 1.0.7 / companion build 1007 / schema 13. No installer, patch, or Xcode package was built.
+
+Touched: `backend/framekeep/grouping.py`, `backend/tests/test_v109_grouping_review_and_catalogue_ux.py`, `scripts/eval_grouping_golden.py`, `frontend/src/App.tsx`, `frontend/src/playback.ts`, `frontend/src/components/VideoPlayerModal.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/JobStatusView.tsx`, `frontend/src/components/AISettingsView.tsx`, `frontend/src/styles/theme.css`, `frontend/src/test/audit-fixes.test.tsx`, `frontend/src/test/catalogue-ux.test.tsx`, `frontend/src/test/playback.test.ts`, `companion/GFramekeep/GFramekeep/Views/CatalogueViews.swift`, `HANDOFF.md`.
+
+**Current state** — New backend regressions in `test_v109_grouping_review_and_catalogue_ux.py` passed, including schema 12→13 migration, manual-merge remap, `status='same'` durability, orphan pruning, and idempotent re-pin at cap 5. Frontend Vitest passed 36 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 194 passed, 21 failed, 1 skipped. The 21 failures are the same VM limits as before: missing gitignored ONNX weights, `h264_nvenc` without CUDA, and two folder-homogeneity grouping checks. Rust and Xcode were not built.
+
+**Next step** — On Windows, merge two actresses that still have another pending suggestion and confirm the remaining pair stays reviewable. Play an H.264 file, force a direct-play error mid-video, and confirm HLS resumes at the live position. Select videos, change a filter, and confirm the batch bar clears. Package only if the user asks.
+
+**Watchouts** — Schema stays 13. Existing schema-13 databases do not gain new foreign keys; pending orphan cleanup runs in merge, prune, and sheet-only actress deletes. Closed Same / Different / Skip rows are kept so Auto Grouping cannot reopen them. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### AI Settings compact status, sub-tabs, and inline pack downloads
 
 **Completed** — AI Settings is no longer a single long scroll. A compact status strip shows detected GPU/VRAM, ready-pack count, installed model disk size, Apply recommended setup, and an Updates available pill when packs need updates. How each feature uses these settings lives in a collapsible How it works drawer. Three sub-tabs split Auto-Tagging (tagger + Catalogue Analysis), Face & Grouping (co-star toggles, Vision Review preset cards, advanced pipeline), and Models & Storage (folder, 24h auto-update, Local Model Packs). Missing-pack warnings include an inline Download pack button. Setting keys, hydration guard, and download/update APIs are unchanged. Version pins stay 1.0.7. No installer, patch, or Xcode package was built.

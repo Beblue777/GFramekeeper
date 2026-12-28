@@ -7,6 +7,7 @@ describe('PC playback helpers', () => {
     expect(webViewCanDirectPlay('h265')).toBe(false);
     expect(webViewCanDirectPlay('av1')).toBe(false);
     expect(webViewCanDirectPlay('h264')).toBe(true);
+    expect(webViewCanDirectPlay('x264')).toBe(true);
     expect(webViewCanDirectPlay(null)).toBe(true);
 
     expect(pcStreamRequest('hevc', false)).toMatchObject({

@@ -1081,7 +1081,10 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   testId="ai-auto-check-updates-checkbox"
                   title="Check for model updates every 24 hours"
                   subtitle="Looks for newer weights without changing the catalogue"
-                  onChange={(next) => saveSettings({ auto_check_model_updates: next })}
+                  onChange={(next) => {
+                    setAutoCheckUpdates(next);
+                    void saveSettings({ auto_check_model_updates: next });
+                  }}
                 />
                 <div className="ai-muted">
                   Last checked:{' '}

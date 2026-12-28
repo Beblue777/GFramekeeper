@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import shutil
 import sys
@@ -146,6 +147,14 @@ def pairwise_metrics(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def copy_catalogue_db(src: Path, dest_dir: Path) -> Path:
     """Copy a catalogue DB and WAL sidecars. The source files are only read."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +196,7 @@ def evaluate_catalogue(
     src = Path(db_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Catalogue database not found: {src}")
+    source_digest_before = _sha256_file(src)
     golden = load_golden(Path(golden_path))
     positives, negatives = golden_pair_sets(golden)
     wanted = set(golden["labels"])
@@ -220,7 +230,7 @@ def evaluate_catalogue(
     metrics["matched_videos"] = len(assignments)
     metrics["grouping"] = grouping_summary
     metrics["source_db"] = str(src)
-    metrics["mutated_source"] = False
+    metrics["mutated_source"] = _sha256_file(src) != source_digest_before
     return metrics
 
 

@@ -535,11 +535,21 @@ export const App: React.FC = () => {
     };
   }, [tab, selectedVideoId, searchPending, fetchVideos]);
 
+  const clearVideoSelection = () => {
+    setSelectedIds([]);
+    setLastSelectedId(null);
+  };
+
   const updateFilter = <K extends keyof CatalogueFilterState>(key: K, value: CatalogueFilterState[K]) => {
     setFilters((prev) => ({ ...prev, [key]: value }));
     if (key === 'q' && !String(value)) setDebouncedQ('');
     setVideoPage(1);
+    clearVideoSelection();
   };
+
+  useEffect(() => {
+    clearVideoSelection();
+  }, [debouncedQ, filters, videoPage]);
 
   // Profile switching with strict isolation & immediate stale-state clearing
   const applySwitchedProfile = (next: ProfileState) => {
@@ -573,6 +583,10 @@ export const App: React.FC = () => {
     setDownloadUpdates({});
     setSelectedVideoId(null);
     setSelectedActressId(null);
+    setSelectedIds([]);
+    setLastSelectedId(null);
+    setFocusedVideoId(null);
+    setDrawerVideoId(null);
     setActressSearch('');
     setActressFavOnly(false);
     navStackRef.current = [];
@@ -832,7 +846,7 @@ export const App: React.FC = () => {
       if (tab !== 'videos' || selectedVideoId !== null) return;
       const target = e.target as HTMLElement | null;
       const isEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
-      if (isEditable || playingVideo || inlineSheet || stillPreview || deleteTarget) return;
+      if (isEditable || playingVideo || inlineSheet || stillPreview || deleteTarget || drawerVideoId !== null) return;
       const pageIds = videos.map((item) => item.id);
       if (pageIds.length === 0) return;
       const current = focusedVideoId && pageIds.includes(focusedVideoId) ? focusedVideoId : pageIds[0];
@@ -865,7 +879,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tab, selectedVideoId, videos, focusedVideoId, playingVideo, inlineSheet, stillPreview, deleteTarget, profile]);
+  }, [tab, selectedVideoId, videos, focusedVideoId, playingVideo, inlineSheet, stillPreview, deleteTarget, profile, drawerVideoId]);
 
   const activeJob = jobs.find((j) => j.status === 'running' || j.status === 'queued') || jobs[0];
 
@@ -1410,48 +1424,8 @@ export const App: React.FC = () => {
                             <div className="video-card-thumb-wrap">
                               <VideoHoverThumb video={v} profile={profile} onOpen={() => handleOpenVideo(v.id)} />
                               <span className="media-chip">{formatDuration(v.duration)}</span>
-                              {v.watched && <span className="media-chip-left">Watched</span>}
-                              <div className="video-card-hover-actions" data-testid={`video-hover-actions-${v.id}`}>
-                                <button type="button" title="Play" onClick={(e) => { e.stopPropagation(); setPlayingVideo(v); }}><Play size={13} /></button>
-                                <button type="button" title="Open sheet" onClick={(e) => { e.stopPropagation(); void handleOpenSheetForVideo(v); }}><Grid size={13} /></button>
-                                <button
-                                  type="button"
-                                  title={v.watched ? 'Mark unwatched' : 'Mark watched'}
-                                  onClick={async (e) => {
-                                    e.stopPropagation();
-                                    const nextWatched = !v.watched;
-                                    try {
-                                      await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ watched: nextWatched }) });
-                                      setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, watched: nextWatched } : item));
-                                      invalidateProfileCache(profile);
-                                    } catch (err: any) {
-                                      pushToast(err?.message || 'Could not update watch status', 'err');
-                                    }
-                                  }}
-                                >
-                                  {v.watched ? <Eye size={13} /> : <EyeOff size={13} />}
-                                </button>
-                                <button type="button" title="Quick view" onClick={(e) => { e.stopPropagation(); setDrawerVideoId(v.id); }}>View</button>
-                                {RATING_OPTIONS.map((rating, idx) => (
-                                  <button
-                                    key={rating}
-                                    type="button"
-                                    title={`Rate ${rating}`}
-                                    onClick={async (e) => {
-                                      e.stopPropagation();
-                                      try {
-                                        await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) });
-                                        setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, rating } : item));
-                                        invalidateProfileCache(profile);
-                                      } catch (err: any) {
-                                        pushToast(err?.message || 'Could not save rating', 'err');
-                                      }
-                                    }}
-                                  >
-                                    {idx + 1}
-                                  </button>
-                                ))}
-                              </div>
+                              {v.watched && <span className="media-chip-watched">Watched</span>}
+                              <WatchProgressBar video={v} />
                             </div>
 
                             <button
@@ -1476,10 +1450,50 @@ export const App: React.FC = () => {
                                 {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
                               </span>
                             </button>
-                            <WatchProgressBar video={v} />
                           </div>
 
                           <div className="video-card-body">
+                            <div className="video-card-hover-actions" data-testid={`video-hover-actions-${v.id}`}>
+                              <button type="button" title="Play" onClick={(e) => { e.stopPropagation(); setPlayingVideo(v); }}><Play size={13} /></button>
+                              <button type="button" title="Open sheet" onClick={(e) => { e.stopPropagation(); void handleOpenSheetForVideo(v); }}><Grid size={13} /></button>
+                              <button
+                                type="button"
+                                title={v.watched ? 'Mark unwatched' : 'Mark watched'}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  const nextWatched = !v.watched;
+                                  try {
+                                    await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ watched: nextWatched }) });
+                                    setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, watched: nextWatched } : item));
+                                    invalidateProfileCache(profile);
+                                  } catch (err: any) {
+                                    pushToast(err?.message || 'Could not update watch status', 'err');
+                                  }
+                                }}
+                              >
+                                {v.watched ? <Eye size={13} /> : <EyeOff size={13} />}
+                              </button>
+                              <button type="button" title="Quick view" onClick={(e) => { e.stopPropagation(); setDrawerVideoId(v.id); }}>View</button>
+                              {RATING_OPTIONS.map((rating, idx) => (
+                                <button
+                                  key={rating}
+                                  type="button"
+                                  title={`Rate ${rating}`}
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    try {
+                                      await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) });
+                                      setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, rating } : item));
+                                      invalidateProfileCache(profile);
+                                    } catch (err: any) {
+                                      pushToast(err?.message || 'Could not save rating', 'err');
+                                    }
+                                  }}
+                                >
+                                  {idx + 1}
+                                </button>
+                              ))}
+                            </div>
                             <div className="video-card-title" onClick={() => handleOpenVideo(v.id)}>
                               {v.title}
                             </div>
@@ -1586,12 +1600,14 @@ export const App: React.FC = () => {
                   if (!batchTag.trim()) return;
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'add_tags', tags: [batchTag.trim()] }) });
                   setBatchTag('');
+                  clearVideoSelection();
                   invalidateProfileCache(profile, true);
                   setRefreshToken((t) => t + 1);
                 }}>Add tag</button>
                 <button onClick={async () => {
                   if (!batchTag.trim()) return;
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'remove_tags', tags: [batchTag.trim()] }) });
+                  clearVideoSelection();
                   invalidateProfileCache(profile, true);
                   setRefreshToken((t) => t + 1);
                 }}>Remove tag</button>
@@ -1601,21 +1617,25 @@ export const App: React.FC = () => {
                 </select>
                 <button disabled={!batchActressId} onClick={async () => {
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'assign_actress', actress_id: Number(batchActressId) }) });
+                  clearVideoSelection();
                   invalidateProfileCache(profile, true);
                   setRefreshToken((t) => t + 1);
                 }}>Assign</button>
                 <button onClick={async () => {
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_watched' }) });
+                  clearVideoSelection();
                   invalidateProfileCache(profile, true);
                   setRefreshToken((t) => t + 1);
                 }}>Mark watched</button>
                 <button onClick={async () => {
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_unwatched' }) });
+                  clearVideoSelection();
                   invalidateProfileCache(profile, true);
                   setRefreshToken((t) => t + 1);
                 }}>Mark unwatched</button>
                 <button onClick={async () => {
                   await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'refresh_thumbnails' }) });
+                  clearVideoSelection();
                   pushToast('Started thumbnail refresh for the selection');
                 }}>Refresh thumbnails</button>
                 <button className="btn-danger" onClick={() => {

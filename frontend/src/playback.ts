@@ -1,7 +1,7 @@
 import type { VideoItem } from './types';
 
 /** Codecs WebView2 can be relied on to play directly. HEVC and AV1 often fail there. */
-const WEBVIEW_DIRECT_CODECS = new Set(['h264', 'avc', 'avc1', 'h.264']);
+const WEBVIEW_DIRECT_CODECS = new Set(['h264', 'avc', 'avc1', 'h.264', 'x264']);
 
 export interface PcStreamRequest {
   quality: 'auto' | 'native';

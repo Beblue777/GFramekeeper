@@ -93,6 +93,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (data?.fatal) {
             failedRef.current = true;
+            destroyHls();
+            const tok = tokenRef.current;
+            tokenRef.current = null;
+            revokeToken(tok);
             setError(FAIL_NOTE);
           }
         });
@@ -178,6 +182,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     if (failedRef.current) return;
     if (modeRef.current === 'direct' && !hlsTriedRef.current) {
       hlsTriedRef.current = true;
+      const el = videoRef.current;
+      const live = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      if (live > 0) {
+        resumeAtRef.current = live;
+        setResumeAt(live);
+      }
       const codec = video.video_codec || null;
       void openStream(true, codec).catch((err: any) => {
         failedRef.current = true;
