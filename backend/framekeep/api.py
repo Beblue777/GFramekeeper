@@ -41,6 +41,10 @@ from .crypto import (
 )
 from .db import DatabaseManager, ProfileDatabase, search_text
 from .downloads import ModelDownloadManager
+from .face_scan_queue import enqueue_scan, queue_status, restore_interrupted, set_queue_control
+from .grouping_adapter import collect_training_pairs, load_adapter, reset_adapter, save_adapter, train_adapter
+from .incremental_grouping import incremental_group_saved_faces, sync_index_after_identity_change
+from .prototypes import load_actress_prototypes
 from .grouping_calibration import (
     active_thresholds,
     apply_recommended_thresholds,
@@ -277,6 +281,13 @@ class AISettingsUpdateReq(BaseModel):
     prefer_512d_backbone: Optional[bool] = None
     clustering_mode: Optional[str] = None
     grouping_thresholds_json: Optional[str] = None
+    enable_body_cues: Optional[bool] = None
+    enable_grouping_adapter: Optional[bool] = None
+    enable_multi_prototypes: Optional[bool] = None
+    enable_incremental_grouping: Optional[bool] = None
+    enable_face_scan_queue: Optional[bool] = None
+    enable_hwaccel_frames: Optional[bool] = None
+    enable_gpu_batching: Optional[bool] = None
     enable_rotated_face_detection: Optional[bool] = None
     enable_temporal_tracklets: Optional[bool] = None
     enable_asnorm_graph_clustering: Optional[bool] = None
@@ -415,7 +426,12 @@ class FramekeepRuntime:
         self._superuser_lifecycle_lock = threading.RLock()
 
         # Open passwordless Default DB immediately on launch (zero auto-scanning or downloads!)
-        self.db_manager.get("default")
+        default_db = self.db_manager.get("default")
+        try:
+            with default_db.tx() as conn:
+                restore_interrupted(conn)
+        except Exception:
+            pass
         self.app = create_fastapi_app(self)
         self.lan_server = CompanionLANServer(self.config_store, self.app)
         self._idle_stop = threading.Event()
@@ -3046,6 +3062,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             anchors = list_anchor_faces(conn, actress_id)
             scored = actress_centroid_and_video_scores(conn, actress_id)
             provenance = latest_merge_provenance(conn, actress_id)
+            prototypes = [
+                {"proto_index": p["proto_index"], "crop_asset_rel": p.get("crop_asset_rel")}
+                for p in load_actress_prototypes(conn, actress_id)
+            ]
         video_scores = scored.get("videos") or {}
         for video in videos:
             info = video_scores.get(int(video["id"])) or {}
@@ -3085,6 +3105,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             "anchor_faces": anchors,
             "merge_provenance": provenance,
             "outlier_threshold": scored.get("outlier_threshold"),
+            "prototypes": prototypes,
         }
 
     @app.patch("/api/actresses/{actress_id}")
@@ -3604,6 +3625,123 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc))
         return {"job": job}
 
+    @app.post("/api/faces/auto-group-incremental")
+    def run_auto_group_incremental(
+        req: FaceScanReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
+        try:
+            job = rt.jobs.submit(
+                profile=ctx.profile, job_type="face_auto_group", db=db, blocking=req.blocking,
+                exclusive_group="face_scan",
+                fn=lambda cb, cancel: incremental_group_saved_faces(
+                    db=db, config_store=rt.config_store, profile=ctx.profile,
+                    preview_key=pkey, face_engine=rt.face_engine, vision_reviewer=rt.vision_reviewer,
+                    progress_cb=cb, cancel_check=cancel, full_regroup=False,
+                ),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return {"job": job}
+
+    @app.get("/api/grouping/adapter")
+    def get_grouping_adapter(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            loaded = load_adapter(conn)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": loaded.get("status") or {"active": False}}
+
+    @app.post("/api/grouping/adapter/retrain")
+    def retrain_grouping_adapter(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.tx() as conn:
+            trained = train_adapter(collect_training_pairs(conn))
+            status = save_adapter(conn, trained)
+        sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": status}
+
+    @app.post("/api/grouping/adapter/reset")
+    def reset_grouping_adapter(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.tx() as conn:
+            status = reset_adapter(conn)
+        sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": status}
+
+    @app.get("/api/faces/scan-queue")
+    def get_face_scan_queue(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            status = queue_status(conn)
+        status["profile"] = ctx.profile
+        status["epoch"] = ctx.epoch
+        return status
+
+    @app.post("/api/faces/scan-queue")
+    def post_face_scan_queue(
+        req: FaceScanReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        scope = "folder" if req.source_id is not None else "new"
+        priority = 10 if req.source_id is not None else 0
+        with db.tx() as conn:
+            item = enqueue_scan(conn, scope=scope, source_id=req.source_id, priority=priority)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "item": item}
+
+    @app.post("/api/faces/scan-queue/{action}")
+    def control_face_scan_queue(
+        action: str,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                status = set_queue_control(conn, action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        status["profile"] = ctx.profile
+        status["epoch"] = ctx.epoch
+        return status
+
     # ---- Optional Online Performer Lookup ----
 
     @app.get("/api/actresses/online-lookup/status")
@@ -3749,6 +3887,13 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "prefer_512d_backbone": bool(getattr(ai, "prefer_512d_backbone", True)),
                 "clustering_mode": str(getattr(ai, "clustering_mode", "legacy_pairwise") or "legacy_pairwise"),
                 "grouping_thresholds_json": str(getattr(ai, "grouping_thresholds_json", "") or ""),
+                "enable_body_cues": bool(getattr(ai, "enable_body_cues", True)),
+                "enable_grouping_adapter": bool(getattr(ai, "enable_grouping_adapter", True)),
+                "enable_multi_prototypes": bool(getattr(ai, "enable_multi_prototypes", True)),
+                "enable_incremental_grouping": bool(getattr(ai, "enable_incremental_grouping", True)),
+                "enable_face_scan_queue": bool(getattr(ai, "enable_face_scan_queue", True)),
+                "enable_hwaccel_frames": bool(getattr(ai, "enable_hwaccel_frames", True)),
+                "enable_gpu_batching": bool(getattr(ai, "enable_gpu_batching", True)),
             },
             "secondary_face_model": sec_face_info,
             "face_ensemble_stack": face_stack,
@@ -3797,6 +3942,13 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 prefer_512d_backbone=req.prefer_512d_backbone,
                 clustering_mode=req.clustering_mode,
                 grouping_thresholds_json=req.grouping_thresholds_json,
+                enable_body_cues=req.enable_body_cues,
+                enable_grouping_adapter=req.enable_grouping_adapter,
+                enable_multi_prototypes=req.enable_multi_prototypes,
+                enable_incremental_grouping=req.enable_incremental_grouping,
+                enable_face_scan_queue=req.enable_face_scan_queue,
+                enable_hwaccel_frames=req.enable_hwaccel_frames,
+                enable_gpu_batching=req.enable_gpu_batching,
             )
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))

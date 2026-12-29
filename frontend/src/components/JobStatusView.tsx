@@ -52,6 +52,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [queueNotice, setQueueNotice] = useState('');
 
   const activeJobs = useMemo(
     () => jobs.filter((j) => j.status === 'running' || j.status === 'queued'),
@@ -174,6 +175,8 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         {s.vision_warning && <span className="badge badge-warn">{String(s.vision_warning)}</span>}
         {s.analysis_warning && <span className="badge badge-warn">{String(s.analysis_warning)}</span>}
         {s.grouping_skipped && <span className="badge">Grouping skipped</span>}
+        {s.grouping_mode && <span className="badge">Grouping: {String(s.grouping_mode)}</span>}
+        {typeof s.grouping_elapsed_sec === 'number' && <span className="badge">Group {s.grouping_elapsed_sec}s</span>}
       </div>
     );
   };
@@ -200,6 +203,13 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
             <Trash2 size={14} /> Clear finished ({allFinishedJobs.length})
           </button>
         </div>
+      </div>
+
+      <div data-testid="face-scan-queue-controls" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+        <button data-testid="face-scan-queue-pause" onClick={async () => { const res = await apiRequest<any>('/api/faces/scan-queue/pause', { method: 'POST' }); setQueueNotice(res.paused ? 'Face Scan queue paused.' : 'Face Scan queue pause requested.'); onRefresh(); }}>Pause Face Scan queue</button>
+        <button data-testid="face-scan-queue-resume" onClick={async () => { await apiRequest('/api/faces/scan-queue/resume', { method: 'POST' }); setQueueNotice('Face Scan queue resumed.'); onRefresh(); }}>Resume Face Scan queue</button>
+        <button data-testid="face-scan-queue-cancel" onClick={async () => { await apiRequest('/api/faces/scan-queue/cancel', { method: 'POST' }); setQueueNotice('Face Scan queue cancelled.'); onRefresh(); }}>Cancel Face Scan queue</button>
+        {queueNotice && <span data-testid="face-scan-queue-notice" className="badge">{queueNotice}</span>}
       </div>
 
       {/* Compact status counts */}

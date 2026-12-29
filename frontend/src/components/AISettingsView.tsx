@@ -129,6 +129,14 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [calSweep, setCalSweep] = useState<any>(null);
   const [calBusy, setCalBusy] = useState(false);
   const [calNotice, setCalNotice] = useState('');
+  const [enableBodyCues, setEnableBodyCues] = useState(true);
+  const [enableAdapter, setEnableAdapter] = useState(true);
+  const [enablePrototypes, setEnablePrototypes] = useState(true);
+  const [enableIncremental, setEnableIncremental] = useState(true);
+  const [enableScanQueue, setEnableScanQueue] = useState(true);
+  const [enableHwaccel, setEnableHwaccel] = useState(true);
+  const [enableGpuBatch, setEnableGpuBatch] = useState(true);
+  const [adapterStatus, setAdapterStatus] = useState<any>(null);
   const [faceStack, setFaceStack] = useState<FaceEnsembleStack | null>(null);
   const [packs, setPacks] = useState<ModelPack[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadStatus>>({});
@@ -184,6 +192,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     setEnableFolderAssisted(res.settings.enable_folder_assisted_grouping !== false);
     setClusteringMode(res.settings.clustering_mode === 'global_graph' ? 'global_graph' : 'legacy_pairwise');
     setPrefer512d(res.settings.prefer_512d_backbone !== false);
+    setEnableBodyCues(res.settings.enable_body_cues !== false);
+    setEnableAdapter(res.settings.enable_grouping_adapter !== false);
+    setEnablePrototypes(res.settings.enable_multi_prototypes !== false);
+    setEnableIncremental(res.settings.enable_incremental_grouping !== false);
+    setEnableScanQueue(res.settings.enable_face_scan_queue !== false);
+    setEnableHwaccel(res.settings.enable_hwaccel_frames !== false);
+    setEnableGpuBatch(res.settings.enable_gpu_batching !== false);
     setFaceStack(res.face_ensemble_stack || null);
     setAutoCheckUpdates(res.settings.auto_check_model_updates !== false);
     setLastUpdateCheckAt(res.settings.last_model_update_check_at ?? null);
@@ -904,6 +919,91 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 onChange={(next) => {
                   setPrefer512d(next);
                   saveSettings({ prefer_512d_backbone: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableBodyCues}
+                testId="ai-body-cues-toggle"
+                title="Body, outfit and hair cues"
+                subtitle="Uses same-scene appearance to keep weak faces on the right within-video track. Never merges across videos."
+                onChange={(next) => {
+                  setEnableBodyCues(next);
+                  saveSettings({ enable_body_cues: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableAdapter}
+                testId="ai-adapter-toggle"
+                title="Learn from corrections"
+                subtitle="Trains a small on-device adapter from Same, Different, Split, and calibration labels."
+                onChange={(next) => {
+                  setEnableAdapter(next);
+                  saveSettings({ enable_grouping_adapter: next });
+                }}
+              />
+              <div data-testid="ai-adapter-status" className="ai-muted">
+                Adapter: {adapterStatus?.active ? `active v${adapterStatus.version || 1}` : (adapterStatus?.reason === 'Adapter reset' ? 'reset' : (adapterStatus?.reason || 'not trained'))}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                <button type="button" className="btn" data-testid="ai-adapter-retrain" disabled={!initialized} onClick={async () => {
+                  if (!initialized) return;
+                  const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
+                  setAdapterStatus(res.adapter);
+                }}>Retrain</button>
+                <button type="button" className="btn" data-testid="ai-adapter-reset" disabled={!initialized} onClick={async () => {
+                  if (!initialized) return;
+                  const res = await apiRequest<any>('/api/grouping/adapter/reset', { method: 'POST' });
+                  setAdapterStatus(res.adapter);
+                }}>Reset</button>
+              </div>
+              <ToggleRow
+                checked={enablePrototypes}
+                testId="ai-prototypes-toggle"
+                title="Several face profiles per actress"
+                subtitle="Keeps a few prototypes for makeup, era, lighting, and pose instead of one centroid."
+                onChange={(next) => {
+                  setEnablePrototypes(next);
+                  saveSettings({ enable_multi_prototypes: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableIncremental}
+                testId="ai-incremental-toggle"
+                title="Incremental Auto-group"
+                subtitle="After Face Scan, match only new or changed videos. Full Auto-group stays available."
+                onChange={(next) => {
+                  setEnableIncremental(next);
+                  saveSettings({ enable_incremental_grouping: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableScanQueue}
+                testId="ai-scan-queue-toggle"
+                title="Background Face Scan queue"
+                subtitle="Keeps Face Scan jobs across worker restarts, with pause and resume."
+                onChange={(next) => {
+                  setEnableScanQueue(next);
+                  saveSettings({ enable_face_scan_queue: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableHwaccel}
+                testId="ai-hwaccel-toggle"
+                title="Hardware frame decode"
+                subtitle="Tries CUDA, D3D11VA, or DXVA2 for Face Scan frames, then falls back to software."
+                onChange={(next) => {
+                  setEnableHwaccel(next);
+                  saveSettings({ enable_hwaccel_frames: next });
+                }}
+              />
+              <ToggleRow
+                checked={enableGpuBatch}
+                testId="ai-gpu-batch-toggle"
+                title="GPU batching"
+                subtitle="Batches face crops through the recognizers when a GPU provider is available."
+                onChange={(next) => {
+                  setEnableGpuBatch(next);
+                  saveSettings({ enable_gpu_batching: next });
                 }}
               />
               <div className="ai-field-label">Clustering mode</div>

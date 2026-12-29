@@ -126,6 +126,13 @@ class AISettingsConfig:
     prefer_512d_backbone: bool = True
     clustering_mode: str = "legacy_pairwise"  # global_graph | legacy_pairwise
     grouping_thresholds_json: str = ""
+    enable_body_cues: bool = True
+    enable_grouping_adapter: bool = True
+    enable_multi_prototypes: bool = True
+    enable_incremental_grouping: bool = True
+    enable_face_scan_queue: bool = True
+    enable_hwaccel_frames: bool = True
+    enable_gpu_batching: bool = True
 
 
 @dataclass
@@ -209,6 +216,13 @@ class AppConfig:
                 else "legacy_pairwise"
             ),
             grouping_thresholds_json=str(ai_raw.get("grouping_thresholds_json", "") or ""),
+            enable_body_cues=bool(ai_raw.get("enable_body_cues", True)),
+            enable_grouping_adapter=bool(ai_raw.get("enable_grouping_adapter", True)),
+            enable_multi_prototypes=bool(ai_raw.get("enable_multi_prototypes", True)),
+            enable_incremental_grouping=bool(ai_raw.get("enable_incremental_grouping", True)),
+            enable_face_scan_queue=bool(ai_raw.get("enable_face_scan_queue", True)),
+            enable_hwaccel_frames=bool(ai_raw.get("enable_hwaccel_frames", True)),
+            enable_gpu_batching=bool(ai_raw.get("enable_gpu_batching", True)),
         )
 
         su_raw = data.get("superuser") or {}
@@ -355,6 +369,13 @@ class ConfigStore:
         prefer_512d_backbone: Optional[bool] = None,
         clustering_mode: Optional[str] = None,
         grouping_thresholds_json: Optional[str] = None,
+        enable_body_cues: Optional[bool] = None,
+        enable_grouping_adapter: Optional[bool] = None,
+        enable_multi_prototypes: Optional[bool] = None,
+        enable_incremental_grouping: Optional[bool] = None,
+        enable_face_scan_queue: Optional[bool] = None,
+        enable_hwaccel_frames: Optional[bool] = None,
+        enable_gpu_batching: Optional[bool] = None,
     ) -> AISettingsConfig:
         with self._lock:
             ai = self._config.ai
@@ -426,6 +447,20 @@ class ConfigStore:
                 ai.clustering_mode = clustering_mode
             if grouping_thresholds_json is not None:
                 ai.grouping_thresholds_json = str(grouping_thresholds_json)
+            if enable_body_cues is not None:
+                ai.enable_body_cues = bool(enable_body_cues)
+            if enable_grouping_adapter is not None:
+                ai.enable_grouping_adapter = bool(enable_grouping_adapter)
+            if enable_multi_prototypes is not None:
+                ai.enable_multi_prototypes = bool(enable_multi_prototypes)
+            if enable_incremental_grouping is not None:
+                ai.enable_incremental_grouping = bool(enable_incremental_grouping)
+            if enable_face_scan_queue is not None:
+                ai.enable_face_scan_queue = bool(enable_face_scan_queue)
+            if enable_hwaccel_frames is not None:
+                ai.enable_hwaccel_frames = bool(enable_hwaccel_frames)
+            if enable_gpu_batching is not None:
+                ai.enable_gpu_batching = bool(enable_gpu_batching)
             self.save()
             return ai
 

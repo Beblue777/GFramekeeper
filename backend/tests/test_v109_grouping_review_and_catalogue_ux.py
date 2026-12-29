@@ -93,10 +93,10 @@ def _seed_library(rt: FramekeepRuntime, tmp_path: Path) -> dict[str, int]:
 
 
 def test_schema_13_tables_exist(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 15
+    assert SCHEMA_VERSION == 16
     db = ProfileDatabase("default", tmp_path / "cat.db", encrypted=False)
     try:
-        assert db.schema_version == 15
+        assert db.schema_version == 16
         with db.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "borderline_suggestions" in names
@@ -304,7 +304,7 @@ def test_schema_12_migrates_to_13(tmp_path: Path) -> None:
 
     migrated = ProfileDatabase("default", db_path, encrypted=False)
     try:
-        assert migrated.schema_version == 15
+        assert migrated.schema_version == 16
         with migrated.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "borderline_suggestions" in names

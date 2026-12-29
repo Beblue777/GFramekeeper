@@ -100,6 +100,12 @@ def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, A
     videos: dict[int, dict[str, Any]] = {}
     for vid, vec in kept.items():
         sim = float(np.dot(centroid, vec))
+        try:
+            from .prototypes import build_prototypes, prototype_similarity
+            core_mat = np.stack([kept[v] for v in core], axis=0)
+            sim = max(sim, prototype_similarity(vec, build_prototypes(core_mat)))
+        except Exception:
+            pass
         crop = next((o.get("crop_asset_rel") for o in by_video[vid] if o.get("crop_asset_rel")), None)
         videos[vid] = {
             "centroid_sim": round(sim, 4),
