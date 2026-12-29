@@ -21,8 +21,10 @@ DEFAULT_THRESHOLDS = {
     "strong_single_merge_cos": 0.62,
     "folder_coherent_max_min": 0.55,
     "seq_exact_max_min": 0.52,
-    "graph_edge_min_sface": 0.52,
-    "graph_edge_min_512": 0.42,
+    "graph_edge_min_sface": 0.62,
+    "graph_edge_min_512": 0.50,
+    "incremental_match_cos": 0.62,
+    "incremental_match_cos_512": 0.54,
 }
 
 
@@ -120,7 +122,6 @@ def sample_calibration_pairs(conn: Any, *, limit: int = 12) -> list[dict[str, An
     if not scored:
         return []
     scored.sort()
-    # Spread samples across low / mid / high similarity.
     picks: list[tuple[float, int, int]] = []
     if len(scored) <= limit:
         picks = scored
@@ -141,6 +142,25 @@ def sample_calibration_pairs(conn: Any, *, limit: int = 12) -> list[dict[str, An
             "score": round(sim, 4),
         })
     return out
+
+
+def remap_calibration_after_merges(conn: Any, merges: list[tuple[int, int, float]], committed: set[int]) -> None:
+    if not committed or not _table_exists(conn, "grouping_calibration_labels"):
+        return
+    absorbed_to_winner = {int(absorbed): int(winner) for winner, absorbed, _score in merges if int(absorbed) in committed}
+    rows = conn.execute(
+        "SELECT id, actress_a, actress_b FROM grouping_calibration_labels WHERE actress_a IS NOT NULL AND actress_b IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        a = absorbed_to_winner.get(int(row["actress_a"]), int(row["actress_a"]))
+        b = absorbed_to_winner.get(int(row["actress_b"]), int(row["actress_b"]))
+        if a == b:
+            continue
+        if (a, b) != (int(row["actress_a"]), int(row["actress_b"])):
+            conn.execute(
+                "UPDATE grouping_calibration_labels SET actress_a = ?, actress_b = ? WHERE id = ?",
+                (a, b, int(row["id"])),
+            )
 
 
 def _table_exists(conn: Any, name: str) -> bool:
@@ -189,6 +209,18 @@ def _pair_metrics(conn: Any, labels: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _held_out_split(labels: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if len(labels) < 4:
+        return labels, labels
+    rng = np.random.default_rng(19)
+    idx = np.arange(len(labels))
+    rng.shuffle(idx)
+    n_hold = max(2, int(round(len(labels) * 0.34)))
+    hold = [labels[int(i)] for i in idx[:n_hold]]
+    train = [labels[int(i)] for i in idx[n_hold:]] or labels
+    return train, hold
+
+
 def run_threshold_sweep(
     *,
     db: ProfileDatabase,
@@ -201,9 +233,12 @@ def run_threshold_sweep(
     if len(labels) < 2:
         raise ValueError("Need at least two Same/Different labels before sweeping")
 
+    _train, holdout = _held_out_split(labels)
     src = Path(db.db_path)
     scales = (0.94, 1.0, 1.06, 1.12)
     results = []
+    clustering_mode = str(getattr(config_store.config.ai, "clustering_mode", "legacy_pairwise") or "legacy_pairwise")
+    incremental = bool(getattr(config_store.config.ai, "enable_incremental_grouping", False))
     with tempfile.TemporaryDirectory(prefix="gframekeep-cal-") as tmp:
         for scale in scales:
             dest = Path(tmp) / f"scale_{scale:.2f}.db"
@@ -212,18 +247,40 @@ def run_threshold_sweep(
                 side = Path(str(src) + suffix)
                 if side.is_file():
                     shutil.copy2(side, Path(str(dest) + suffix))
-            trial_db = ProfileDatabase(profile, dest, encrypted=False)
+            trial_db = ProfileDatabase(
+                profile,
+                dest,
+                encrypted=bool(db.encrypted),
+                db_key_hex=getattr(db, "_db_key_hex", None),
+            )
             trial_cfg = ConfigStore(Path(tmp) / f"cfg_{scale:.2f}")
+            trial_cfg.update_ai(
+                clustering_mode=clustering_mode,
+                enable_incremental_grouping=incremental,
+                enable_folder_assisted_grouping=bool(getattr(config_store.config.ai, "enable_folder_assisted_grouping", True)),
+                prefer_512d_backbone=bool(getattr(config_store.config.ai, "prefer_512d_backbone", True)),
+            )
             overrides = {k: round(float(v) * scale, 4) for k, v in DEFAULT_THRESHOLDS.items()}
             trial_cfg.update_ai(grouping_thresholds_json=json.dumps(overrides))
-            auto_group_saved_faces(
-                db=trial_db,
-                config_store=trial_cfg,
-                profile=profile,
-                preview_key=None,
-            )
+            # Sweep must-links are disabled by evaluating hold-out labels only.
+            if incremental:
+                from .incremental_grouping import incremental_group_saved_faces
+                incremental_group_saved_faces(
+                    db=trial_db,
+                    config_store=trial_cfg,
+                    profile=profile,
+                    preview_key=None,
+                    full_regroup=False,
+                )
+            else:
+                auto_group_saved_faces(
+                    db=trial_db,
+                    config_store=trial_cfg,
+                    profile=profile,
+                    preview_key=None,
+                )
             with trial_db.read() as conn:
-                metrics = _pair_metrics(conn, labels)
+                metrics = _pair_metrics(conn, holdout)
             trial_db.close()
             results.append({"scale": scale, "thresholds": overrides, **metrics})
 
@@ -232,6 +289,8 @@ def run_threshold_sweep(
     best = max(pool, key=lambda r: (r["recall"], r["f1"], -r["false_merges"]))
     return {
         "label_count": len(labels),
+        "holdout_count": len(holdout),
+        "evaluated_mode": "incremental" if incremental else clustering_mode,
         "candidates": results,
         "recommended": best,
         "prioritized": "zero_false_merges_then_recall",

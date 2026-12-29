@@ -56,7 +56,7 @@ from .crypto import read_profile_asset, write_profile_asset
 from .db import ProfileDatabase
 from .media import check_source_root_availability
 from .sheets import iter_sheet_fullres_tiles, load_sheet_bytes_safe, resolve_sheet_path
-from .appearance import appearance_descriptor, appearance_to_bytes, body_cue_can_link
+from .appearance import appearance_descriptor, appearance_from_bytes, appearance_to_bytes, body_cue_can_link
 from .face_quality import face_quality_score, observation_is_exemplar_quality
 from .face_sampling import plan_costar_sample_times, plan_scene_sample_times
 from .hwaccel import extract_frame_hwaccel
@@ -164,7 +164,9 @@ def frame_is_dark_or_blurry(bgr: np.ndarray) -> bool:
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
     if float(np.mean(gray)) < 18.0:
         return True
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 12.0
+    # Recalibrated for compressed video face crops. 12.0 discarded detectable
+    # off-grid faces whose Laplacian sat near 8–11. Blank frames still fail.
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 6.0
 
 
 def observation_is_clear_frontal(obs: dict[str, Any]) -> bool:
@@ -2678,6 +2680,20 @@ def cluster_face_groups_0153(
                 asnorm_suppressed += 1
                 held_by_asnorm = True
 
+            # SFace-only visual merges cannot use the weaker corroboration floors.
+            # Filename/folder and dual-model recoveries stay available.
+            if (
+                accepted
+                and backbone == "sface"
+                and not via_filename
+                and not via_folder
+                and not is_dual_arcface
+                and not is_ensemble_512d
+                and float(ev["max_sim"]) < float(strong_single_cos)
+                and float(vis) < float(strong_single_cos)
+            ):
+                accepted = False
+
             if accepted:
                 edge_score = ev["composite"] + (0.04 if via_filename else 0.0)
                 supported_edges.append((edge_score, u, v, via_filename, via_folder))
@@ -4147,6 +4163,8 @@ def scan_video_faces(
                         else:
                             frame = _extract_frame_ffmpeg(video_path, ts)
                     last_ts = ts
+                    if frame is not None and frame_is_dark_or_blurry(frame):
+                        frame = None
                     if frame is not None:
                         fk = f"v{video_id}:f{idx}" if b_idx == 0 else f"v{video_id}:f{idx}_b{b_idx}"
                         cur_added = _collect_from_bgr(frame, "frame", f"{ts:.1f}s", fk, prev_burst_obs=prev_obs)
@@ -4371,7 +4389,7 @@ def scan_video_faces(
                     SELECT actress_id, embedding, aux_embedding, aux_model_id,
                            emb_w600k, emb_adaface, female_prob, occlusion_score,
                            tracklet_id, within_video_margin, eligible_cross_video,
-                           frame_key, source_kind, det_score, sharpness
+                           frame_key, source_kind, det_score, sharpness, appearance_blob
                     FROM face_observations
                     WHERE video_id = ? AND source_kind NOT IN ('sheet_tile', 'reference') AND actress_id IS NOT NULL
                     """,
@@ -4398,6 +4416,7 @@ def scan_video_faces(
                 "eligible_cross_video": bool(cr["eligible_cross_video"]) if cr.get("eligible_cross_video") is not None else True,
                 "det_score": float(cr.get("det_score") or 0.8),
                 "sharpness": float(cr.get("sharpness") or 20.0),
+                "appearance": appearance_from_bytes(cr.get("appearance_blob")),
                 "_existing_aid": int(cr["actress_id"]),
                 "_existing": True,
             })
@@ -6938,10 +6957,11 @@ def auto_group_saved_faces(
                 from .grouping_adapter import apply_adapter, load_adapter
                 with db.read() as _aconn:
                     _ad = load_adapter(_aconn)
-                if _ad.get("active") and _ad.get("weights") is not None:
-                    embs_list = [apply_adapter(v, _ad["weights"]) if v.shape[0] == _ad["weights"].shape[0] else v for v in embs_list]
-                    w600k_list = [apply_adapter(v, _ad["weights"]) if v is not None and v.shape[0] == _ad["weights"].shape[0] else v for v in w600k_list]
-                    ada_list = [apply_adapter(v, _ad["weights"]) if v is not None and v.shape[0] == _ad["weights"].shape[0] else v for v in ada_list]
+                if _ad.get("active"):
+                    from .grouping_adapter import apply_adapter_for_vec
+                    embs_list = [apply_adapter_for_vec(v, _ad) for v in embs_list]
+                    w600k_list = [apply_adapter_for_vec(v, _ad) if v is not None else v for v in w600k_list]
+                    ada_list = [apply_adapter_for_vec(v, _ad) if v is not None else v for v in ada_list]
             except Exception:
                 pass
 
@@ -7147,18 +7167,14 @@ def auto_group_saved_faces(
                     "SELECT actress_a, actress_b FROM borderline_suggestions WHERE status = 'same'"
                 ).fetchall():
                     must_links.add(_canon_pair(int(r["actress_a"]), int(r["actress_b"])))
-            if _table_exists(conn, "grouping_calibration_labels"):
-                for r in conn.execute(
-                    "SELECT actress_a, actress_b FROM grouping_calibration_labels WHERE label = 'same'"
-                ).fetchall():
-                    if r["actress_a"] and r["actress_b"]:
-                        must_links.add(_canon_pair(int(r["actress_a"]), int(r["actress_b"])))
         result = cluster_groups_global_graph(
             groups,
             exclusions=exclusions,
             must_links=must_links,
             sface_floor=float(th["graph_edge_min_sface"]),
             floor_512=float(th["graph_edge_min_512"]),
+            enable_multi_prototypes=bool(getattr(ai_cfg, "enable_multi_prototypes", True)),
+            vision_pair_reviewer=vision_cb,
         )
     else:
         result = cluster_face_groups_0153(
@@ -7209,6 +7225,11 @@ def auto_group_saved_faces(
                     continue
     with db.tx() as conn:
         remap_borderline_after_merges(conn, merges, committed_ids)
+        try:
+            from .grouping_calibration import remap_calibration_after_merges
+            remap_calibration_after_merges(conn, merges, committed_ids)
+        except Exception:
+            pass
 
     with db.tx() as conn:
         videos_displayed = _recompute_primary_actresses(conn, filter_male_costars=filter_male_costars)
@@ -7267,6 +7288,13 @@ def auto_group_saved_faces(
             _rebuild_all_prototypes(db)
         except Exception:
             pass
+    else:
+        try:
+            with db.tx() as conn:
+                if _table_exists(conn, "actress_prototypes"):
+                    conn.execute("DELETE FROM actress_prototypes")
+        except Exception:
+            pass
     if vision_warning:
         summary["vision_warning"] = vision_warning
     if cancel_check and cancel_check():
@@ -7288,6 +7316,7 @@ def run_face_scan_job(
     vision_reviewer: Optional[Any] = None,
     progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    pause_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     """Run 'Scan new videos for faces' or 'Scan all videos in folder for faces', then auto-group."""
     force = (scope == "folder")
@@ -7308,7 +7337,12 @@ def run_face_scan_job(
     cancelled = False
 
     for idx, v in enumerate(videos):
-        if cancel_check and cancel_check():
+        while pause_check and pause_check():
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            time.sleep(0.2)
+        if cancelled or (cancel_check and cancel_check()):
             cancelled = True
             break
         try:
@@ -7426,10 +7460,10 @@ def run_face_scan_job(
             "video_errors": video_errors,
         }
 
+    # Face Scan always finishes with full Auto-group so it cannot take a weaker
+    # merge path than the catalogue-wide regroup. Incremental remains available
+    # from its own endpoint after the same visual gates were added.
     group_fn = auto_group_saved_faces
-    if (not resume_full_grouping) and bool(getattr(config_store.config.ai, "enable_incremental_grouping", True)):
-        from .incremental_grouping import incremental_group_saved_faces
-        group_fn = incremental_group_saved_faces
     group_summary = group_fn(
         db=db,
         config_store=config_store,

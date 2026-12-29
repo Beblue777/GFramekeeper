@@ -42,7 +42,16 @@ from .crypto import (
 )
 from .db import DatabaseManager, ProfileDatabase, search_text
 from .downloads import ModelDownloadManager
-from .face_scan_queue import enqueue_scan, queue_status, restore_interrupted, set_queue_control
+from .face_scan_queue import (
+    claim_next,
+    enqueue_scan,
+    finish_item,
+    is_cancelled_item,
+    is_paused,
+    queue_status,
+    restore_interrupted,
+    set_queue_control,
+)
 from .grouping_adapter import collect_training_pairs, load_adapter, reset_adapter, save_adapter, train_adapter
 from .incremental_grouping import incremental_group_saved_faces, sync_index_after_identity_change
 from .prototypes import load_actress_prototypes
@@ -433,6 +442,8 @@ class FramekeepRuntime:
                 restore_interrupted(conn)
         except Exception:
             pass
+        self._queue_lock = threading.Lock()
+        self._queue_job_id: Optional[str] = None
         self.app = create_fastapi_app(self)
         self.lan_server = CompanionLANServer(self.config_store, self.app)
         self._idle_stop = threading.Event()
@@ -447,6 +458,57 @@ class FramekeepRuntime:
                     backend.unload_if_idle(180.0)
             except Exception:
                 pass
+
+    def drain_face_scan_queue(self, profile: str, progress_cb: Any, cancel_check: Any) -> dict[str, Any]:
+        db = self.db_for(profile)
+        pkey = self.preview_key_for(profile)
+        processed = 0
+        last_summary: dict[str, Any] = {}
+        while True:
+            if cancel_check and cancel_check():
+                break
+            with db.read() as conn:
+                paused = is_paused(conn)
+            if paused:
+                time.sleep(0.2)
+                continue
+            with db.tx() as conn:
+                item = claim_next(conn)
+            if item is None:
+                break
+            item_id = int(item["id"])
+
+            def _cancel() -> bool:
+                if cancel_check and cancel_check():
+                    return True
+                with db.read() as conn:
+                    return is_cancelled_item(conn, item_id)
+
+            def _pause() -> bool:
+                with db.read() as conn:
+                    return is_paused(conn)
+
+            last_summary = run_face_scan_job(
+                db=db,
+                config_store=self.config_store,
+                face_engine=self.face_engine,
+                profile=profile,
+                preview_key=pkey,
+                scope=str(item.get("scope") or "new"),
+                source_id=item.get("source_id"),
+                vision_reviewer=self.vision_reviewer,
+                progress_cb=progress_cb,
+                cancel_check=_cancel,
+                pause_check=_pause,
+            )
+            status = "cancelled" if last_summary.get("cancelled") else "completed"
+            with db.tx() as conn:
+                finish_item(conn, item_id, status)
+            processed += 1
+            if status == "cancelled":
+                break
+        last_summary["queue_processed"] = processed
+        return last_summary
 
     def db_for(self, profile: str) -> ProfileDatabase:
         keys = self.sessions.get_superuser_keys() if profile == "superuser" else None
@@ -3317,6 +3379,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "split_actress"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        except Exception:
+            pass
         result["profile"] = ctx.profile
         result["epoch"] = ctx.epoch
         return result
@@ -3345,6 +3411,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "separate_actress_video"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        except Exception:
+            pass
         result["profile"] = ctx.profile
         result["epoch"] = ctx.epoch
         return result
@@ -3461,6 +3531,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 actress_ids={int(req.winner_id)},
             )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "actress_merge"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        except Exception:
+            pass
         return res
 
     def _apply_manual_video_actress_move(
@@ -3558,6 +3632,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 now=now,
             )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "move_video_actress"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        except Exception:
+            pass
         return {"video_id": video_id, "old_actress_id": old_aid, "primary_actress_id": new_aid, "locked": True}
 
     @app.post("/api/faces/scan-new")
@@ -3571,16 +3649,26 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
         pkey = rt.preview_key_for(ctx.profile)
+        use_queue = bool(getattr(rt.config_store.config.ai, "enable_face_scan_queue", True))
         try:
-            job = rt.jobs.submit(
-                profile=ctx.profile, job_type="face_scan_new", db=db, blocking=req.blocking,
-                exclusive_group="face_scan",
-                fn=lambda cb, cancel: run_face_scan_job(
-                    db=db, config_store=rt.config_store, face_engine=rt.face_engine,
-                    profile=ctx.profile, preview_key=pkey, scope="new",
-                    vision_reviewer=rt.vision_reviewer, progress_cb=cb, cancel_check=cancel,
-                ),
-            )
+            if use_queue:
+                with db.tx() as conn:
+                    enqueue_scan(conn, scope="new", priority=0)
+                job = rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_new", db=db, blocking=req.blocking,
+                    exclusive_group="face_scan",
+                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                )
+            else:
+                job = rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_new", db=db, blocking=req.blocking,
+                    exclusive_group="face_scan",
+                    fn=lambda cb, cancel: run_face_scan_job(
+                        db=db, config_store=rt.config_store, face_engine=rt.face_engine,
+                        profile=ctx.profile, preview_key=pkey, scope="new",
+                        vision_reviewer=rt.vision_reviewer, progress_cb=cb, cancel_check=cancel,
+                    ),
+                )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         return {"job": job}
@@ -3601,16 +3689,26 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             if not src_row:
                 raise HTTPException(status_code=404, detail=f"Source folder {req.source_id} not found")
         pkey = rt.preview_key_for(ctx.profile)
+        use_queue = bool(getattr(rt.config_store.config.ai, "enable_face_scan_queue", True))
         try:
-            job = rt.jobs.submit(
-                profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=req.blocking,
-                exclusive_group="face_scan",
-                fn=lambda cb, cancel: run_face_scan_job(
-                    db=db, config_store=rt.config_store, face_engine=rt.face_engine,
-                    profile=ctx.profile, preview_key=pkey, scope="folder", source_id=req.source_id,
-                    vision_reviewer=rt.vision_reviewer, progress_cb=cb, cancel_check=cancel,
-                ),
-            )
+            if use_queue:
+                with db.tx() as conn:
+                    enqueue_scan(conn, scope="folder", source_id=req.source_id, priority=10)
+                job = rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=req.blocking,
+                    exclusive_group="face_scan",
+                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                )
+            else:
+                job = rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=req.blocking,
+                    exclusive_group="face_scan",
+                    fn=lambda cb, cancel: run_face_scan_job(
+                        db=db, config_store=rt.config_store, face_engine=rt.face_engine,
+                        profile=ctx.profile, preview_key=pkey, scope="folder", source_id=req.source_id,
+                        vision_reviewer=rt.vision_reviewer, progress_cb=cb, cancel_check=cancel,
+                    ),
+                )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         return {"job": job}
@@ -3736,7 +3834,15 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         priority = 10 if req.source_id is not None else 0
         with db.tx() as conn:
             item = enqueue_scan(conn, scope=scope, source_id=req.source_id, priority=priority)
-        return {"profile": ctx.profile, "epoch": ctx.epoch, "item": item}
+        try:
+            job = rt.jobs.submit(
+                profile=ctx.profile, job_type="face_scan_folder" if scope == "folder" else "face_scan_new",
+                db=db, blocking=req.blocking, exclusive_group="face_scan",
+                fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+            )
+        except RuntimeError:
+            job = None
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "item": item, "job": job}
 
     @app.post("/api/faces/scan-queue/{action}")
     def control_face_scan_queue(
@@ -3753,6 +3859,20 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 status = set_queue_control(conn, action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        if action == "cancel":
+            try:
+                rt.jobs.cancel_profile_jobs(ctx.profile, wait_timeout=0.2)
+            except Exception:
+                pass
+        if action == "resume":
+            try:
+                rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_new", db=db, blocking=False,
+                    exclusive_group="face_scan",
+                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                )
+            except RuntimeError:
+                pass
         status["profile"] = ctx.profile
         status["epoch"] = ctx.epoch
         return status
@@ -3905,7 +4025,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "enable_body_cues": bool(getattr(ai, "enable_body_cues", True)),
                 "enable_grouping_adapter": bool(getattr(ai, "enable_grouping_adapter", True)),
                 "enable_multi_prototypes": bool(getattr(ai, "enable_multi_prototypes", True)),
-                "enable_incremental_grouping": bool(getattr(ai, "enable_incremental_grouping", True)),
+                "enable_incremental_grouping": bool(getattr(ai, "enable_incremental_grouping", False)),
                 "enable_face_scan_queue": bool(getattr(ai, "enable_face_scan_queue", True)),
                 "enable_hwaccel_frames": bool(getattr(ai, "enable_hwaccel_frames", True)),
                 "enable_gpu_batching": bool(getattr(ai, "enable_gpu_batching", True)),

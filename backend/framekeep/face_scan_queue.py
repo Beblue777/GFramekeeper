@@ -39,13 +39,27 @@ def _ensure_state(conn: Any) -> None:
     conn.execute("INSERT OR IGNORE INTO face_scan_queue_state (id, paused) VALUES (1, 0)")
 
 
+def is_paused(conn: Any) -> bool:
+    try:
+        _ensure_state(conn)
+        row = conn.execute("SELECT paused FROM face_scan_queue_state WHERE id = 1").fetchone()
+        return bool(row and int(row["paused"] or 0))
+    except Exception:
+        return False
+
+
+def is_cancelled_item(conn: Any, item_id: int) -> bool:
+    row = conn.execute("SELECT status FROM face_scan_queue WHERE id = ?", (int(item_id),)).fetchone()
+    return bool(row and str(row["status"]) == "cancelled")
+
+
 def set_queue_control(conn: Any, action: str) -> dict[str, Any]:
     now = time.time()
     _ensure_state(conn)
     if action == "pause":
         conn.execute("UPDATE face_scan_queue_state SET paused = 1 WHERE id = 1")
         conn.execute(
-            "UPDATE face_scan_queue SET status = 'paused', updated_at = ? WHERE status IN ('queued', 'running')",
+            "UPDATE face_scan_queue SET status = 'paused', updated_at = ? WHERE status = 'queued'",
             (now,),
         )
     elif action == "resume":

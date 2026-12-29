@@ -129,7 +129,7 @@ class AISettingsConfig:
     enable_body_cues: bool = True
     enable_grouping_adapter: bool = True
     enable_multi_prototypes: bool = True
-    enable_incremental_grouping: bool = True
+    enable_incremental_grouping: bool = False
     enable_face_scan_queue: bool = True
     enable_hwaccel_frames: bool = True
     enable_gpu_batching: bool = True
@@ -149,7 +149,7 @@ class SuperUserMeta:
 @dataclass
 class AppConfig:
     version: str = APP_VERSION
-    config_schema: int = 3
+    config_schema: int = 4
     remote: RemoteConfig = field(default_factory=RemoteConfig)
     ai: AISettingsConfig = field(default_factory=AISettingsConfig)
     superuser: SuperUserMeta = field(default_factory=SuperUserMeta)
@@ -219,7 +219,7 @@ class AppConfig:
             enable_body_cues=bool(ai_raw.get("enable_body_cues", True)),
             enable_grouping_adapter=bool(ai_raw.get("enable_grouping_adapter", True)),
             enable_multi_prototypes=bool(ai_raw.get("enable_multi_prototypes", True)),
-            enable_incremental_grouping=bool(ai_raw.get("enable_incremental_grouping", True)),
+            enable_incremental_grouping=bool(ai_raw.get("enable_incremental_grouping", False)),
             enable_face_scan_queue=bool(ai_raw.get("enable_face_scan_queue", True)),
             enable_hwaccel_frames=bool(ai_raw.get("enable_hwaccel_frames", True)),
             enable_gpu_batching=bool(ai_raw.get("enable_gpu_batching", True)),
@@ -286,6 +286,14 @@ class ConfigStore:
                 cfg.ai.selected_tagger = "clip-vit-b32"
             cfg.ai.combine_adult_with_clip = True
             cfg.config_schema = 3
+            dirty = True
+        # Schema 4: incremental Auto-group defaulted ON in 1.0.8 PRs #8/#11 and could
+        # merge lookalikes on the SFace fallback path. Existing installs move to the
+        # safer full Auto-group default. Configs cannot distinguish an explicit ON
+        # from the old default, so this one-time migration turns incremental off.
+        if int(cfg.config_schema) < 4:
+            cfg.ai.enable_incremental_grouping = False
+            cfg.config_schema = 4
             dirty = True
         if dirty:
             _atomic_write_json(self.config_path, cfg.to_dict())

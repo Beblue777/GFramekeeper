@@ -2,6 +2,7 @@
 
 Detection stays loose so appearances are found. Only the stricter exemplar tier
 may enter grouping centroids. Lower-quality crops remain secondary views.
+Thresholds are calibrated for real video face crops, not studio stills.
 """
 
 from __future__ import annotations
@@ -13,14 +14,14 @@ from typing import Any, Optional
 
 # Combined face-quality score in [0, 1]. Uses FIQA when present, otherwise a
 # documented heuristic over detector score, sharpness, pose, size, and occlusion.
-EXEMPLAR_QUALITY_MIN = 0.58
-EXEMPLAR_SHARPNESS_MIN = 18.0
-EXEMPLAR_YAW_MAX = 0.42
-EXEMPLAR_PITCH_MAX = 0.38
-EXEMPLAR_FACE_PX_MIN = 48.0
-EXEMPLAR_OCCLUSION_MIN = 0.45
-EXEMPLAR_DET_SCRFD = 0.68
-EXEMPLAR_DET_YUNET = 0.82
+EXEMPLAR_QUALITY_MIN = 0.50
+EXEMPLAR_SHARPNESS_MIN = 8.0
+EXEMPLAR_YAW_MAX = 0.50
+EXEMPLAR_PITCH_MAX = 0.45
+EXEMPLAR_FACE_PX_MIN = 40.0
+EXEMPLAR_OCCLUSION_MIN = 0.35
+EXEMPLAR_DET_SCRFD = 0.58
+EXEMPLAR_DET_YUNET = 0.74
 
 
 def _bbox_min_side(obs: dict[str, Any]) -> Optional[float]:

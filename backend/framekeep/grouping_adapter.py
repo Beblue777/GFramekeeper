@@ -10,7 +10,7 @@ import numpy as np
 
 MIN_SAME_LABELS = 6
 MIN_DIFF_LABELS = 6
-ADAPTER_VERSION = 1
+ADAPTER_VERSION = 2
 
 
 def _l2(vec: np.ndarray) -> np.ndarray:
@@ -19,8 +19,13 @@ def _l2(vec: np.ndarray) -> np.ndarray:
     return (v / n) if n > 1e-8 else v
 
 
-def collect_training_pairs(conn: Any) -> list[dict[str, Any]]:
-    """Turn Same / Different / Split / Not this person / vision_veto / pins / calibration into pairs."""
+def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> list[dict[str, Any]]:
+    """Turn Same / Different / Split / Not this person / vision_veto / pins into pairs.
+
+    Calibration labels are held out of adapter training so the threshold sweep
+    can score them without leakage. Pass holdout_calibration=False only for tests
+    that explicitly want those rows.
+    """
     pairs: list[dict[str, Any]] = []
 
     def _video_emb(video_id: int) -> Optional[np.ndarray]:
@@ -37,7 +42,7 @@ def collect_training_pairs(conn: Any) -> list[dict[str, Any]]:
         blob = row["emb_adaface"] or row["emb_w600k"] or row["embedding"]
         return _l2(np.frombuffer(blob, dtype=np.float32)) if blob else None
 
-    if _table_exists(conn, "grouping_calibration_labels"):
+    if not holdout_calibration and _table_exists(conn, "grouping_calibration_labels"):
         for r in conn.execute(
             "SELECT video_a, video_b, label FROM grouping_calibration_labels WHERE label IN ('same', 'different')"
         ):
@@ -106,11 +111,13 @@ def _pair_score(a: np.ndarray, b: np.ndarray, weights: Optional[np.ndarray]) -> 
     return float(np.dot(wa, wb))
 
 
-def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) -> dict[str, Any]:
+def _train_one_dim(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) -> dict[str, Any]:
     same = [p for p in pairs if p["same"]]
     diff = [p for p in pairs if not p["same"]]
+    dim = int(pairs[0]["a"].shape[0]) if pairs else 0
     status = {
         "version": ADAPTER_VERSION,
+        "dim": dim,
         "same_labels": len(same),
         "diff_labels": len(diff),
         "active": False,
@@ -129,11 +136,12 @@ def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) ->
     hold = [pairs[int(i)] for i in idx[:n_hold]]
     train = [pairs[int(i)] for i in idx[n_hold:]] or pairs
 
-    dim = int(train[0]["a"].shape[0])
     same_var = np.zeros(dim, dtype=np.float32)
     diff_var = np.zeros(dim, dtype=np.float32)
     ns = nd = 0
     for p in train:
+        if int(p["a"].shape[0]) != dim or int(p["b"].shape[0]) != dim:
+            continue
         delta = np.abs(p["a"] - p["b"])
         if p["same"]:
             same_var += delta
@@ -149,10 +157,10 @@ def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) ->
     def _false_merges(use_adapter: bool) -> int:
         fp = 0
         w = weights if use_adapter else None
+        thresh = 0.54 if dim >= 512 else 0.62
         for p in hold:
             score = _pair_score(p["a"], p["b"], w)
-            # Conservative threshold: treat high similarity as a predicted merge.
-            pred_same = score >= 0.54
+            pred_same = score >= thresh
             if pred_same and not p["same"]:
                 fp += 1
         return fp
@@ -169,35 +177,130 @@ def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) ->
     return {"status": status, "weights": weights}
 
 
+def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) -> dict[str, Any]:
+    """Train one adapter per embedding dimension. Mixed 128/512 pairs never share a model."""
+    by_dim: dict[int, list[dict[str, Any]]] = {}
+    skipped_mixed = 0
+    for p in pairs:
+        da = int(np.asarray(p["a"]).reshape(-1).shape[0])
+        db = int(np.asarray(p["b"]).reshape(-1).shape[0])
+        if da != db:
+            skipped_mixed += 1
+            continue
+        by_dim.setdefault(da, []).append(p)
+
+    models: dict[int, dict[str, Any]] = {}
+    reasons = []
+    any_active = False
+    same_total = sum(1 for p in pairs if p.get("same"))
+    diff_total = sum(1 for p in pairs if not p.get("same"))
+    for dim, group in sorted(by_dim.items()):
+        trained = _train_one_dim(group, holdout_ratio=holdout_ratio)
+        models[dim] = trained
+        if trained["status"].get("active"):
+            any_active = True
+        reasons.append(f"{dim}D: {trained['status'].get('reason')}")
+
+    status = {
+        "version": ADAPTER_VERSION,
+        "same_labels": same_total,
+        "diff_labels": diff_total,
+        "active": any_active,
+        "reason": "; ".join(reasons) if reasons else "No usable training pairs",
+        "dims": {str(dim): models[dim]["status"] for dim in models},
+        "skipped_mixed_dim_pairs": skipped_mixed,
+        "held_out_false_merges_adapter": None,
+        "held_out_false_merges_baseline": None,
+    }
+    weights_by_dim = {
+        dim: models[dim]["weights"]
+        for dim in models
+        if models[dim].get("weights") is not None and models[dim]["status"].get("active")
+    }
+    # Backward-compatible single weights field: prefer 512-D, else the only active dim.
+    weights = None
+    if 512 in weights_by_dim:
+        weights = weights_by_dim[512]
+    elif len(weights_by_dim) == 1:
+        weights = next(iter(weights_by_dim.values()))
+    return {"status": status, "weights": weights, "weights_by_dim": weights_by_dim}
+
+
 def save_adapter(conn: Any, trained: dict[str, Any]) -> dict[str, Any]:
     status = dict(trained["status"])
-    weights = trained.get("weights")
+    weights_by_dim = dict(trained.get("weights_by_dim") or {})
     conn.execute("DELETE FROM grouping_adapter")
-    conn.execute(
-        """
-        INSERT INTO grouping_adapter (id, version, active, weights, status_json, updated_at)
-        VALUES (1, ?, ?, ?, ?, ?)
-        """,
-        (
-            ADAPTER_VERSION,
-            1 if status.get("active") else 0,
-            weights.astype(np.float32).tobytes() if weights is not None else None,
-            json.dumps(status),
-            time.time(),
-        ),
-    )
+    now = time.time()
+    if not weights_by_dim and trained.get("weights") is not None:
+        w = np.asarray(trained["weights"], dtype=np.float32)
+        weights_by_dim[int(w.shape[0])] = w
+    if not weights_by_dim:
+        conn.execute(
+            """
+            INSERT INTO grouping_adapter (id, version, active, weights, status_json, updated_at, dim)
+            VALUES (1, ?, 0, NULL, ?, ?, 0)
+            """,
+            (ADAPTER_VERSION, json.dumps(status), now),
+        )
+        return status
+    row_id = 1
+    for dim, weights in sorted(weights_by_dim.items()):
+        conn.execute(
+            """
+            INSERT INTO grouping_adapter (id, version, active, weights, status_json, updated_at, dim)
+            VALUES (?, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                row_id,
+                ADAPTER_VERSION,
+                np.asarray(weights, dtype=np.float32).tobytes(),
+                json.dumps(status),
+                now,
+                int(dim),
+            ),
+        )
+        row_id += 1
     return status
 
 
 def load_adapter(conn: Any) -> dict[str, Any]:
+    empty = {"active": False, "weights": None, "weights_by_dim": {}, "status": {"active": False, "reason": "No adapter trained"}}
     if not _table_exists(conn, "grouping_adapter"):
-        return {"active": False, "weights": None, "status": {"active": False, "reason": "No adapter trained"}}
-    row = conn.execute("SELECT version, active, weights, status_json FROM grouping_adapter WHERE id = 1").fetchone()
-    if not row:
-        return {"active": False, "weights": None, "status": {"active": False, "reason": "No adapter trained"}}
-    status = json.loads(row["status_json"] or "{}")
-    weights = np.frombuffer(row["weights"], dtype=np.float32) if row["weights"] else None
-    return {"active": bool(row["active"]) and weights is not None, "weights": weights, "status": status, "version": int(row["version"])}
+        return empty
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(grouping_adapter)").fetchall()}
+    if "dim" in cols:
+        rows = conn.execute("SELECT version, active, weights, status_json, dim FROM grouping_adapter ORDER BY id").fetchall()
+    else:
+        rows = conn.execute("SELECT version, active, weights, status_json, 0 AS dim FROM grouping_adapter ORDER BY id").fetchall()
+    if not rows:
+        return empty
+    status = json.loads(rows[0]["status_json"] or "{}")
+    weights_by_dim: dict[int, np.ndarray] = {}
+    active = False
+    fallback = None
+    version = ADAPTER_VERSION
+    for row in rows:
+        version = int(row["version"] or ADAPTER_VERSION)
+        if not row["weights"]:
+            continue
+        vec = np.frombuffer(row["weights"], dtype=np.float32)
+        dim = int(row["dim"] or vec.shape[0])
+        if dim <= 0:
+            dim = int(vec.shape[0])
+        if bool(row["active"]):
+            weights_by_dim[dim] = vec
+            active = True
+            fallback = vec
+    primary = weights_by_dim.get(512)
+    if primary is None:
+        primary = weights_by_dim.get(128, fallback)
+    return {
+        "active": active and bool(weights_by_dim),
+        "weights": primary,
+        "weights_by_dim": weights_by_dim,
+        "status": status,
+        "version": version,
+    }
 
 
 def reset_adapter(conn: Any) -> dict[str, Any]:
@@ -206,10 +309,27 @@ def reset_adapter(conn: Any) -> dict[str, Any]:
     return {"active": False, "reason": "Adapter reset"}
 
 
+def weights_for_dim(adapter: dict[str, Any], dim: int) -> Optional[np.ndarray]:
+    by_dim = adapter.get("weights_by_dim") or {}
+    if dim in by_dim:
+        return by_dim[dim]
+    weights = adapter.get("weights")
+    if weights is not None and int(np.asarray(weights).shape[0]) == int(dim):
+        return np.asarray(weights, dtype=np.float32)
+    return None
+
+
 def apply_adapter(vec: np.ndarray, weights: Optional[np.ndarray]) -> np.ndarray:
-    if weights is None or int(weights.shape[0]) != int(vec.shape[0]):
+    if weights is None or int(weights.shape[0]) != int(np.asarray(vec).reshape(-1).shape[0]):
         return _l2(vec)
-    return _l2(np.asarray(vec, dtype=np.float32) * weights)
+    return _l2(np.asarray(vec, dtype=np.float32).reshape(-1) * weights)
+
+
+def apply_adapter_for_vec(vec: np.ndarray, adapter: Optional[dict[str, Any]]) -> np.ndarray:
+    if not adapter or not adapter.get("active"):
+        return _l2(vec)
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    return apply_adapter(arr, weights_for_dim(adapter, int(arr.shape[0])))
 
 
 def _table_exists(conn: Any, name: str) -> bool:

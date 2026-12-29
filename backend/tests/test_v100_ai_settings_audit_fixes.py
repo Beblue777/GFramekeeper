@@ -292,14 +292,15 @@ def test_schema3_migrates_vlm_tagger_to_clip_but_keeps_later_manual_choice(tmp_p
         encoding="utf-8",
     )
     store = ConfigStore(data_dir)
-    assert store.config.config_schema == 3
+    assert store.config.config_schema == 4
     assert store.config.ai.selected_tagger == "clip-vit-b32"
     assert store.config.ai.use_vision_for_faces is True
     assert store.config.ai.combine_adult_with_clip is True
     assert store.config.ai.review_mode == "selective"
+    assert store.config.ai.enable_incremental_grouping is False
 
     store.update_ai(selected_tagger="multi-model-vision")
     reopened = ConfigStore(data_dir)
-    assert reopened.config.config_schema == 3
+    assert reopened.config.config_schema == 4
     assert reopened.config.ai.selected_tagger == "multi-model-vision"
     assert reopened.config.ai.use_vision_for_faces is True

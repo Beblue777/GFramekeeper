@@ -4,6 +4,34 @@ Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Face Scan and Auto Grouping audit fixes
+
+**Completed** — Fixed the Face Scan and Auto Grouping accuracy, queue, adapter, calibration, and index bugs found in the schema-16 audit. Version pins stay 1.0.8 / companion build 1008. Schema is 17. No installer, patch, or Xcode package was built.
+
+PRs #8 and #11 left several unsafe or unfinished paths. Incremental Auto-group defaulted ON and Face Scan used it, with a 0.56 SFace floor and prototype-max matching, so lookalikes could merge. Global graph used 0.42/0.52 floors and skipped Vision veto, 512-D contradiction, and full cannot-link repair. The Face Scan queue and GPU batching toggles did not drive scanning or recognizer batches. Extra Face Scan samplers dropped detectable faces with the blur gate. Adapter training crashed on mixed 128/512-D labels. Calibration opened Super User copies unencrypted and reused the same labels as must-links. The incremental index went stale after merge/split and mixed embedding dimensions could hide matches.
+
+What changed:
+
+- Face Scan always finishes with full `auto_group_saved_faces`. Incremental stays available, defaults OFF, and now uses the same named-actress, cannot-link, 512-D contradiction, consensus-prototype, and stricter SFace/512-D floors. Config schema 4 turns incremental off once on existing installs.
+- Blur gate is consistent across coarse, scene, co-star, and face-first samples, with the Laplacian floor recalibrated from 12 to 6 so short off-grid faces are kept.
+- Index rebuilds after merge, split, separate, move, adapter retrain/reset, and full grouping. Search is per embedding dimension. Incremental candidate SQL no longer uses a correlated `COUNT(*)`.
+- Scan-new and scan-folder enqueue through the Face Scan queue. Pause waits between videos, resume drains the queue, and cancel stops the running scan.
+- GPU batching now batches W600K/AdaFace crops when enabled, with per-crop fallback. Hardware decode probes are cached.
+- Adapter trains per dimension, holds calibration labels out of training, and applies the matching weights in legacy, graph, incremental, and the index.
+- Calibration copies open with the profile encryption key, scores a held-out label split, and runs the mode the user actually uses. Applied thresholds include graph and incremental floors.
+- Global graph uses blocked GEMM, safer floors (SFace 0.62 / 512-D 0.50), full cannot-link repair, named-actress repair, Vision veto, 512-D contradiction, and anti-chaining.
+- Prototype consensus can no longer merge on one lucky prototype. `enable_multi_prototypes` now controls whether prototypes are kept and used.
+- Sheet rescan reads `appearance_blob`. Exemplar sharpness/quality floors were relaxed for real video crops. Calibration actress ids remap after merges.
+- Added `backend/tests/test_v113_grouping_golden_audit.py`, which fails on any false merge across legacy/graph/incremental, SFace-only and 512-D, adapter on/off, and sheet-only cases.
+
+Touched: `backend/framekeep/__init__.py`, `api.py`, `config.py`, `db.py`, `face_quality.py`, `face_scan_queue.py`, `graph_cluster.py`, `grouping.py`, `grouping_adapter.py`, `grouping_calibration.py`, `hwaccel.py`, `incremental_grouping.py`, `prototypes.py`, `thumbnails.py`, `vector_index.py`, grouping tests, `scripts/bench_incremental_grouping.py`, `frontend/src/components/AISettingsView.tsx`, `HANDOFF.md`.
+
+**Current state** — New golden tests passed. Frontend Vitest passed 40 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 268 passed before the last speed-only index/graph edits; grouping suites were re-run after those edits. Remaining failures are the existing VM limits: `h264_nvenc` without CUDA, plus two checks that also fail on unmodified `main` once the ONNX packs are present (`test_029_version_bundled_packs_and_real_onnx_inference` tracklet fixture, `test_metadata_tags_ignore_source_root_and_keep_relative_folders`). Live preview confirmed Incremental Auto-group off, Legacy pairwise selected, and queue pause/resume notices. After-fix Olivetti 512-D: legacy/incremental precision 1.00 recall 0.987, graph precision 1.00 recall 0.992, zero false merges. SFace-only incremental false merges went from 36 to 0. 5k bench: full 1.17s, incremental 11.8s, graph 0.85s.
+
+**Next step** — On Windows: update, leave Incremental Auto-group off, download AdaFace IR-101 if wanted, run Face Scan, then Auto-group saved faces. Turn Folder-assisted grouping off for studio/series folders. Use Job Status to pause or resume the Face Scan queue. Package only if the user asks.
+
+**Watchouts** — Existing schema-16 databases migrate to 17 on open and gain `grouping_adapter.dim`. Config schema 4 turns incremental off once; a later explicit ON is kept. Face Scan revision is unchanged. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### Body cues, adapter, prototypes, incremental grouping, and Face Scan queue
 
 **Completed** — Added within-scene body cues, an on-device grouping adapter, multi-prototype actress profiles, incremental Auto-group with a persisted vector index, and GPU/hwaccel/queue Face Scan plumbing. Version pins stay 1.0.8 / companion build 1008. Schema is 16. No installer, patch, or Xcode package was built. Sheet-serving and playback code were left alone.
