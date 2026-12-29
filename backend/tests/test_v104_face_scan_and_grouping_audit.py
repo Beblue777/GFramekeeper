@@ -187,7 +187,7 @@ def _seed_obs(
 
 # 1. Schema v11 migration & multi-video actress_exclusions
 def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
-    assert APP_VERSION == "1.0.7"
+    assert APP_VERSION == "1.0.8"
     assert SCHEMA_VERSION == 13
 
     # Create a real v10 database by opening ProfileDatabase, rolling back migration 11 to v10 layout, then re-opening

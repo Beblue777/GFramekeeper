@@ -149,7 +149,7 @@ export const App: React.FC = () => {
   const [showSaveCollectionModal, setShowSaveCollectionModal] = useState(false);
 
   // Shared collections, sources, jobs, downloads, toasts
-  const [appVersion, setAppVersion] = useState('1.0.7');
+  const [appVersion, setAppVersion] = useState('1.0.8');
   const [profileSwitching, setProfileSwitching] = useState(false);
   const [backendReady, setBackendReady] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);

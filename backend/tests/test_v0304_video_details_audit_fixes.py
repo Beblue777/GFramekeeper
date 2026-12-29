@@ -51,7 +51,7 @@ def _setup_scanned_video(tmp_path: Path):
 
 
 def test_v0304_slash_tag_delete_reject_restore_and_legacy_routes(tmp_path: Path):
-    assert APP_VERSION == "1.0.7"
+    assert APP_VERSION == "1.0.8"
     rt, client, vid, _src, _vp = _setup_scanned_video(tmp_path)
     try:
         # 1. Manual slash tag via query-param routes

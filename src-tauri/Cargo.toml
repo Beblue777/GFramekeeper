@@ -1,6 +1,6 @@
 [package]
 name = "framekeep"
-version = "1.0.7"
+version = "1.0.8"
 description = "GFramekeep Windows-first video catalogue desktop shell"
 authors = ["Framekeep"]
 edition = "2021"

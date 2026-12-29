@@ -1,7 +1,7 @@
 """Framekeep core backend package."""
 
 APP_NAME = "GFramekeep"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 SCHEMA_VERSION = 13
 PROFILES = ("default", "superuser")
 MIN_DURATION_SECONDS = 120.0

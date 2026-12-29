@@ -1,8 +1,10 @@
-# GFramekeep 1.0.7 — Install & Update Guide
+# GFramekeep 1.0.8 — Install & Update Guide
 
 ## 1. Clean Windows PC Installation & Automatic Framekeep Migration
 
-Run `GFramekeep-1.0.7-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA%\Programs\GFramekeep\GFramekeep.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+Run `GFramekeep-1.0.8-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA%\Programs\GFramekeep\GFramekeep.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+
+> **New in 1.0.8** (Schema 13, Companion Build 1008) — Auto Grouping review queue, pinned face anchors, denser Face Scan around frontal windows, Videos tab catalogue controls, AI Settings tabs, PC HLS fallback, and Continue Watching.
 
 > **New in 1.0.7** (Schema 12, Companion Build 1007) — Face Scan snaps Video Details face thumbnails from the scanned frame timestamps. PC and iOS resume playback from the saved position after an app restart.
 
@@ -38,10 +40,10 @@ When upgrading from **Framekeep**, the installer and app automatically:
 - To create your encrypted **Super User** profile, click **Super User** in the top-left sidebar and set a password (minimum 8 characters; Argon2id key derivation encrypts both the SQLCipher database and private thumbnails/face crops/screenshot sheets).
 - If an older single-library database is detected, GFramekeep prompts you to explicitly choose **Default** or **Super User** before moving any contents.
 
-## 3. Applying a Small Cumulative Patch (`GFramekeep-1.0.7-patch.zip`)
-From an installed Framekeep/GFramekeep 0.15.0–1.0.6 folder:
+## 3. Applying a Small Cumulative Patch (`GFramekeep-1.0.8-patch.zip`)
+From an installed Framekeep/GFramekeep 0.15.0–1.0.7 folder:
 ```powershell
-"<InstallDir>\runtime\python\python.exe" apply_patch.py GFramekeep-1.0.7-patch.zip "<InstallDir>"
+"<InstallDir>\runtime\python\python.exe" apply_patch.py GFramekeep-1.0.8-patch.zip "<InstallDir>"
 ```
 The patcher validates target compatibility, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
 

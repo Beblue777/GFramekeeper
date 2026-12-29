@@ -1,8 +1,24 @@
 # GFramekeep handoff
 
-Updated 28 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 29 December 2026, 01:10 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### GFramekeep 1.0.8 release
+
+**Completed** — Packaged the post-1.0.7 catalogue work: face review queue, pinned anchors, denser Face Scan, Videos tab controls, AI Settings tabs, PC HLS fallback, Continue Watching, and the review-queue/HLS/UX audit fixes. Version pins are 1.0.8 / companion build 1008 / schema 13. Updated `backend/`, `frontend/`, `src-tauri/`, `companion/GFramekeep/`, `scripts/create_patch.py`, `scripts/package_installer.nsi`, `scripts/package_release.py`, `README.md`, `docs/BUILD.md`, `docs/INSTALL_AND_UPDATE.md`, and this handoff. The installer, cumulative patch, Xcode source ZIP, SHA-256 checksums, and release manifest are in `dist/` outside Git. Previous 1.0.7 outputs were saved in `.toolchains/dist-1.0.7/`.
+
+**Current state** — All 216 backend, 36 UI, and 10 Rust tests passed. TypeScript, Vite, and the Tauri release build passed. The executable is `src-tauri/target/release/GFramekeep.exe` (3.76 MB). The isolated clean-PC runtime verified six bundled packs. Packaging wrote:
+
+- `dist/GFramekeep-1.0.8-x64-setup.exe` — 518,528,384 bytes, SHA-256 `988bfa4f2919ac5b59196c0c8be565ac11419e63278a340beed343fa3e51c1f2`
+- `dist/GFramekeep-1.0.8-patch.zip` — 2,253,341 bytes, SHA-256 `177b17ec6e2130d93f8c1ec788bb9230c3b7bc8e1ef147952ec22438cb075b85`
+- `dist/GFramekeepCompanion-1.0.8-Xcode.zip` — 798,451 bytes, SHA-256 `7b4639337aa8e7c6f62e5366897dd0f8df7feb461d083971e3848977cd120d73`
+
+All three hashes match `dist/RELEASE_CHECKSUMS.txt`, and both ZIPs open. The live 1.0.7 worker on port 18421 and the installed app were left running.
+
+**Next step** — After the user chooses to update, install `dist/GFramekeep-1.0.8-x64-setup.exe` or apply the patch. Then review suggested merges, pin face anchors, hover/select videos, and play a file that falls back from direct play to HLS. Compile the Xcode archive on a Mac before shipping the companion.
+
+**Watchouts** — No live install. The Xcode archive needs a Mac to compile and sign. `hls.js` had to be installed into `frontend/node_modules` because it was listed in `package.json` after the pull. Linker warnings for missing debug symbols were nonfatal.
 
 ### Audit fixes for review queue, HLS fallback, and catalogue UX
 

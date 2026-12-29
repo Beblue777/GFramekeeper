@@ -1,4 +1,4 @@
-"""Build GFramekeep-1.0.7-patch.zip containing the combined 0.15.1–1.0.7 backend modules,
+"""Build GFramekeep-1.0.8-patch.zip containing the combined 0.15.1–1.0.8 backend modules,
 desktop binary (when built), atomic patch applier, and SHA-256 compatibility manifest.
 """
 
@@ -60,8 +60,8 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
             })
 
         manifest = {
-            "patch_id": "gframekeep-1.0.7-cumulative",
-            "target_version": "1.0.7",
+            "patch_id": "gframekeep-1.0.8-cumulative",
+            "target_version": "1.0.8",
             "includes": [
                 "0.15.1 scalable actress grouping improvements",
                 "0.15.2 remote-setting persistence across relaunch and forced kill",
@@ -97,8 +97,9 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
                 "1.0.5 Catalogue search, model checksum, and grouping stability release: Unicode/_/% search matching with Retry and cached-result labels, AdaFace IR-101 and StashTag SHA-256 pins corrected from Hugging Face Xet hashes, update checks treating 64-character ETags as revision IDs, FC2 multipart IDs kept when a part suffix follows the catalog number, unnamed folder/filename-corroborated groups preserved across a second auto-group, videos_reassigned counted from actual primary-actress changes, empty llama-server vision replies reported clearly, renamed/moved videos relinked during folder scans, CLIP default tagging with stale-tag cleanup, and AI Settings feature guidance",
                 "1.0.6 Actress Auto Grouping keeps co-stars separate, preserves manual corrections during rescans, and avoids reprocessing unchanged face data. Large groups use less memory.",
                 "1.0.7 Face Scan snaps Video Details face thumbnails from the scanned frame timestamps. PC and iOS resume playback from the saved position after an app restart.",
+                "1.0.8 Face review queue, pinned face anchors, Videos tab catalogue controls, AI Settings tabs, PC HLS playback fallback, and Continue Watching resume.",
             ],
-            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6"],
+            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7"],
             "required_markers": ["backend/framekeep/__init__.py"],
             "unsupported_modules": ["legacy_v012_monolith.dll", "unsupported_custom_worker.pyd"],
             "files": manifest_files,
@@ -115,5 +116,5 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    info = build_patch_zip(ROOT / "dist" / "GFramekeep-1.0.7-patch.zip")
+    info = build_patch_zip(ROOT / "dist" / "GFramekeep-1.0.8-patch.zip")
     print(json.dumps(info, indent=2))

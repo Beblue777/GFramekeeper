@@ -4192,8 +4192,8 @@ struct CompanionSecuritySettingsView: View {
                         .font(.caption)
                     }
                 }
-                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.7"
-                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1007"
+                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.8"
+                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1008"
                 Text("GFramekeep \(ver) (Build \(build))").font(.caption2).foregroundStyle(.secondary)
                 Button("Sign Out (Keep Trusted Pairing)") {
                     Task { await appState.signOut() }
