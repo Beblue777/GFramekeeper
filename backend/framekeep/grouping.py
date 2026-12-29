@@ -56,8 +56,10 @@ from .crypto import read_profile_asset, write_profile_asset
 from .db import ProfileDatabase
 from .media import check_source_root_availability
 from .sheets import iter_sheet_fullres_tiles, load_sheet_bytes_safe, resolve_sheet_path
+from .appearance import appearance_descriptor, appearance_to_bytes, body_cue_can_link
 from .face_quality import face_quality_score, observation_is_exemplar_quality
 from .face_sampling import plan_costar_sample_times, plan_scene_sample_times
+from .hwaccel import extract_frame_hwaccel
 from .thumbnails import (
     DetectedFace,
     FaceEngine,
@@ -3786,7 +3788,90 @@ def _assign_within_video_groups(
     return observations, sorted(same_frame_pairs)
 
 
-FACE_DETECTOR_SCAN_REV = "det1102"
+def _rebuild_all_prototypes(db: ProfileDatabase) -> None:
+    from .prototypes import build_prototypes, persist_actress_prototypes
+    with db.tx() as conn:
+        if not _table_exists(conn, "actress_prototypes"):
+            return
+        aids = [int(r[0]) for r in conn.execute("SELECT id FROM actresses").fetchall()]
+        for aid in aids:
+            rows = conn.execute(
+                """
+                SELECT embedding, emb_w600k, emb_adaface, crop_asset_rel, id
+                FROM face_observations
+                WHERE actress_id = ? AND eligible_cross_video = 1
+                """,
+                (aid,),
+            ).fetchall()
+            mats = []
+            crops = []
+            pinned = set()
+            if _table_exists(conn, "actress_anchor_faces"):
+                pinned = {int(r[0]) for r in conn.execute(
+                    "SELECT observation_id FROM actress_anchor_faces WHERE actress_id = ? AND observation_id IS NOT NULL",
+                    (aid,),
+                )}
+            pin_mask = []
+            for r in rows:
+                blob = r["emb_adaface"] or r["emb_w600k"] or r["embedding"]
+                if not blob:
+                    continue
+                mats.append(_bytes_to_emb(blob))
+                crops.append(r["crop_asset_rel"])
+                pin_mask.append(int(r["id"]) in pinned)
+            if not mats:
+                continue
+            dim = mats[0].shape[0]
+            kept = [(m, c, p) for m, c, p in zip(mats, crops, pin_mask) if m.shape[0] == dim]
+            proto = build_prototypes(np.stack([k[0] for k in kept], axis=0), pinned_mask=np.array([k[2] for k in kept]))
+            persist_actress_prototypes(conn, aid, proto, [k[1] for k in kept][: len(proto)])
+
+
+def _apply_body_cue_within_video_links(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Relink weak same-scene tracks using body/outfit/hair cues. Never crosses videos."""
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for obs in observations:
+        groups[int(obs.get("local_group") or 0)].append(obs)
+    ids = sorted(groups)
+    parent = {gid: gid for gid in ids}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    linked = False
+    for i, ga in enumerate(ids):
+        for gb in ids[i + 1 :]:
+            frames_a = {m.get("frame_key") for m in groups[ga]}
+            if any(m.get("frame_key") in frames_a for m in groups[gb]):
+                continue
+            hit = False
+            for oa in groups[ga]:
+                for ob in groups[gb]:
+                    if body_cue_can_link(oa, ob):
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                ra, rb = find(ga), find(gb)
+                if ra != rb:
+                    parent[rb] = ra
+                    linked = True
+                    for member in groups[ga] + groups[gb]:
+                        member["body_cue_link"] = True
+    if not linked:
+        return observations
+    remap = {gid: find(gid) for gid in ids}
+    compact = {old: i for i, old in enumerate(sorted(set(remap.values())))}
+    for obs in observations:
+        obs["local_group"] = compact[remap[int(obs.get("local_group") or 0)]]
+    return observations
+
+
+FACE_DETECTOR_SCAN_REV = "det1103"
 
 
 def scan_video_faces(
@@ -3944,6 +4029,12 @@ def scan_video_faces(
                 continue
 
             bbox = [face.x, face.y, face.w, face.h]
+            appearance = None
+            if bool(getattr(ai_cfg, "enable_body_cues", True)):
+                try:
+                    appearance = appearance_descriptor(bgr, bbox)
+                except Exception:
+                    appearance = None
             tracklet_id: Optional[str] = None
             if prev_burst_obs is not None:
                 best_iou = 0.0
@@ -3990,6 +4081,8 @@ def scan_video_faces(
                 "detector_kind": det_kind,
                 "tracklet_id": tracklet_id,
                 "sheet_sig": current_sheet_sig if source_kind == "sheet_tile" else None,
+                "appearance": appearance,
+                "video_id": video_id,
             }
             observations.append(rec)
             added.append(rec)
@@ -4049,7 +4142,10 @@ def scan_video_faces(
                             if ok and f is not None and f.size > 0:
                                 frame = f
                     if frame is None:
-                        frame = _extract_frame_ffmpeg(video_path, ts)
+                        if bool(getattr(ai_cfg, "enable_hwaccel_frames", True)):
+                            frame, _hw = extract_frame_hwaccel(video_path, ts)
+                        else:
+                            frame = _extract_frame_ffmpeg(video_path, ts)
                     last_ts = ts
                     if frame is not None:
                         fk = f"v{video_id}:f{idx}" if b_idx == 0 else f"v{video_id}:f{idx}_b{b_idx}"
@@ -4307,6 +4403,8 @@ def scan_video_faces(
             })
         combined = core_synthetic + observations
         combined_assigned, sheet_sf_pairs = _assign_within_video_groups(combined)
+        if bool(getattr(ai_cfg, "enable_body_cues", True)):
+            combined_assigned = _apply_body_cue_within_video_links(combined_assigned)
         for o in combined_assigned:
             if o.get("_existing") and o.get("_existing_aid") is not None:
                 core_lg_to_aid.setdefault(int(o["local_group"]), int(o["_existing_aid"]))
@@ -4498,6 +4596,8 @@ def scan_video_faces(
 
     # Deduplicate & within-video anchor observations
     observations, local_same_frame = _assign_within_video_groups(observations)
+    if bool(getattr(ai_cfg, "enable_body_cues", True)):
+        observations = _apply_body_cue_within_video_links(observations)
 
     # Pre-compute group ranking & write all JPEG face crops OUTSIDE db.tx() so UI browsing stays snappy!
     now = time.time()
@@ -4795,6 +4895,14 @@ def scan_video_faces(
                     now,
                 ),
             )
+            if o.get("appearance") is not None:
+                try:
+                    conn.execute(
+                        "UPDATE face_observations SET appearance_blob = ? WHERE video_id = ? AND frame_key = ? AND crop_asset_rel = ?",
+                        (appearance_to_bytes(o.get("appearance")), video_id, o.get("frame_key"), crop_rel),
+                    )
+                except Exception:
+                    pass
 
         # Record same-frame exclusions between persisted groups
         for lg_a, lg_b in local_same_frame:
@@ -6825,6 +6933,17 @@ def auto_group_saved_faces(
 
         if not embs_list:
             continue
+        if bool(getattr(ai_cfg, "enable_grouping_adapter", True)):
+            try:
+                from .grouping_adapter import apply_adapter, load_adapter
+                with db.read() as _aconn:
+                    _ad = load_adapter(_aconn)
+                if _ad.get("active") and _ad.get("weights") is not None:
+                    embs_list = [apply_adapter(v, _ad["weights"]) if v.shape[0] == _ad["weights"].shape[0] else v for v in embs_list]
+                    w600k_list = [apply_adapter(v, _ad["weights"]) if v is not None and v.shape[0] == _ad["weights"].shape[0] else v for v in w600k_list]
+                    ada_list = [apply_adapter(v, _ad["weights"]) if v is not None and v.shape[0] == _ad["weights"].shape[0] else v for v in ada_list]
+            except Exception:
+                pass
 
         # Only attach aux_embeddings when all exemplars in this unified video/actress pool share one secondary model
         distinct_mids = {m for m in aux_mids if m}
@@ -7136,7 +7255,18 @@ def auto_group_saved_faces(
         "face_ensemble_stack": stack_info,
         "clustering_mode": clustering_mode,
         "prefer_512d_backbone": prefer_512d,
+        "grouping_mode": "full",
     }
+    try:
+        from .incremental_grouping import sync_index_after_identity_change
+        sync_index_after_identity_change(db, config_store, profile)
+    except Exception:
+        pass
+    if bool(getattr(ai_cfg, "enable_multi_prototypes", True)):
+        try:
+            _rebuild_all_prototypes(db)
+        except Exception:
+            pass
     if vision_warning:
         summary["vision_warning"] = vision_warning
     if cancel_check and cancel_check():
@@ -7256,6 +7386,7 @@ def run_face_scan_job(
         }
 
     skip_grouping = videos_scanned == 0
+    resume_full_grouping = False
     if skip_grouping:
         # Finish grouping left behind by a cancelled or failed face job.
         with db.read() as conn:
@@ -7269,6 +7400,7 @@ def run_face_scan_job(
             ).fetchone()
         if last_face_job is not None and str(last_face_job["status"]) != "completed":
             skip_grouping = False
+            resume_full_grouping = True
     if skip_grouping:
         return {
             "scope": scope,
@@ -7294,7 +7426,11 @@ def run_face_scan_job(
             "video_errors": video_errors,
         }
 
-    group_summary = auto_group_saved_faces(
+    group_fn = auto_group_saved_faces
+    if (not resume_full_grouping) and bool(getattr(config_store.config.ai, "enable_incremental_grouping", True)):
+        from .incremental_grouping import incremental_group_saved_faces
+        group_fn = incremental_group_saved_faces
+    group_summary = group_fn(
         db=db,
         config_store=config_store,
         profile=profile,

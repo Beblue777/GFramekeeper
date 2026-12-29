@@ -619,6 +619,51 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_calibration_label ON grouping_calibration_labels(label, created_at DESC)",
         ],
     ),
+    (
+        16,
+        "Appearance cues, prototypes, adapter, and Face Scan queue",
+        [
+            "ALTER TABLE face_observations ADD COLUMN appearance_blob BLOB",
+            """
+            CREATE TABLE IF NOT EXISTS actress_prototypes (
+                actress_id INTEGER NOT NULL,
+                proto_index INTEGER NOT NULL,
+                embedding BLOB NOT NULL,
+                crop_asset_rel TEXT,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (actress_id, proto_index)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS grouping_adapter (
+                id INTEGER PRIMARY KEY,
+                version INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
+                weights BLOB,
+                status_json TEXT,
+                updated_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS face_scan_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                source_id INTEGER,
+                priority INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_face_scan_queue_status ON face_scan_queue(status, priority DESC, id)",
+            """
+            CREATE TABLE IF NOT EXISTS face_scan_queue_state (
+                id INTEGER PRIMARY KEY,
+                paused INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+        ],
+    ),
 ]
 
 
@@ -684,7 +729,11 @@ def run_migrations(conn: Any) -> int:
         conn.execute("BEGIN IMMEDIATE")
         try:
             for sql in statements:
-                conn.execute(sql)
+                try:
+                    conn.execute(sql)
+                except Exception as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
             conn.execute(
                 "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                 (version, desc, time.time()),

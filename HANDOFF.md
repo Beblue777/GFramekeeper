@@ -4,6 +4,24 @@ Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Body cues, adapter, prototypes, incremental grouping, and Face Scan queue
+
+**Completed** — Added within-scene body cues, an on-device grouping adapter, multi-prototype actress profiles, incremental Auto-group with a persisted vector index, and GPU/hwaccel/queue Face Scan plumbing. Version pins stay 1.0.8 / companion build 1008. Schema is 16. No installer, patch, or Xcode package was built. Sheet-serving and playback code were left alone.
+
+- Body/outfit/hair cues use a documented HSV + gradient descriptor of the hair and torso bands. They link weak faces only inside one video/scene and never merge across videos. Setting: **Body, outfit and hair cues**.
+- Same / Different / Split / Not this person / `vision_veto` / pinned anchors / calibration labels train a diagonal Mahalanobis adapter. It needs 6 Same and 6 Different labels, stays off if held-out false merges rise, and has Retrain / Reset in AI Settings.
+- Actresses keep up to 5 prototypes. A strong match to any prototype counts, with consensus so one prototype cannot bridge two people. Actress detail shows Face profiles when crops exist.
+- Incremental Auto-group matches new singleton videos against the persisted index (FAISS/hnswlib if present, numpy otherwise). Face Scan uses incremental grouping when the setting is on; a cancelled scan still finishes with a full regroup. Full Auto-group remains available.
+- Face Scan frame extraction can try CUDA / D3D11VA / DXVA2 and falls back to software. Recognizer batching stays behind **GPU batching**. A persistent Face Scan queue supports pause / resume / cancel and survives worker restarts.
+
+Touched: `backend/framekeep/appearance.py`, `backend/framekeep/grouping_adapter.py`, `backend/framekeep/prototypes.py`, `backend/framekeep/vector_index.py`, `backend/framekeep/incremental_grouping.py`, `backend/framekeep/hwaccel.py`, `backend/framekeep/face_scan_queue.py`, `backend/framekeep/grouping.py`, `backend/framekeep/graph_cluster.py`, `backend/framekeep/actress_cleanup.py`, `backend/framekeep/db.py`, `backend/framekeep/config.py`, `backend/framekeep/api.py`, `backend/framekeep/__init__.py`, `backend/tests/test_v112_body_adapter_index_queue.py`, schema assertions, `scripts/bench_incremental_grouping.py`, `frontend/src/components/AISettingsView.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/JobStatusView.tsx`, `frontend/src/test/adapter-queue.test.tsx`, `HANDOFF.md`.
+
+**Current state** — Merged latest `main`, including the iOS HLS playlist fix. The only conflict was `HANDOFF.md`, resolved by keeping both new sections. New backend tests in `test_v112_body_adapter_index_queue.py` passed (8). Frontend Vitest passed 40 tests after merging `main`. `tsc && vite build` passed. Full backend pytest on this Linux VM before the merge: 223 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Synthetic 5k benchmark: incremental 0.79s, full 1.12s, batched 512-D scoring 0.0011s vs unbatched 0.085s, numpy index. Live preview confirmed the new Face & Grouping toggles, adapter Retrain/Reset, and queue pause/resume notices.
+
+**Next step** — On Windows: leave the new defaults on, label at least 6 Same and 6 Different pairs then Retrain, run Face Scan so incremental grouping and 512-D backfill run, and use Job Status to pause/resume the queue. Switch to full Auto-group when you want a catalogue-wide regroup. Package only if the user asks.
+
+**Watchouts** — Existing schema-15 databases migrate to 16 on open. Face Scan revision is now `det1103`. Adapter stays inactive until the label minimum and held-out guard pass. Body cues never cross videos. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### iOS in-app player stream error
 
 **Completed** — Fixed companion in-app playback failing as soon as the user opened a video. Version pins stay 1.0.8 / companion build 1008. Schema stays 15. No installer, patch, or Xcode package was built.

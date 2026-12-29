@@ -58,7 +58,24 @@ def cluster_groups_global_graph(
     else:
         mat = np.stack(anchors, axis=0).astype(np.float32)
         kind = kinds[0]
-    sims = mat @ mat.T
+    # Prototype-aware similarity: a strong match to any prototype counts, but
+    # consensus still caps a single lucky prototype from bridging two people.
+    try:
+        from .prototypes import build_prototypes, consensus_prototype_similarity
+        protos = []
+        for g in groups:
+            src = g.adaface_embeddings if kind == "adaface" and g.adaface_embeddings is not None else (
+                g.w600k_embeddings if kind == "w600k" and g.w600k_embeddings is not None else g.embeddings
+            )
+            protos.append(build_prototypes(src))
+        sims = np.zeros((n, n), dtype=np.float32)
+        for i in range(n):
+            sims[i, i] = 1.0
+            for j in range(i + 1, n):
+                s = consensus_prototype_similarity(protos[i], protos[j])
+                sims[i, j] = sims[j, i] = s
+    except Exception:
+        sims = mat @ mat.T
     floor = _edge_floor(kind, sface_floor=sface_floor, floor_512=floor_512)
     knn: list[set[int]] = [set() for _ in range(n)]
     for i in range(n):

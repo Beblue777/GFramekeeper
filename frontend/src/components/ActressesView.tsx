@@ -65,7 +65,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const detailAbortRef = useRef<AbortController | null>(null);
 
   // Drill-down detail state
-  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[]; merge_provenance?: MergeProvenance[] } | null>(null);
+  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[]; merge_provenance?: MergeProvenance[]; prototypes?: Array<{ proto_index: number; crop_asset_rel?: string | null }> } | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitPreview, setSplitPreview] = useState<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null } | null>(null);
   const [splitBusy, setSplitBusy] = useState(false);
@@ -638,6 +638,24 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </label>
           </div>
         </div>
+
+        {Array.isArray(detail.prototypes) && detail.prototypes.length > 0 && (
+          <div className="panel" data-testid="actress-prototypes">
+            <h3>Face profiles</h3>
+            <div style={{ display: 'flex', gap: 8, overflowX: 'auto' }}>
+              {detail.prototypes.map((p) => (
+                <div key={p.proto_index} style={{ textAlign: 'center' }}>
+                  {p.crop_asset_rel ? (
+                    <img src={assetUrl(profile, p.crop_asset_rel)} alt={`Profile ${p.proto_index + 1}`} style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 6 }} />
+                  ) : (
+                    <div style={{ width: 64, height: 64, borderRadius: 6, background: 'var(--bg-muted)' }} />
+                  )}
+                  <div style={{ fontSize: 11 }}>Profile {p.proto_index + 1}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Portrait Chooser (Scan Crops + Verified Catalogue Thumbnail Faces) */}
         <div className="panel">
