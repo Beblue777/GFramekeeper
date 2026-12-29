@@ -259,7 +259,13 @@ def test_tagger_switch_replaces_stale_visual_tags(tmp_path: Path, monkeypatch: A
                 (vid, now, now),
             )
         rt.config_store.update_ai(selected_tagger="clip-vit-b32")
-        monkeypatch.setattr(rt.analyzer, "_run_active_model_on_frames", lambda _frames: ([{"tag": "Outdoor", "confidence": 0.8, "source": "visual", "model_used": "clip-vit-b32"}], ["CLIP ViT-B/32"], 0))
+        monkeypatch.setattr(
+            rt.analyzer, "_run_active_model_on_frames",
+            lambda _frames, *, readiness=None, clip_readiness=None: (
+                [{"tag": "Outdoor", "confidence": 0.8, "source": "visual", "model_used": "clip-vit-b32"}],
+                ["CLIP ViT-B/32"], 0,
+            ),
+        )
         monkeypatch.setattr("framekeep.vision_ai._sample_video_frames", lambda *_a, **_k: [np.zeros((16, 16, 3), dtype=np.uint8)])
         rt.analyzer.analyze_video(db, vid, is_reanalyze=False)
         with db.read() as conn:

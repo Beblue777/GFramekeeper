@@ -742,6 +742,21 @@ class ModelRegistry:
         with self._manifest_lock:
             self._atomic_write_json(self.manifest_path(), manifest)
 
+    def update_manifest(self, mutator: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+        """Atomically load, mutate, and persist installed_packs.json under _manifest_lock."""
+        with self._manifest_lock:
+            p = self.manifest_path()
+            if p.exists():
+                try:
+                    manifest = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    manifest = {}
+            else:
+                manifest = {}
+            if mutator(manifest):
+                self._atomic_write_json(p, manifest)
+            return manifest
+
     def update_cache_path(self) -> Path:
         return self.config_store.model_dir() / "model_updates.json"
 
@@ -845,21 +860,28 @@ class ModelRegistry:
             manifest_file = (installed_entry.get("files") or {}).get(fspec.filename) or {}
 
             if fspec.sha256:
+                is_override_entry = (
+                    file_loc == "custom"
+                    and bool(manifest_file.get("upstream_override"))
+                    and manifest_file.get("size") == sz
+                    and bool(manifest_file.get("sha256"))
+                    and sz >= fspec.min_size_bytes
+                )
                 if sz != fspec.size_bytes:
                     # Allow verified override downloaded via update manager when recorded in manifest
-                    if (
-                        has_custom_override
-                        and manifest_file.get("upstream_override")
-                        and manifest_file.get("size") == sz
-                        and manifest_file.get("sha256")
-                        and sz >= fspec.min_size_bytes
-                    ):
-                        actual_sha = str(manifest_file["sha256"])
+                    if is_override_entry:
+                        expected_sha = str(manifest_file["sha256"]).lower()
+                        actual_sha = _sha256_file(found).lower() if verify_hash else self._sha256_cached(found, sz, mtime_ns).lower()
+                        if actual_sha != expected_sha:
+                            valid = False
                     else:
                         valid = False
-                elif verify_hash or manifest_file.get("sha256") != fspec.sha256 or manifest_file.get("size") != sz:
-                    actual_sha = _sha256_file(found) if verify_hash else self._sha256_cached(found, sz, mtime_ns)
-                    if actual_sha != fspec.sha256:
+                elif verify_hash or str(manifest_file.get("sha256") or "").lower() != fspec.sha256.lower() or manifest_file.get("size") != sz:
+                    actual_sha = (_sha256_file(found) if verify_hash else self._sha256_cached(found, sz, mtime_ns)).lower()
+                    if is_override_entry:
+                        if actual_sha != str(manifest_file["sha256"]).lower():
+                            valid = False
+                    elif actual_sha != fspec.sha256.lower():
                         valid = False
             else:
                 if sz < fspec.min_size_bytes:
@@ -908,15 +930,20 @@ class ModelRegistry:
         # Auto-record verified existing/bundled pack into manifest so YuNet+SFace reaches Ready cleanly
         # without ever re-triggering downloads in a loop.
         if ready and installed_entry.get("version") != pack.version and not update_available:
-            manifest[pack.id] = {
+            pack_record = {
                 "version": pack.version,
                 "files": {
                     fn: {"size": info["size_bytes"], "sha256": info["sha256"], "path": info["path"]}
                     for fn, info in resolved_files.items()
                 },
             }
+            def _auto_record(m: dict[str, Any]) -> bool:
+                if (m.get(pack.id) or {}).get("version") == pack.version:
+                    return False
+                m[pack.id] = pack_record
+                return True
             try:
-                self.save_manifest(manifest)
+                self.update_manifest(_auto_record)
             except OSError:
                 pass
 
@@ -1097,22 +1124,23 @@ class ModelRegistry:
                 elif is_ready and seen_etags:
                     # Remember the current remote revision token so later checks can
                     # detect same-size updates without treating Xet hashes as SHA-256.
-                    manifest = self.load_manifest()
-                    entry = dict(manifest.get(pack.id) or {})
-                    files_meta = dict(entry.get("files") or {})
-                    changed = False
-                    for filename, etag in seen_etags.items():
-                        meta = dict(files_meta.get(filename) or {})
-                        if not self._clean_etag(meta.get("etag")):
-                            meta["etag"] = etag
-                            files_meta[filename] = meta
-                            changed = True
-                    if changed:
-                        entry["files"] = files_meta
-                        if not entry.get("version"):
-                            entry["version"] = pack.version
-                        manifest[pack.id] = entry
-                        self.save_manifest(manifest)
+                    def _record_etags(m: dict[str, Any]) -> bool:
+                        entry = dict(m.get(pack.id) or {})
+                        files_meta = dict(entry.get("files") or {})
+                        changed = False
+                        for filename, etag in seen_etags.items():
+                            meta = dict(files_meta.get(filename) or {})
+                            if not self._clean_etag(meta.get("etag")):
+                                meta["etag"] = etag
+                                files_meta[filename] = meta
+                                changed = True
+                        if changed:
+                            entry["files"] = files_meta
+                            if not entry.get("version"):
+                                entry["version"] = pack.version
+                            m[pack.id] = entry
+                        return changed
+                    self.update_manifest(_record_etags)
 
         self.save_update_cache(cache)
         self.config_store.update_ai(last_model_update_check_at=now)
@@ -1172,10 +1200,12 @@ class ModelRegistry:
         if _is_under_dir(stage_dir, model_dir) and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-        manifest = self.load_manifest()
-        if pack_id in manifest:
-            manifest.pop(pack_id, None)
-            self.save_manifest(manifest)
+        def _remove_entry(m: dict[str, Any]) -> bool:
+            if pack_id in m:
+                m.pop(pack_id, None)
+                return True
+            return False
+        self.update_manifest(_remove_entry)
         self.clear_pack_update_flag(pack_id)
 
         updated_info = self.inspect_pack(pack_id)

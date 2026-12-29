@@ -31,6 +31,7 @@ export interface CachedEntry<T = any> {
 
 const MAX_ENTRIES = 80;
 const cache = new Map<string, CachedEntry<any>>();
+let cacheGen = 0;
 
 function makeKey(profile: ProfileId, epoch: number, path: string): string {
   return `${profile}:${epoch}:${path}`;
@@ -80,6 +81,7 @@ export function setCachedPage<T = any>(
  * When `hard` is true, evicts the entries completely.
  */
 export function invalidateProfileCache(profile: ProfileId, hard = false): void {
+  cacheGen += 1;
   for (const [k, entry] of Array.from(cache.entries())) {
     if (entry.profile !== profile) continue;
     if (hard) {
@@ -91,6 +93,7 @@ export function invalidateProfileCache(profile: ProfileId, hard = false): void {
 }
 
 export function clearAllClientCaches(): void {
+  cacheGen += 1;
   cache.clear();
 }
 
@@ -112,6 +115,7 @@ export async function fetchCachedPage<T extends CataloguePage<unknown>>(
   path: string,
   options: { signal?: AbortSignal; forceFresh?: boolean } = {},
 ): Promise<FetchCachedResult<T>> {
+  const gen = cacheGen;
   const existing = getCachedPage<T>(profile, epoch, path);
   const cond = await apiRequestConditional<T>(path, {
     etag: options.forceFresh ? null : (existing?.etag ?? null),
@@ -120,6 +124,16 @@ export async function fetchCachedPage<T extends CataloguePage<unknown>>(
   // A cancelled prefetch may finish decoding after a new search or a profile switch.
   options.signal?.throwIfAborted();
   if (cond.notModified && existing) {
+    const stillPresent = getCachedPage<T>(profile, epoch, path);
+    if (!stillPresent || gen !== cacheGen) {
+      const fresh = await apiRequestConditional<T>(path, { etag: null, signal: options.signal });
+      options.signal?.throwIfAborted();
+      if (fresh.data === undefined || fresh.data?.profile !== profile || fresh.data.epoch !== epoch || !Array.isArray(fresh.data.items)) {
+        throw new Error('Invalid catalogue page for this session');
+      }
+      if (gen === cacheGen) setCachedPage(profile, epoch, path, fresh.data, fresh.etag);
+      return { data: fresh.data, fromCache: false, notModified: false, etag: fresh.etag };
+    }
     return {
       data: existing.data,
       fromCache: true,
@@ -133,7 +147,9 @@ export async function fetchCachedPage<T extends CataloguePage<unknown>>(
   if (cond.data?.profile !== profile || cond.data.epoch !== epoch || !Array.isArray(cond.data.items)) {
     throw new Error('Invalid catalogue page for this session');
   }
-  setCachedPage(profile, epoch, path, cond.data, cond.etag);
+  if (gen === cacheGen) {
+    setCachedPage(profile, epoch, path, cond.data, cond.etag);
+  }
   return {
     data: cond.data,
     fromCache: false,

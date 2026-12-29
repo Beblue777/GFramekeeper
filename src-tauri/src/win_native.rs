@@ -51,11 +51,11 @@ pub fn compute_native_sheet_window_rect(
     let toolbar_phys = ((toolbar_height_logical as f64) * sf).round().max(0.0) as u32;
     let scrollbar_phys = (18.0 * sf).round() as u32;
 
-    let desired_h = image_height
+    let mut desired_h = image_height
         .saturating_add(toolbar_phys)
         .saturating_add(frame_extra_h);
-    let clamped_vertical = desired_h > work_area.height;
-    let final_h = desired_h.min(work_area.height).max(240.min(work_area.height));
+    let mut clamped_vertical = desired_h > work_area.height;
+    let mut final_h = desired_h.min(work_area.height).max(240.min(work_area.height));
 
     let extra_scroll_w = if clamped_vertical { scrollbar_phys } else { 0 };
     let desired_w = image_width
@@ -63,6 +63,12 @@ pub fn compute_native_sheet_window_rect(
         .saturating_add(extra_scroll_w);
     let clamped_horizontal = desired_w > work_area.width;
     let final_w = desired_w.min(work_area.width).max(320.min(work_area.width));
+
+    if clamped_horizontal && !clamped_vertical {
+        desired_h = desired_h.saturating_add(scrollbar_phys);
+        clamped_vertical = desired_h > work_area.height;
+        final_h = desired_h.min(work_area.height).max(240.min(work_area.height));
+    }
 
     // Keep window anchored smoothly near current position, strictly clamped inside monitor work area
     let max_x = work_area.x + (work_area.width.saturating_sub(final_w)) as i32;
@@ -323,25 +329,37 @@ pub fn show_in_explorer_os(path: &str) -> Result<(), String> {
     }
     let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let clean_str = canonical.to_string_lossy().to_string();
-    let display_path = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    let display_path: String = if let Some(unc) = clean_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str).to_string()
+    };
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
         use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
-        let wide = to_wide_null(display_path);
+        let wide = to_wide_null(&display_path);
         unsafe {
-            let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let hr_com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let mut pidl = std::ptr::null_mut();
             let mut sfgao: u32 = 0;
             let hr = SHParseDisplayName(wide.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, &mut sfgao);
-            if hr == 0 && !pidl.is_null() {
+            let open_res = if hr == 0 && !pidl.is_null() {
                 let hr2 = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
                 CoTaskMemFree(pidl as *const _);
-                if hr2 == 0 {
-                    return Ok(());
-                }
+                hr2 == 0
+            } else {
+                false
+            };
+            if hr_com == 0 || hr_com == 1 {
+                CoUninitialize();
+            }
+            if open_res {
+                return Ok(());
             }
         }
         // Fallback: explorer.exe /n,/select,"<path>"

@@ -470,8 +470,9 @@ class FramekeepRuntime:
             with db.read() as conn:
                 paused = is_paused(conn)
             if paused:
-                time.sleep(0.2)
-                continue
+                # Exit cleanly instead of busy-waiting while holding exclusive_group="face_scan".
+                # POST /api/faces/scan-queue/resume starts a fresh drain job.
+                break
             with db.tx() as conn:
                 item = claim_next(conn)
             if item is None:
@@ -488,26 +489,45 @@ class FramekeepRuntime:
                 with db.read() as conn:
                     return is_paused(conn)
 
-            last_summary = run_face_scan_job(
-                db=db,
-                config_store=self.config_store,
-                face_engine=self.face_engine,
-                profile=profile,
-                preview_key=pkey,
-                scope=str(item.get("scope") or "new"),
-                source_id=item.get("source_id"),
-                vision_reviewer=self.vision_reviewer,
-                progress_cb=progress_cb,
-                cancel_check=_cancel,
-                pause_check=_pause,
-            )
+            try:
+                last_summary = run_face_scan_job(
+                    db=db,
+                    config_store=self.config_store,
+                    face_engine=self.face_engine,
+                    profile=profile,
+                    preview_key=pkey,
+                    scope=str(item.get("scope") or "new"),
+                    source_id=item.get("source_id"),
+                    vision_reviewer=self.vision_reviewer,
+                    progress_cb=progress_cb,
+                    cancel_check=_cancel,
+                    pause_check=_pause,
+                )
+            except BaseException:
+                # Super User may have been locked mid-scan; never mask the original error with closed-DB failure.
+                try:
+                    with db.tx() as conn:
+                        finish_item(conn, item_id, "failed")
+                except Exception:
+                    pass
+                raise
             status = "cancelled" if last_summary.get("cancelled") else "completed"
-            with db.tx() as conn:
-                finish_item(conn, item_id, status)
+            try:
+                with db.tx() as conn:
+                    finish_item(conn, item_id, status)
+            except Exception:
+                pass
             processed += 1
             if status == "cancelled":
                 break
         last_summary["queue_processed"] = processed
+        if not last_summary.get("cancelled"):
+            try:
+                with db.read() as conn:
+                    if is_paused(conn):
+                        last_summary["paused"] = True
+            except Exception:
+                pass
         return last_summary
 
     def db_for(self, profile: str) -> ProfileDatabase:
@@ -858,6 +878,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "video_count": int(d.get("video_count") or 0),
                 "aliases": aliases_by_aid.get(aid, []),
                 "female_prob": (round(float(d["female_prob"]), 4) if d.get("female_prob") is not None else None),
+                "updated_at": (float(d["updated_at"]) if d.get("updated_at") is not None else None),
             })
         return out
 
@@ -961,7 +982,12 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         keys = derive_superuser_keys(req.password, salt, **params)
 
         # Create & migrate the SQLCipher encrypted Super User database immediately
-        rt.db_manager.get("superuser", superuser_keys=keys)
+        su_db = rt.db_manager.get("superuser", superuser_keys=keys)
+        try:
+            with su_db.tx() as conn:
+                restore_interrupted(conn)
+        except Exception:
+            pass
 
         su.initialized = True
         su.salt_b64 = base64.b64encode(salt).decode("ascii")
@@ -1021,7 +1047,13 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 raise HTTPException(status_code=401, detail="Incorrect Super User password.")
             rt.sessions.reset_auth_failures(rate_key)
             # Verify SQLCipher database unlocks cleanly
-            rt.db_manager.get("superuser", superuser_keys=keys)
+            su_db = rt.db_manager.get("superuser", superuser_keys=keys)
+            if not rt.jobs.has_exclusive_group_job("superuser", "face_scan"):
+                try:
+                    with su_db.tx() as conn:
+                        restore_interrupted(conn)
+                except Exception:
+                    pass
 
         if is_companion and comp_tok is not None:
             try:
@@ -1100,7 +1132,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 """
                 SELECT s.*,
                        (SELECT COUNT(*) FROM videos v WHERE v.source_id = s.id AND v.probe_status = 'ok' AND v.is_missing = 0) AS video_count,
-                       (SELECT COUNT(*) FROM videos v WHERE v.source_id = s.id AND v.probe_status = 'unreadable') AS unreadable_count
+                       (SELECT COUNT(*) FROM videos v WHERE v.source_id = s.id AND v.probe_status = 'unreadable' AND v.is_missing = 0) AS unreadable_count
                 FROM sources s
                 ORDER BY s.name COLLATE NOCASE
                 """
@@ -1434,12 +1466,19 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 where.append("v.source_id = ?")
                 params.append(source_id)
             if keyword and keyword.strip():
-                where.append(
-                    "EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id AND vt.status = 'applied' AND fk_search_text(vt.tag) = ?)"
-                )
-                params.append(search_text(keyword.strip()))
+                kw_norm = search_text(keyword.strip())
+                if kw_norm.isascii():
+                    where.append(
+                        "EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id AND vt.status = 'applied' AND vt.tag COLLATE NOCASE = ?)"
+                    )
+                    params.append(kw_norm)
+                else:
+                    where.append(
+                        "EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id AND vt.status = 'applied' AND fk_search_text(vt.tag) = ?)"
+                    )
+                    params.append(kw_norm)
             if ext and ext.strip():
-                where.append("LOWER(v.ext) = ?")
+                where.append("v.ext = ?")
                 params.append(ext.strip().lstrip(".").lower())
             if duration_min is not None:
                 where.append("v.duration >= ?")
@@ -1468,7 +1507,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             # Positions under 5s and near-end plays are stored as 0 by PUT /playback.
             in_progress_view = bool(continue_watching) or sort_by == "continue_watching"
             if in_progress_view:
-                where.append("COALESCE(v.playback_position_sec, 0) >= 5")
+                where.append("v.playback_position_sec >= 5")
 
             direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
             rating_rank_sql = (
@@ -1555,7 +1594,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         """Apply one catalogue action to a selected set of videos."""
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
-        ids = [int(v) for v in req.video_ids]
+        ids = list(dict.fromkeys(int(v) for v in req.video_ids))
         if not ids:
             raise HTTPException(status_code=400, detail="Select at least one video")
         if len(ids) > 500:
@@ -1588,16 +1627,16 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
 
             if action in ("mark_watched", "mark_unwatched"):
                 flag = 1 if action == "mark_watched" else 0
-                for vid in ids:
-                    conn.execute("UPDATE videos SET watched = ?, updated_at = ? WHERE id = ?", (flag, now, vid))
-                    updated += 1
+                ph = ",".join("?" for _ in ids)
+                cur = conn.execute(f"UPDATE videos SET watched = ?, updated_at = ? WHERE id IN ({ph})", [flag, now, *ids])
+                updated = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(ids))
             elif action == "set_rating":
                 rating = req.rating
                 if rating is not None and rating not in VALID_RATINGS:
                     raise HTTPException(status_code=400, detail="Unknown rating")
-                for vid in ids:
-                    conn.execute("UPDATE videos SET rating = ?, updated_at = ? WHERE id = ?", (rating, now, vid))
-                    updated += 1
+                ph = ",".join("?" for _ in ids)
+                cur = conn.execute(f"UPDATE videos SET rating = ?, updated_at = ? WHERE id IN ({ph})", [rating, now, *ids])
+                updated = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(ids))
             elif action in ("add_tags", "remove_tags"):
                 tags = [canonicalize_tag(t) for t in (req.tags or [])]
                 tags = [t for t in tags if t]
@@ -1649,6 +1688,11 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             else:
                 raise HTTPException(status_code=400, detail="Unknown bulk action")
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": f"bulk_{action}", "count": updated})
+        if action == "assign_actress":
+            try:
+                sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+            except Exception:
+                pass
         return {"action": action, "updated": updated, "video_ids": ids}
 
     @app.get("/api/videos/{video_id}/scrub-frames")
@@ -1774,16 +1818,6 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 dc["asset_rel"] = _norm_rel(dc.get("asset_rel"))
                 candidates.append(dc)
             pkey = rt.preview_key_for(ctx.profile)
-            cand_hashes = {
-                int(dc["id"]): candidate_asset_hash(
-                    config_store=rt.config_store,
-                    profile=ctx.profile,
-                    preview_key=pkey,
-                    asset_rel=dc.get("asset_rel"),
-                )
-                for dc in candidates
-            }
-            candidates = dedupe_thumbnail_candidates(candidates, hashes=cand_hashes)
             sidecars = [
                 dict(s)
                 for s in conn.execute(
@@ -1821,6 +1855,16 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 ).fetchall()
             ]
 
+        cand_hashes = {
+            int(dc["id"]): candidate_asset_hash(
+                config_store=rt.config_store,
+                profile=ctx.profile,
+                preview_key=pkey,
+                asset_rel=dc.get("asset_rel"),
+            )
+            for dc in candidates
+        }
+        candidates = dedupe_thumbnail_candidates(candidates, hashes=cand_hashes)
         item["thumbnail_candidates"] = candidates
         item["sidecars"] = sidecars
         item["cast_matches"] = cast
@@ -1888,6 +1932,11 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 )
             row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
             item = _serialize_video_row(conn, dict(row))
+        if req.primary_actress_id != -1:
+            try:
+                sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+            except Exception:
+                pass
         return {"video": item}
 
     # ---- Video Tags (Contextual per-video + bulk apply; standalone Tagging tab retired) ----
@@ -2367,7 +2416,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 clauses.append("primary_actress_id = ?")
                 params.append(int(req.actress_id))
             if req.video_ids:
-                ids = [int(v) for v in req.video_ids]
+                ids = list(dict.fromkeys(int(v) for v in req.video_ids))
                 placeholders = ",".join("?" for _ in ids)
                 clauses.append(f"id IN ({placeholders})")
                 params.extend(ids)
@@ -2537,6 +2586,15 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 else:
                     raw = p_full.read_bytes()
                 return Response(content=raw, media_type="image/jpeg", headers=hdrs)
+        full_etag: Optional[str] = None
+        if not preview:
+            try:
+                full_path = resolve_sheet_path(rt.config_store, ctx.profile, row["sheet_path"])
+                full_etag = _stat_etag(ctx.profile, full_path, salt=f"sheet:{video_id}")
+                if full_etag and _etag_matches(request, full_etag):
+                    return Response(status_code=304, headers={"ETag": full_etag, "Cache-Control": "no-store, private"})
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Screenshot sheet file missing on disk")
         try:
             raw = load_sheet_bytes_safe(rt.config_store, ctx.profile, pkey, video_id, row["sheet_path"])
         except FileNotFoundError:
@@ -2575,6 +2633,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             except Exception:
                 return Response(content=raw, media_type="image/jpeg", headers={"Cache-Control": "no-store, private"})
         headers = {"Cache-Control": "no-store, private"}
+        if full_etag:
+            headers["ETag"] = full_etag
         if download:
             safe_name = "".join(c if c.isalnum() or c in " -_." else "_" for c in (row["title"] or f"video_{video_id}"))[:80]
             headers["Content-Disposition"] = f'attachment; filename="{safe_name}_sheet.jpg"'
@@ -2649,6 +2709,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         request: Request,
         q: str = "",
         favorites_only: bool = False,
+        named_filter: str = "all",
+        sort_by: str = "videos",
         include_secondary: bool = False,
         include_costars: bool = False,
         page: int = Query(default=1, ge=1),
@@ -2661,12 +2723,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         if page_size not in VALID_PAGE_SIZES:
             page_size = min(VALID_PAGE_SIZES, key=lambda ps: abs(ps - page_size))
 
+        norm_named = named_filter if named_filter in {"all", "named", "unnamed"} else "all"
+        norm_sort = sort_by if sort_by in {"videos", "name", "recent"} else "videos"
         hide_costars = bool(getattr(rt.config_store.config.ai, "hide_male_costar_groups", False)) and not include_costars
         db = rt.db_for(ctx.profile)
         with db.read() as conn:
             sync_epoch, latest_rev = db.get_sync_cursor(conn)
             q_sig = hashlib.blake2b(
-                f"{q}|{favorites_only}|{include_secondary}|{hide_costars}|{page}|{page_size}".encode("utf-8"),
+                f"{q}|{favorites_only}|{norm_named}|{norm_sort}|{include_secondary}|{hide_costars}|{page}|{page_size}".encode("utf-8"),
                 digest_size=8,
             ).hexdigest()
             etag = f'W/"{ctx.profile}:{sync_epoch}:{latest_rev}:{q_sig}"'
@@ -2698,6 +2762,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             params: list[Any] = []
             if favorites_only:
                 where.append("a.is_favorite = 1")
+            if norm_named == "named":
+                where.append("a.is_named = 1")
+            elif norm_named == "unnamed":
+                where.append("a.is_named = 0")
             if hide_costars:
                 where.append(
                     "(a.is_named = 1 OR a.is_favorite = 1 OR a.reference_asset_rel IS NOT NULL OR COALESCE(pc.cnt, 0) > 0 OR a.female_prob IS NULL OR a.female_prob > 0.25)"
@@ -2706,6 +2774,13 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 term = search_text(q.strip())
                 where.append(_ACTRESS_SEARCH_SQL)
                 params.extend([term, term])
+
+            if norm_sort == "name":
+                order_sql = "a.is_favorite DESC, a.is_named DESC, COALESCE(a.name, '') COLLATE NOCASE ASC, video_count DESC, a.id ASC"
+            elif norm_sort == "recent":
+                order_sql = "a.is_favorite DESC, a.updated_at DESC, video_count DESC, a.id ASC"
+            else:
+                order_sql = "a.is_favorite DESC, video_count DESC, a.is_named DESC, COALESCE(a.name, '') COLLATE NOCASE ASC, a.id ASC"
 
             where_sql = " AND ".join(where)
             offset = (page - 1) * page_size
@@ -2730,7 +2805,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 FROM actresses a
                 LEFT JOIN primary_counts pc ON pc.aid = a.id
                 WHERE {where_sql}
-                ORDER BY a.is_favorite DESC, video_count DESC, a.is_named DESC, COALESCE(a.name, '') COLLATE NOCASE ASC, a.id ASC
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, page_size, offset],
@@ -2791,7 +2866,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             cur_epoch, latest_rev = db.get_sync_cursor(conn)
 
             # Case 1: Client already has the exact latest revision for this DB epoch
-            if since_rev > 0 and sync_epoch == cur_epoch and since_rev >= latest_rev:
+            if since_rev > 0 and sync_epoch == cur_epoch and since_rev == latest_rev:
                 return {
                     "profile": ctx.profile,
                     "epoch": ctx.epoch,
@@ -3070,6 +3145,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "resolve_suggested_merge"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+        except Exception:
+            pass
         return result
 
     @app.post("/api/actresses/{actress_id}/anchors")
@@ -3083,6 +3162,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
         try:
             with db.tx() as conn:
                 pinned = pin_anchor_face(
@@ -3095,6 +3175,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
+        except Exception:
+            pass
         return pinned
 
     @app.delete("/api/actresses/{actress_id}/anchors/{anchor_id}")
@@ -3108,11 +3192,17 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
         try:
             with db.tx() as conn:
-                return unpin_anchor_face(conn, actress_id, anchor_id)
+                res = unpin_anchor_face(conn, actress_id, anchor_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
+        except Exception:
+            pass
+        return res
 
     @app.get("/api/actresses/{actress_id}")
     def get_actress_detail(
@@ -3266,7 +3356,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         with db.read() as conn:
             pairs = sample_calibration_pairs(conn)
-        return {"profile": ctx.profile, "epoch": ctx.epoch, "pairs": pairs, "thresholds": active_thresholds(rt.config_store)}
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "pairs": pairs, "thresholds": active_thresholds(rt.config_store, db=db)}
 
     @app.post("/api/grouping/calibration/label")
     def post_calibration_label(
@@ -3277,7 +3367,18 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         x_framekeep_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        if int(req.video_a) == int(req.video_b):
+            raise HTTPException(status_code=400, detail="Cannot label a video against itself")
         db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM videos WHERE id IN (?, ?)",
+                    (int(req.video_a), int(req.video_b)),
+                ).fetchone()[0]
+            )
+        if cnt < 2:
+            raise HTTPException(status_code=404, detail="One or both videos not found")
         try:
             with db.tx() as conn:
                 saved = save_calibration_label(
@@ -3305,9 +3406,26 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
         try:
-            result = run_threshold_sweep(db=db, config_store=rt.config_store, profile=ctx.profile)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            job = rt.jobs.submit(
+                profile=ctx.profile,
+                job_type="calibration_sweep",
+                db=db,
+                blocking=True,
+                exclusive_group="face_scan",
+                fn=lambda _cb, cancel: run_threshold_sweep(db=db, config_store=rt.config_store, profile=ctx.profile, cancel_check=cancel),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        if job.get("status") == "cancelled":
+            raise HTTPException(status_code=409, detail="Calibration sweep cancelled")
+        if job.get("status") == "failed":
+            err = str(job.get("error") or "Calibration sweep failed")
+            if "Need at least" in err:
+                raise HTTPException(status_code=400, detail=err)
+            if "cancelled" in err.lower():
+                raise HTTPException(status_code=409, detail=err)
+            raise HTTPException(status_code=500, detail=err)
+        result = dict(job.get("summary") or {})
         result["profile"] = ctx.profile
         result["epoch"] = ctx.epoch
         return result
@@ -3321,7 +3439,16 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         x_framekeep_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
-        applied = apply_recommended_thresholds(rt.config_store, req.thresholds)
+        db = rt.db_for(ctx.profile)
+        import math as _math
+        for key, raw_val in (req.thresholds or {}).items():
+            try:
+                fval = float(raw_val)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"Invalid threshold value for {key}")
+            if not _math.isfinite(fval) or not (0.20 <= fval <= 0.99):
+                raise HTTPException(status_code=400, detail=f"Threshold {key} must be between 0.20 and 0.99")
+        applied = apply_recommended_thresholds(rt.config_store, req.thresholds, db=db)
         return {"profile": ctx.profile, "epoch": ctx.epoch, "thresholds": applied}
 
     @app.post("/api/grouping/calibration/revert")
@@ -3332,7 +3459,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         x_framekeep_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
-        defaults = revert_thresholds(rt.config_store)
+        db = rt.db_for(ctx.profile)
+        defaults = revert_thresholds(rt.config_store, db=db)
         return {"profile": ctx.profile, "epoch": ctx.epoch, "thresholds": defaults}
 
     @app.get("/api/actresses/{actress_id}/split-preview")
@@ -3380,7 +3508,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "split_actress"})
         try:
-            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
         except Exception:
             pass
         result["profile"] = ctx.profile
@@ -3412,7 +3540,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "separate_actress_video"})
         try:
-            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
         except Exception:
             pass
         result["profile"] = ctx.profile
@@ -3432,10 +3560,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         pkey = rt.preview_key_for(ctx.profile)
         with db.read() as conn:
-            exists_row = conn.execute("SELECT id FROM actresses WHERE id = ?", (actress_id,)).fetchone()
+            exists_row = conn.execute("SELECT id, reference_asset_rel FROM actresses WHERE id = ?", (actress_id,)).fetchone()
         if not exists_row:
             raise HTTPException(status_code=404, detail="Actress not found")
-        raw = await file.read()
+        old_ref_rel = exists_row["reference_asset_rel"]
+        max_ref_bytes = 20 * 1024 * 1024
+        raw = await file.read(max_ref_bytes + 1)
+        if len(raw) > max_ref_bytes:
+            raise HTTPException(status_code=413, detail="Reference image exceeds 20 MB limit")
         def _process_ref() -> dict[str, Any]:
             bgr = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
             if bgr is None:
@@ -3469,6 +3601,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             rel = written.relative_to(rt.config_store.profile_dir(ctx.profile)).as_posix()
             now = time.time()
             with db.tx() as conn:
+                if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (actress_id,)).fetchone():
+                    raise HTTPException(status_code=404, detail="Actress no longer exists")
                 conn.execute(
                     """
                     UPDATE actresses
@@ -3494,6 +3628,16 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                         actress_id,
                     ),
                 )
+            if old_ref_rel and old_ref_rel != rel:
+                try:
+                    _safe_unlink_profile_asset(rt.config_store, ctx.profile, str(old_ref_rel))
+                except Exception:
+                    pass
+            try:
+                sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
+            except Exception:
+                pass
+            rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "reference_face", "actress_id": actress_id})
             return {"actress_id": actress_id, "reference_asset_rel": rel, "secondary_face_model": aux_mid}
 
         return await asyncio.to_thread(_process_ref)
@@ -3532,7 +3676,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "actress_merge"})
         try:
-            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
         except Exception:
             pass
         return res
@@ -3633,7 +3777,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "move_video_actress"})
         try:
-            sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
         except Exception:
             pass
         return {"video_id": video_id, "old_actress_id": old_aid, "primary_actress_id": new_aid, "locked": True}
@@ -3652,13 +3796,28 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         use_queue = bool(getattr(rt.config_store.config.ai, "enable_face_scan_queue", True))
         try:
             if use_queue:
-                with db.tx() as conn:
-                    enqueue_scan(conn, scope="new", priority=0)
-                job = rt.jobs.submit(
-                    profile=ctx.profile, job_type="face_scan_new", db=db, blocking=req.blocking,
-                    exclusive_group="face_scan",
-                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-                )
+                with rt._queue_lock:
+                    if rt.jobs.has_exclusive_group_job(ctx.profile, "face_scan"):
+                        raise HTTPException(status_code=409, detail="Another face scan job is already running for this profile.")
+                    with db.tx() as conn:
+                        paused_now = is_paused(conn)
+                        if paused_now and req.blocking:
+                            raise HTTPException(status_code=409, detail="Face Scan queue is paused. Resume it first.")
+                        enqueue_scan(conn, scope="new", priority=0)
+                    if paused_now:
+                        return {"job": None, "paused": True}
+                    if not req.blocking:
+                        job = rt.jobs.submit(
+                            profile=ctx.profile, job_type="face_scan_new", db=db, blocking=False,
+                            exclusive_group="face_scan",
+                            fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                        )
+                if req.blocking:
+                    job = rt.jobs.submit(
+                        profile=ctx.profile, job_type="face_scan_new", db=db, blocking=True,
+                        exclusive_group="face_scan",
+                        fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                    )
             else:
                 job = rt.jobs.submit(
                     profile=ctx.profile, job_type="face_scan_new", db=db, blocking=req.blocking,
@@ -3692,13 +3851,28 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         use_queue = bool(getattr(rt.config_store.config.ai, "enable_face_scan_queue", True))
         try:
             if use_queue:
-                with db.tx() as conn:
-                    enqueue_scan(conn, scope="folder", source_id=req.source_id, priority=10)
-                job = rt.jobs.submit(
-                    profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=req.blocking,
-                    exclusive_group="face_scan",
-                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-                )
+                with rt._queue_lock:
+                    if rt.jobs.has_exclusive_group_job(ctx.profile, "face_scan"):
+                        raise HTTPException(status_code=409, detail="Another face scan job is already running for this profile.")
+                    with db.tx() as conn:
+                        paused_now = is_paused(conn)
+                        if paused_now and req.blocking:
+                            raise HTTPException(status_code=409, detail="Face Scan queue is paused. Resume it first.")
+                        enqueue_scan(conn, scope="folder", source_id=req.source_id, priority=10)
+                    if paused_now:
+                        return {"job": None, "paused": True}
+                    if not req.blocking:
+                        job = rt.jobs.submit(
+                            profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=False,
+                            exclusive_group="face_scan",
+                            fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                        )
+                if req.blocking:
+                    job = rt.jobs.submit(
+                        profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=True,
+                        exclusive_group="face_scan",
+                        fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                    )
             else:
                 job = rt.jobs.submit(
                     profile=ctx.profile, job_type="face_scan_folder", db=db, blocking=req.blocking,
@@ -3785,10 +3959,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
+        # Collect & train outside db.tx() so UI reads never stall behind adapter training.
+        with db.read() as conn:
+            pairs = collect_training_pairs(conn)
+        trained = train_adapter(pairs)
         with db.tx() as conn:
-            trained = train_adapter(collect_training_pairs(conn))
             status = save_adapter(conn, trained)
-        sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
         return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": status}
 
     @app.post("/api/grouping/adapter/reset")
@@ -3800,9 +3978,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
+        pkey = rt.preview_key_for(ctx.profile)
         with db.tx() as conn:
             status = reset_adapter(conn)
-        sync_index_after_identity_change(db, rt.config_store, ctx.profile)
+        sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
         return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": status}
 
     @app.get("/api/faces/scan-queue")
@@ -3830,19 +4009,39 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
+        if req.source_id is not None:
+            with db.read() as conn:
+                src_row = conn.execute("SELECT id FROM sources WHERE id = ?", (req.source_id,)).fetchone()
+            if not src_row:
+                raise HTTPException(status_code=404, detail=f"Source folder {req.source_id} not found")
         scope = "folder" if req.source_id is not None else "new"
         priority = 10 if req.source_id is not None else 0
-        with db.tx() as conn:
-            item = enqueue_scan(conn, scope=scope, source_id=req.source_id, priority=priority)
-        try:
-            job = rt.jobs.submit(
-                profile=ctx.profile, job_type="face_scan_folder" if scope == "folder" else "face_scan_new",
-                db=db, blocking=req.blocking, exclusive_group="face_scan",
-                fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-            )
-        except RuntimeError:
-            job = None
-        return {"profile": ctx.profile, "epoch": ctx.epoch, "item": item, "job": job}
+        job = None
+        with rt._queue_lock:
+            with db.tx() as conn:
+                paused_now = is_paused(conn)
+                if paused_now and req.blocking:
+                    raise HTTPException(status_code=409, detail="Face Scan queue is paused. Resume it first.")
+                item = enqueue_scan(conn, scope=scope, source_id=req.source_id, priority=priority)
+            if not paused_now and not req.blocking:
+                try:
+                    job = rt.jobs.submit(
+                        profile=ctx.profile, job_type="face_scan_folder" if scope == "folder" else "face_scan_new",
+                        db=db, blocking=False, exclusive_group="face_scan",
+                        fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                    )
+                except RuntimeError:
+                    job = None
+        if not paused_now and req.blocking:
+            try:
+                job = rt.jobs.submit(
+                    profile=ctx.profile, job_type="face_scan_folder" if scope == "folder" else "face_scan_new",
+                    db=db, blocking=True, exclusive_group="face_scan",
+                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                )
+            except RuntimeError:
+                job = None
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "item": item, "job": job, "paused": paused_now}
 
     @app.post("/api/faces/scan-queue/{action}")
     def control_face_scan_queue(
@@ -3854,25 +4053,29 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
         db = rt.db_for(ctx.profile)
-        try:
-            with db.tx() as conn:
-                status = set_queue_control(conn, action)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+        if action not in ("pause", "resume", "cancel"):
+            raise HTTPException(status_code=400, detail="action must be pause, resume, or cancel")
+        # Stop the active face_scan worker BEFORE marking rows cancelled to avoid finish_item overwriting status.
         if action == "cancel":
             try:
-                rt.jobs.cancel_profile_jobs(ctx.profile, wait_timeout=0.2)
+                rt.jobs.cancel_profile_jobs(ctx.profile, wait_timeout=1.0, exclusive_group="face_scan")
             except Exception:
                 pass
-        if action == "resume":
-            try:
-                rt.jobs.submit(
-                    profile=ctx.profile, job_type="face_scan_new", db=db, blocking=False,
-                    exclusive_group="face_scan",
-                    fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-                )
-            except RuntimeError:
-                pass
+        try:
+            with rt._queue_lock:
+                with db.tx() as conn:
+                    status = set_queue_control(conn, action)
+                if action == "resume" and int(status.get("queued_count") or 0) > 0:
+                    try:
+                        rt.jobs.submit(
+                            profile=ctx.profile, job_type="face_scan_new", db=db, blocking=False,
+                            exclusive_group="face_scan",
+                            fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
+                        )
+                    except RuntimeError:
+                        pass
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         status["profile"] = ctx.profile
         status["epoch"] = ctx.epoch
         return status
@@ -3917,7 +4120,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         x_framekeep_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
-        return prepare_lookup_confirmation(db=rt.db_for(ctx.profile), actress_ids=req.actress_ids)
+        try:
+            return prepare_lookup_confirmation(db=rt.db_for(ctx.profile), actress_ids=req.actress_ids)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/actresses/online-lookup/run")
     def online_lookup_run(
@@ -3983,6 +4189,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         packs = rt.registry.list_packs(review_mode=ai.review_mode)
         hardware = detect_hardware(model_dir)
         mm_pack = next((p for p in packs if p.get("id") == "multi-model-vision"), None)
+        profile_thresholds_json = "" if ctx.profile == "superuser" else str(getattr(ai, "grouping_thresholds_json", "") or "")
+        try:
+            with rt.db_for(ctx.profile).read() as _tconn:
+                _trow = _tconn.execute("SELECT value FROM sync_meta WHERE key = 'grouping_thresholds_json'").fetchone()
+                if _trow and _trow["value"]:
+                    profile_thresholds_json = str(_trow["value"])
+        except Exception:
+            pass
         hardware["recommended_use_vision_for_faces"] = bool(
             mm_pack
             and mm_pack.get("ready")
@@ -4021,7 +4235,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "enable_costar_dense_sampling": bool(getattr(ai, "enable_costar_dense_sampling", True)),
                 "prefer_512d_backbone": bool(getattr(ai, "prefer_512d_backbone", True)),
                 "clustering_mode": str(getattr(ai, "clustering_mode", "legacy_pairwise") or "legacy_pairwise"),
-                "grouping_thresholds_json": str(getattr(ai, "grouping_thresholds_json", "") or ""),
+                "grouping_thresholds_json": profile_thresholds_json,
                 "enable_body_cues": bool(getattr(ai, "enable_body_cues", True)),
                 "enable_grouping_adapter": bool(getattr(ai, "enable_grouping_adapter", True)),
                 "enable_multi_prototypes": bool(getattr(ai, "enable_multi_prototypes", True)),
@@ -4052,7 +4266,19 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         x_framekeep_profile: Optional[str] = Header(default=None),
         x_framekeep_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
-        _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        parsed_th: Optional[dict[str, Any]] = None
+        if req.grouping_thresholds_json is not None:
+            raw_th = str(req.grouping_thresholds_json).strip()
+            if raw_th:
+                try:
+                    tmp_th = json.loads(raw_th)
+                    if not isinstance(tmp_th, dict):
+                        raise ValueError("grouping_thresholds_json must be a JSON object")
+                    from .grouping_calibration import validate_thresholds_dict
+                    parsed_th = validate_thresholds_dict(tmp_th)
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
         try:
             rt.config_store.update_ai(
                 model_folder=req.model_folder,
@@ -4076,7 +4302,6 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 enable_costar_dense_sampling=req.enable_costar_dense_sampling,
                 prefer_512d_backbone=req.prefer_512d_backbone,
                 clustering_mode=req.clustering_mode,
-                grouping_thresholds_json=req.grouping_thresholds_json,
                 enable_body_cues=req.enable_body_cues,
                 enable_grouping_adapter=req.enable_grouping_adapter,
                 enable_multi_prototypes=req.enable_multi_prototypes,
@@ -4085,7 +4310,13 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 enable_hwaccel_frames=req.enable_hwaccel_frames,
                 enable_gpu_batching=req.enable_gpu_batching,
             )
-        except (ValueError, OSError) as exc:
+            if req.grouping_thresholds_json is not None:
+                prof_db = rt.db_for(ctx.profile)
+                if parsed_th is None:
+                    revert_thresholds(rt.config_store, db=prof_db)
+                else:
+                    apply_recommended_thresholds(rt.config_store, parsed_th, db=prof_db)
+        except (ValueError, TypeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if (
             req.model_folder is not None
@@ -4109,9 +4340,27 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 _recompute_primary_actresses(conn, filter_male_costars=fmc)
             rt.jobs.publish_event("default", "catalogue_refresh", {"action": "filter_male_costars"})
             if rt.sessions.get_superuser_keys() is not None:
-                with rt.db_for("superuser").tx() as conn:
-                    _recompute_primary_actresses(conn, filter_male_costars=fmc)
-                rt.jobs.publish_event("superuser", "catalogue_refresh", {"action": "filter_male_costars"})
+                try:
+                    with rt.db_for("superuser").tx() as conn:
+                        _recompute_primary_actresses(conn, filter_male_costars=fmc)
+                    rt.jobs.publish_event("superuser", "catalogue_refresh", {"action": "filter_male_costars"})
+                except PermissionError:
+                    pass
+        if req.enable_grouping_adapter is not None or req.prefer_512d_backbone is not None:
+            try:
+                sync_index_after_identity_change(rt.db_for("default"), rt.config_store, "default")
+            except Exception:
+                pass
+            if rt.sessions.get_superuser_keys() is not None:
+                try:
+                    sync_index_after_identity_change(
+                        rt.db_for("superuser"),
+                        rt.config_store,
+                        "superuser",
+                        preview_key=rt.preview_key_for("superuser"),
+                    )
+                except (PermissionError, Exception):
+                    pass
         if req.hide_male_costar_groups is not None:
             rt.jobs.publish_event("default", "catalogue_refresh", {"action": "hide_male_costar_groups"})
             if rt.sessions.get_superuser_keys() is not None:
@@ -4857,6 +5106,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 profile=st.profile,
                 src_bitrate_bps=int(row["bitrate"]) if row["bitrate"] else None,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
         return FileResponse(init_path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
@@ -4897,9 +5150,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             )
         except IndexError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
         # Lookahead prewarm so continuous playback stays ahead of AVPlayer
+        prewarm_step = rt.stream_cache.fmp4_batch_step(st.codec)
         rt.stream_cache.prewarm_segment_async(
             video_id=int(row["id"]),
             video_path=Path(row["path"]),
@@ -4908,7 +5166,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             src_w=int(row["width"] or 1280),
             src_h=int(row["height"] or 720),
             quality=quality,
-            segment_index=seg_index + 3,
+            segment_index=seg_index + prewarm_step,
             codec=st.codec,
             container="fmp4",
             profile=st.profile,
@@ -4951,6 +5209,10 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 src_bitrate_bps=src_br,
             )
         except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))

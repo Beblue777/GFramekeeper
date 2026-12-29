@@ -167,15 +167,44 @@ def generate_screenshot_sheet(
 
     timestamps, interval = compute_sheet_timestamps(duration)
 
-    # Open VideoCapture and decode the first frame BEFORE computing sheet geometry so MP4
-    # display-matrix rotated portrait videos use actual decoded frame orientation.
+    # Open VideoCapture and stream-decode frames one at a time, lazily computing geometry &
+    # allocating the canvas on the first valid decoded frame so MP4 display-matrix rotated
+    # portrait videos use actual decoded orientation WITHOUT holding all raw frames in RAM.
     cap = cv2.VideoCapture(str(video_path))
     cap_failed = not cap.isOpened()
-    decoded_frames: list[Optional[np.ndarray]] = []
-    actual_timestamps: list[float] = []
     decoded_count = 0
+    geom: Optional[dict[str, Any]] = None
+    canvas: Optional[Image.Image] = None
+    draw: Optional[ImageDraw.ImageDraw] = None
+    header_font = _load_font(18)
+    caption_font = _load_font(15)
+    cols = 0
+    tile_w = 0
+    tile_h = 0
+    cell_h = 0
+    pad = GRID_PADDING
+    hdr = 0
+    missing_indices: list[tuple[int, float]] = []
+
+    def _draw_tile(idx: int, ts_val: float, frame_arr: Optional[np.ndarray]) -> None:
+        assert canvas is not None and draw is not None and geom is not None
+        row = idx // cols
+        col = idx % cols
+        x0 = pad + col * (tile_w + pad)
+        y0 = hdr + pad + row * (cell_h + pad)
+        if frame_arr is not None:
+            resized = cv2.resize(frame_arr, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            pil_tile = Image.fromarray(rgb)
+            canvas.paste(pil_tile, (x0, y0))
+        else:
+            draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(35, 38, 36))
+        cap_y0 = y0 + tile_h
+        draw.rectangle([x0, cap_y0, x0 + tile_w, cap_y0 + geom["caption_h"]], fill=CAPTION_BG)
+        draw.text((x0 + 8, cap_y0 + 4), format_timestamp(ts_val), fill=TEXT_COLOR, font=caption_font)
+
     try:
-        for ts in timestamps:
+        for idx, ts in enumerate(timestamps):
             frame = None
             if not cap_failed:
                 try:
@@ -189,56 +218,36 @@ def generate_screenshot_sheet(
                 frame = _extract_frame_ffmpeg(video_path, ts) if cap_failed else extract_frame_at(video_path, ts)
                 if frame is not None and not cap_failed and not cap.isOpened():
                     cap_failed = True
-            if frame is not None:
+            if frame is not None and frame.size > 0:
                 decoded_count += 1
-            decoded_frames.append(frame)
-            actual_timestamps.append(ts)
+                if geom is None:
+                    src_h, src_w = int(frame.shape[0]), int(frame.shape[1])
+                    geom = compute_sheet_geometry(src_w, src_h, len(timestamps))
+                    canvas = Image.new("RGB", (geom["total_w"], geom["total_h"]), BG_COLOR)
+                    draw = ImageDraw.Draw(canvas)
+                    header_text = f"{title[:90]}  |  {format_timestamp(duration)}  |  {src_w}x{src_h}  |  {len(timestamps)} frames ({int(interval)}s)"
+                    draw.text((GRID_PADDING + 4, 12), header_text, fill=TEXT_COLOR, font=header_font)
+                    cols = geom["cols"]
+                    tile_w = geom["tile_w"]
+                    tile_h = geom["tile_h"]
+                    cell_h = tile_h + geom["caption_h"]
+                    pad = geom["padding"]
+                    hdr = geom["header_h"]
+                    for m_idx, m_ts in missing_indices:
+                        _draw_tile(m_idx, m_ts, None)
+                    missing_indices.clear()
+                _draw_tile(idx, ts, frame)
+                del frame
+            else:
+                if geom is None:
+                    missing_indices.append((idx, ts))
+                else:
+                    _draw_tile(idx, ts, None)
     finally:
         cap.release()
 
-    if decoded_count == 0:
+    if decoded_count == 0 or geom is None or canvas is None:
         raise RuntimeError(f"Could not decode any frames from {video_path}")
-
-    first_valid = next((f for f in decoded_frames if f is not None and f.size > 0), None)
-    if first_valid is not None:
-        src_h, src_w = int(first_valid.shape[0]), int(first_valid.shape[1])
-
-    geom = compute_sheet_geometry(src_w, src_h, len(timestamps))
-
-    # Build canvas in Pillow RGB
-    canvas = Image.new("RGB", (geom["total_w"], geom["total_h"]), BG_COLOR)
-    draw = ImageDraw.Draw(canvas)
-    header_font = _load_font(18)
-    caption_font = _load_font(15)
-
-    header_text = f"{title[:90]}  |  {format_timestamp(duration)}  |  {src_w}x{src_h}  |  {len(timestamps)} frames ({int(interval)}s)"
-    draw.text((GRID_PADDING + 4, 12), header_text, fill=TEXT_COLOR, font=header_font)
-
-    cols = geom["cols"]
-    tile_w = geom["tile_w"]
-    tile_h = geom["tile_h"]
-    cell_h = tile_h + geom["caption_h"]
-    pad = geom["padding"]
-    hdr = geom["header_h"]
-
-    for idx, (ts, frame) in enumerate(zip(actual_timestamps, decoded_frames)):
-        row = idx // cols
-        col = idx % cols
-        x0 = pad + col * (tile_w + pad)
-        y0 = hdr + pad + row * (cell_h + pad)
-
-        if frame is not None:
-            resized = cv2.resize(frame, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-            pil_tile = Image.fromarray(rgb)
-            canvas.paste(pil_tile, (x0, y0))
-        else:
-            draw.rectangle([x0, y0, x0 + tile_w, y0 + tile_h], fill=(35, 38, 36))
-
-        # Dedicated caption strip BELOW the image tile (excluded during face tile scan!)
-        cap_y0 = y0 + tile_h
-        draw.rectangle([x0, cap_y0, x0 + tile_w, cap_y0 + geom["caption_h"]], fill=CAPTION_BG)
-        draw.text((x0 + 8, cap_y0 + 4), format_timestamp(ts), fill=TEXT_COLOR, font=caption_font)
 
     meta = {
         "schema": "framekeep-sheet-v1",
@@ -256,8 +265,8 @@ def generate_screenshot_sheet(
         "padding": pad,
         "total_w": geom["total_w"],
         "total_h": geom["total_h"],
-        "panel_count": len(actual_timestamps),
-        "timestamps": actual_timestamps,
+        "panel_count": len(timestamps),
+        "timestamps": list(timestamps),
         "generated_at": time.time(),
     }
     comment_bytes = ("FRAMEKEEP_SHEET:" + json.dumps(meta, separators=(",", ":"))).encode("utf-8")
@@ -376,21 +385,20 @@ def load_sheet_image_and_meta(
     sig = f"{st.st_size}:{st.st_mtime_ns}:{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
 
     meta: Optional[dict[str, Any]] = None
-    if db_meta_json:
-        try:
-            meta = json.loads(db_meta_json)
-        except Exception:
-            meta = None
-
     with Image.open(io.BytesIO(raw_bytes)) as im:
         comment = im.info.get("comment")
-        if meta is None and comment:
+        if comment:
             try:
                 text = comment.decode("utf-8", errors="ignore") if isinstance(comment, bytes) else str(comment)
                 if text.startswith("FRAMEKEEP_SHEET:"):
                     meta = json.loads(text[len("FRAMEKEEP_SHEET:"):])
             except Exception:
-                pass
+                meta = None
+        if meta is None and db_meta_json:
+            try:
+                meta = json.loads(db_meta_json)
+            except Exception:
+                meta = None
         rgb = im.convert("RGB")
         arr = np.array(rgb)
         bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
@@ -440,22 +448,22 @@ def iter_sheet_fullres_tiles(
         header_h = int(meta.get("header_h", HEADER_HEIGHT))
         pad = int(meta.get("padding", GRID_PADDING))
         panel_count = int(meta["panel_count"])
-        cell_h = tile_h + caption_h
-
-        for idx in range(panel_count):
-            row = idx // cols
-            col = idx % cols
-            x0 = pad + col * (tile_w + pad)
-            y0 = header_h + pad + row * (cell_h + pad)
-            x1 = min(w, x0 + tile_w)
-            y1 = min(h, y0 + tile_h)  # Strictly excludes caption bar below tile!
-            if x1 - x0 < 32 or y1 - y0 < 32:
-                continue
-            tile = bgr[y0:y1, x0:x1]
-            if float(tile.std()) < 4.0:
-                continue  # Skip blank/solid cells
-            yield f"tile_{idx}", tile
-        return
+        if cols > 0 and tile_w >= 32 and tile_h >= 32 and panel_count > 0:
+            cell_h = tile_h + caption_h
+            for idx in range(panel_count):
+                row = idx // cols
+                col = idx % cols
+                x0 = pad + col * (tile_w + pad)
+                y0 = header_h + pad + row * (cell_h + pad)
+                x1 = min(w, x0 + tile_w)
+                y1 = min(h, y0 + tile_h)  # Strictly excludes caption bar below tile!
+                if x1 - x0 < 32 or y1 - y0 < 32:
+                    continue
+                tile = bgr[y0:y1, x0:x1]
+                if float(tile.std()) < 4.0:
+                    continue  # Skip blank/solid cells
+                yield f"tile_{idx}", tile
+            return
 
     # Legacy / external sheet with unknown grid geometry -> overlapping native-resolution windows!
     # Also exclude bottom 10% text strip inside detected grid cells when sheet is large.

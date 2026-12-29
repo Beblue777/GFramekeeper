@@ -115,18 +115,22 @@ def show_in_windows_explorer(file_path: str) -> dict[str, Any]:
     try:
         shell32 = ctypes.windll.shell32
         ole32 = ctypes.windll.ole32
-        ole32.CoInitialize(None)
-        pidl = ctypes.c_void_p()
-        sfgao = wintypes.DWORD()
-        # ILCreateFromPathW / SHParseDisplayName handles long & Unicode paths
-        hr = shell32.SHParseDisplayName(str(resolved), None, ctypes.byref(pidl), 0, ctypes.byref(sfgao))
-        if hr == 0 and pidl.value:
-            try:
-                hr2 = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
-                if hr2 == 0:
-                    return {"opened": True, "method": "SHOpenFolderAndSelectItems", "path": str(resolved)}
-            finally:
-                ole32.CoTaskMemFree(pidl)
+        co_hr = ole32.CoInitialize(None)
+        try:
+            pidl = ctypes.c_void_p()
+            sfgao = wintypes.DWORD()
+            # ILCreateFromPathW / SHParseDisplayName handles long & Unicode paths
+            hr = shell32.SHParseDisplayName(str(resolved), None, ctypes.byref(pidl), 0, ctypes.byref(sfgao))
+            if hr == 0 and pidl.value:
+                try:
+                    hr2 = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                    if hr2 == 0:
+                        return {"opened": True, "method": "SHOpenFolderAndSelectItems", "path": str(resolved)}
+                finally:
+                    ole32.CoTaskMemFree(pidl)
+        finally:
+            if co_hr in (0, 1):
+                ole32.CoUninitialize()
     except Exception:
         pass
 
@@ -213,6 +217,79 @@ def _delete_filesystem_target(target: Path, *, permanent: bool) -> dict[str, Any
     return {"deleted_from_disk": True, "recoverable": False, "method": "permanent"}
 
 
+def _collect_video_cache_assets(conn: Any, video_ids: list[int]) -> list[str]:
+    if not video_ids:
+        return []
+    rels: list[str] = []
+    for i in range(0, len(video_ids), 500):
+        chunk = video_ids[i:i + 500]
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT thumbnail_rel, sheet_path, sheet_preview_rel FROM videos WHERE id IN ({ph})",
+            chunk,
+        ).fetchall():
+            for key in ("thumbnail_rel", "sheet_path", "sheet_preview_rel"):
+                val = r[key]
+                if val and not Path(str(val)).is_absolute():
+                    rels.append(str(val))
+        for r in conn.execute(
+            f"SELECT asset_rel FROM thumbnail_candidates WHERE video_id IN ({ph}) AND asset_rel IS NOT NULL",
+            chunk,
+        ).fetchall():
+            if not Path(str(r["asset_rel"])).is_absolute():
+                rels.append(str(r["asset_rel"]))
+        for r in conn.execute(
+            f"SELECT crop_asset_rel FROM face_observations WHERE video_id IN ({ph}) AND crop_asset_rel IS NOT NULL",
+            chunk,
+        ).fetchall():
+            if not Path(str(r["crop_asset_rel"])).is_absolute():
+                rels.append(str(r["crop_asset_rel"]))
+    return list(dict.fromkeys(rels))
+
+
+def _cleanup_profile_cache_assets(config_store: ConfigStore, profile: Optional[str], rels: list[str]) -> None:
+    if not rels or not profile:
+        return
+    try:
+        from .thumbnails import _safe_unlink_profile_asset
+        pdir = config_store.profile_dir(profile)
+        for rel in rels:
+            try:
+                _safe_unlink_profile_asset(pdir, rel)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _cleanup_dangling_video_refs(conn: Any, video_ids: list[int]) -> None:
+    if not video_ids:
+        return
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    for i in range(0, len(video_ids), 400):
+        chunk = video_ids[i : i + 400]
+        ph = ",".join("?" for _ in chunk)
+        if "grouping_calibration_labels" in tables:
+            conn.execute(
+                f"DELETE FROM grouping_calibration_labels WHERE video_a IN ({ph}) OR video_b IN ({ph})",
+                chunk + chunk,
+            )
+        if "actress_exclusions" in tables:
+            conn.execute(
+                f"DELETE FROM actress_exclusions WHERE reason = 'same_frame' AND video_id IN ({ph})",
+                chunk,
+            )
+
+
+def _cleanup_dangling_source_refs(conn: Any, source_id: int) -> None:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "face_scan_queue" in tables:
+        conn.execute(
+            "DELETE FROM face_scan_queue WHERE source_id = ? AND status IN ('queued', 'paused')",
+            (int(source_id),),
+        )
+
+
 def delete_video(
     *,
     db: ProfileDatabase,
@@ -221,6 +298,7 @@ def delete_video(
     delete_original_file: bool = False,
     permanent: bool = False,
     confirmed: bool = False,
+    profile: Optional[str] = None,
 ) -> dict[str, Any]:
     """Delete a video from catalogue only, or Delete the original video file on the PC."""
     with db.read() as conn:
@@ -258,7 +336,10 @@ def delete_video(
         disk_result = _delete_filesystem_target(target, permanent=permanent)
 
     with db.tx() as conn:
+        asset_rels = _collect_video_cache_assets(conn, [video_id])
+        _cleanup_dangling_video_refs(conn, [video_id])
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+    _cleanup_profile_cache_assets(config_store, profile or getattr(db, "profile", None), asset_rels)
 
     return {
         "action": "Delete video",
@@ -279,6 +360,7 @@ def delete_folder(
     delete_original_files: bool = False,
     permanent: bool = False,
     confirmed: bool = False,
+    profile: Optional[str] = None,
 ) -> dict[str, Any]:
     """Delete a folder (source or subfolder) from catalogue only, or Delete original folder on PC."""
     with db.read() as conn:
@@ -323,17 +405,34 @@ def delete_folder(
         disk_result = _delete_filesystem_target(target, permanent=permanent)
 
     removed_videos = 0
-    with db.tx() as conn:
-        if source_id is not None and target == source_root:
-            removed_videos = int(conn.execute("SELECT COUNT(*) FROM videos WHERE source_id = ?", (source_id,)).fetchone()[0])
+    asset_rels: list[str] = []
+    if source_id is not None and target == source_root:
+        with db.tx() as conn:
+            vids = [int(r["id"]) for r in conn.execute("SELECT id FROM videos WHERE source_id = ?", (source_id,)).fetchall()]
+            removed_videos = len(vids)
+            asset_rels = _collect_video_cache_assets(conn, vids)
+            _cleanup_dangling_video_refs(conn, vids)
+            _cleanup_dangling_source_refs(conn, source_id)
             conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
-        else:
-            prefix = str(target).rstrip("\\/") + os.sep
+    else:
+        prefix = os.path.normcase(os.path.abspath(str(target))).rstrip("\\/") + os.sep
+        with db.read() as conn:
             rows = conn.execute("SELECT id, path FROM videos").fetchall()
-            to_del = [int(r["id"]) for r in rows if str(Path(r["path"]).resolve()).lower().startswith(prefix.lower())]
-            for vid in to_del:
-                conn.execute("DELETE FROM videos WHERE id = ?", (vid,))
-            removed_videos = len(to_del)
+        to_del = [
+            int(r["id"])
+            for r in rows
+            if os.path.normcase(os.path.abspath(str(r["path"]))).startswith(prefix)
+        ]
+        if to_del:
+            with db.tx() as conn:
+                asset_rels = _collect_video_cache_assets(conn, to_del)
+                _cleanup_dangling_video_refs(conn, to_del)
+                for i in range(0, len(to_del), 500):
+                    chunk = to_del[i:i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(f"DELETE FROM videos WHERE id IN ({ph})", chunk)
+        removed_videos = len(to_del)
+    _cleanup_profile_cache_assets(config_store, profile or getattr(db, "profile", None), asset_rels)
 
     return {
         "action": "Delete folder",

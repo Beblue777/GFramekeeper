@@ -258,7 +258,12 @@ def _umeyama_2d(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
     return M.astype(np.float32)
 
 
-def align_face_5pt(bgr_img: np.ndarray, landmarks: list[tuple[float, float]], out_size: int = 112) -> np.ndarray:
+def align_face_5pt(
+    bgr_img: np.ndarray,
+    landmarks: list[tuple[float, float]],
+    out_size: int = 112,
+    bbox: Optional[tuple[float, float, float, float] | list[float]] = None,
+) -> np.ndarray:
     """Warp a face upright to canonical 5-point ArcFace/AdaFace geometry using Umeyama similarity transform."""
     src = np.asarray(landmarks, dtype=np.float32)
     dst = ARCFACE_REF_PTS_112 * (float(out_size) / 112.0)
@@ -267,6 +272,16 @@ def align_face_5pt(bgr_img: np.ndarray, landmarks: list[tuple[float, float]], ou
         M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC)
     if M is None or np.isnan(M).any():
         h, w = bgr_img.shape[:2]
+        if bbox is not None and len(bbox) >= 4:
+            bx, by, bw, bh = [float(v) for v in bbox[:4]]
+            x0 = max(0, int(round(bx)))
+            y0 = max(0, int(round(by)))
+            x1 = min(w, int(round(bx + bw)))
+            y1 = min(h, int(round(by + bh)))
+            if x1 - x0 >= 12 and y1 - y0 >= 12:
+                crop = bgr_img[y0:y1, x0:x1]
+                interp = cv2.INTER_AREA if max(crop.shape[:2]) > out_size * 2 else cv2.INTER_LINEAR
+                return cv2.resize(crop, (out_size, out_size), interpolation=interp)
         if src.shape[0] >= 2:
             xs = src[:, 0]
             ys = src[:, 1]
@@ -277,8 +292,21 @@ def align_face_5pt(bgr_img: np.ndarray, landmarks: list[tuple[float, float]], ou
             x1 = min(w, int(round(cx + span * 0.5)))
             y1 = min(h, int(round(cy + span * 0.5)))
             if x1 - x0 >= 12 and y1 - y0 >= 12:
-                return cv2.resize(bgr_img[y0:y1, x0:x1], (out_size, out_size), interpolation=cv2.INTER_LINEAR)
-        return cv2.resize(bgr_img, (out_size, out_size), interpolation=cv2.INTER_LINEAR)
+                crop = bgr_img[y0:y1, x0:x1]
+                interp = cv2.INTER_AREA if max(crop.shape[:2]) > out_size * 2 else cv2.INTER_LINEAR
+                return cv2.resize(crop, (out_size, out_size), interpolation=interp)
+        return cv2.resize(bgr_img, (out_size, out_size), interpolation=cv2.INTER_AREA if max(h, w) > out_size * 2 else cv2.INTER_LINEAR)
+    # Pre-downscale with INTER_AREA when shrinking >2x to avoid aliasing on 4K close-ups.
+    scale_mag = math.hypot(float(M[0, 0]), float(M[0, 1]))
+    if 0.0 < scale_mag < 0.5:
+        pre = min(0.5, scale_mag * 1.5)
+        h, w = bgr_img.shape[:2]
+        nw = max(16, int(round(w * pre)))
+        nh = max(16, int(round(h * pre)))
+        work = cv2.resize(bgr_img, (nw, nh), interpolation=cv2.INTER_AREA)
+        M_scaled = M.copy()
+        M_scaled[:, :2] /= pre
+        return cv2.warpAffine(work, M_scaled, (out_size, out_size), borderValue=(0, 0, 0))
     return cv2.warpAffine(bgr_img, M, (out_size, out_size), borderValue=(0, 0, 0))
 
 
@@ -309,7 +337,11 @@ def _warp_xseg_context_crop(
 
 
 def _crop_role_context(bgr_img: np.ndarray, face: DetectedFace, out_size: int = 96) -> Optional[np.ndarray]:
-    """Extract InsightFace-style 1.5x bbox context crop for age-free genderage.onnx."""
+    """Extract upright landmark-aligned 1.5x context crop for age-free genderage.onnx (bbox fallback)."""
+    if face.landmarks and len(face.landmarks) >= 5:
+        warped = _warp_xseg_context_crop(bgr_img, face.landmarks, out_size=out_size, context_scale=1.50)
+        if warped is not None and warped.size > 0:
+            return warped
     try:
         h, w = bgr_img.shape[:2]
         side = max(face.w, face.h) * 1.5
@@ -461,9 +493,15 @@ class SCRFDDetector:
         )
 
         # Close-up / tight-portrait fallback: SCRFD stride-32 anchors miss faces filling >65% of canvas.
-        # Skip on wide 16:9+ empty frames where a second SCRFD pass wastes GPU/CPU time.
+        # Allow standard 9:16 portrait and 16:9 widescreen aspect ratios while skipping solid/blank frames.
         aspect = float(iw) / float(max(1, ih))
-        if not scores_list and allow_closeup_retry and min(ih, iw) >= 48 and 0.60 <= aspect <= 1.55:
+        if (
+            not scores_list
+            and allow_closeup_retry
+            and min(ih, iw) >= 48
+            and 0.50 <= aspect <= 1.85
+            and float(resized.std()) >= 4.0
+        ):
             zoom = 0.56
             zw = max(1, int(round(new_w * zoom)))
             zh = max(1, int(round(new_h * zoom)))
@@ -513,7 +551,8 @@ def _make_detected_face_from_xyxy_kps(
         return None
     crop = bgr_img[y0:yc1, x0:xc1]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    gray_112 = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA if max(gray.shape[:2]) > 112 else cv2.INTER_LINEAR)
+    sharpness = float(cv2.Laplacian(gray_112, cv2.CV_64F).var())
     lm = [(float(kps[i, 0]), float(kps[i, 1])) for i in range(5)]
     yaw_est, pitch_est, eye_roll_deg = _estimate_roll_aligned_pose(lm)
     raw_row = np.array(
@@ -793,6 +832,12 @@ class FaceEngine:
         except Exception:
             return True
 
+    def active_detector_mode(self) -> str:
+        """Deterministic detector mode string ('scrfd' or 'yunet') that does not depend on lazy init order."""
+        if self._ensemble_enabled() and self._pack_file_path("scrfd-10g", "det_10g.onnx") is not None:
+            return "scrfd"
+        return "yunet"
+
     def active_face_stack_info(self) -> dict[str, Any]:
         """Summarize active ensemble detectors, 512-D recognition backbones, FIQA, role filter & provider."""
         ensemble_on = self._ensemble_enabled()
@@ -938,7 +983,8 @@ class FaceEngine:
                 continue
             crop = bgr_img[y0:y1, x0:x1]
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            gray_112 = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA if max(gray.shape[:2]) > 112 else cv2.INTER_LINEAR)
+            sharpness = float(cv2.Laplacian(gray_112, cv2.CV_64F).var())
 
             lm = [
                 (float(scaled[4]), float(scaled[5])),
@@ -1036,19 +1082,28 @@ class FaceEngine:
                         orig_kps = _map_points_affine(np.asarray(rf.landmarks, dtype=np.float32), inv_roi)
                         orig_kps[:, 0] += float(rx0)
                         orig_kps[:, 1] += float(ry0)
-                        corners = np.array(
-                            [[rf.x, rf.y], [rf.x + rf.w, rf.y], [rf.x, rf.y + rf.h], [rf.x + rf.w, rf.y + rf.h]],
-                            dtype=np.float32,
-                        )
-                        orig_c = _map_points_affine(corners, inv_roi)
-                        ox1 = max(0.0, float(np.min(orig_c[:, 0]) + rx0))
-                        oy1 = max(0.0, float(np.min(orig_c[:, 1]) + ry0))
-                        ox2 = min(float(w), float(np.max(orig_c[:, 0]) + rx0))
-                        oy2 = min(float(h), float(np.max(orig_c[:, 1]) + ry0))
-                        # Preserve tight upright rotated dimensions & sharpness (not inflated 4-corner AABB!)
+                        rot_center = np.array([[rf.x + rf.w * 0.5, rf.y + rf.h * 0.5]], dtype=np.float32)
+                        orig_center = _map_points_affine(rot_center, inv_roi)[0]
+                        ocx = float(orig_center[0]) + float(rx0)
+                        ocy = float(orig_center[1]) + float(ry0)
+                        tight_w = max(1.0, float(rf.w))
+                        tight_h = max(1.0, float(rf.h))
+                        ox1 = max(0.0, min(float(w) - 1.0, ocx - tight_w * 0.5))
+                        oy1 = max(0.0, min(float(h) - 1.0, ocy - tight_h * 0.5))
+                        ox2 = min(float(w), max(ox1 + 1.0, ocx + tight_w * 0.5))
+                        oy2 = min(float(h), max(oy1 + 1.0, ocy + tight_h * 0.5))
+                        tight_w = max(1.0, ox2 - ox1)
+                        tight_h = max(1.0, oy2 - oy1)
+                        sharp_crop = bgr_img[int(oy1):int(oy2), int(ox1):int(ox2)]
+                        if sharp_crop.size > 0:
+                            s_gray = cv2.cvtColor(sharp_crop, cv2.COLOR_BGR2GRAY)
+                            s_112 = cv2.resize(s_gray, (112, 112), interpolation=cv2.INTER_AREA if max(s_gray.shape[:2]) > 112 else cv2.INTER_LINEAR)
+                            ref_sharp = float(cv2.Laplacian(s_112, cv2.CV_64F).var())
+                        else:
+                            ref_sharp = rf.sharpness
                         raw_row = np.array(
                             [
-                                ox1, oy1, max(1.0, rf.w), max(1.0, rf.h),
+                                ox1, oy1, tight_w, tight_h,
                                 orig_kps[0, 0], orig_kps[0, 1], orig_kps[1, 0], orig_kps[1, 1],
                                 orig_kps[2, 0], orig_kps[2, 1], orig_kps[3, 0], orig_kps[3, 1],
                                 orig_kps[4, 0], orig_kps[4, 1], rf.score,
@@ -1056,10 +1111,10 @@ class FaceEngine:
                             dtype=np.float32,
                         )
                         best_ref = DetectedFace(
-                            x=ox1, y=oy1, w=max(1.0, min(rf.w, ox2 - ox1)), h=max(1.0, min(rf.h, oy2 - oy1)),
+                            x=ox1, y=oy1, w=tight_w, h=tight_h,
                             score=rf.score,
                             landmarks=[(float(orig_kps[i, 0]), float(orig_kps[i, 1])) for i in range(5)],
-                            sharpness=rf.sharpness,
+                            sharpness=ref_sharp,
                             yaw_est=rf.yaw_est,
                             pitch_est=rf.pitch_est,
                             raw_row=raw_row,
@@ -1099,26 +1154,27 @@ class FaceEngine:
             )
             strong_upright_hit = False
             for f in found:
-                # Map 4 bbox corners and 5 landmarks back to ORIGINAL full-res image space
-                corners = np.array(
-                    [
-                        [f.x, f.y],
-                        [f.x + f.w, f.y],
-                        [f.x, f.y + f.h],
-                        [f.x + f.w, f.y + f.h],
-                    ],
-                    dtype=np.float32,
-                )
-                orig_corners = _map_points_affine(corners, inv_M) * inv_pre_scale
-                ox1 = max(0.0, float(np.min(orig_corners[:, 0])))
-                oy1 = max(0.0, float(np.min(orig_corners[:, 1])))
-                ox2 = min(float(w), float(np.max(orig_corners[:, 0])))
-                oy2 = min(float(h), float(np.max(orig_corners[:, 1])))
+                rot_center = np.array([[f.x + f.w * 0.5, f.y + f.h * 0.5]], dtype=np.float32)
+                orig_center = _map_points_affine(rot_center, inv_M)[0] * inv_pre_scale
+                ocx, ocy = float(orig_center[0]), float(orig_center[1])
+                raw_tw = max(1.0, float(f.w) * inv_pre_scale)
+                raw_th = max(1.0, float(f.h) * inv_pre_scale)
+                ox1 = max(0.0, min(float(w) - 1.0, ocx - raw_tw * 0.5))
+                oy1 = max(0.0, min(float(h) - 1.0, ocy - raw_th * 0.5))
+                ox2 = min(float(w), max(ox1 + 1.0, ocx + raw_tw * 0.5))
+                oy2 = min(float(h), max(oy1 + 1.0, ocy + raw_th * 0.5))
                 orig_kps = _map_points_affine(np.asarray(f.landmarks, dtype=np.float32), inv_M) * inv_pre_scale
-                tight_w = max(1.0, min(f.w * inv_pre_scale, ox2 - ox1))
-                tight_h = max(1.0, min(f.h * inv_pre_scale, oy2 - oy1))
+                tight_w = max(1.0, ox2 - ox1)
+                tight_h = max(1.0, oy2 - oy1)
                 if tight_w < 16.0 or tight_h < 16.0:
                     continue
+                sharp_crop = bgr_img[int(oy1):int(oy2), int(ox1):int(ox2)]
+                if sharp_crop.size > 0:
+                    s_gray = cv2.cvtColor(sharp_crop, cv2.COLOR_BGR2GRAY)
+                    s_112 = cv2.resize(s_gray, (112, 112), interpolation=cv2.INTER_AREA if max(s_gray.shape[:2]) > 112 else cv2.INTER_LINEAR)
+                    cand_sharp = float(cv2.Laplacian(s_112, cv2.CV_64F).var())
+                else:
+                    cand_sharp = f.sharpness
                 raw_row = np.array(
                     [
                         ox1, oy1, tight_w, tight_h,
@@ -1133,7 +1189,7 @@ class FaceEngine:
                         x=ox1, y=oy1, w=tight_w, h=tight_h,
                         score=f.score,
                         landmarks=[(float(orig_kps[i, 0]), float(orig_kps[i, 1])) for i in range(5)],
-                        sharpness=f.sharpness,
+                        sharpness=cand_sharp,
                         yaw_est=f.yaw_est,
                         pitch_est=f.pitch_est,
                         raw_row=raw_row,
@@ -1158,7 +1214,7 @@ class FaceEngine:
 
     def align_and_embed(self, bgr_img: np.ndarray, face: DetectedFace) -> tuple[np.ndarray, np.ndarray]:
         """Return (aligned_112x112_bgr, l2_normalized_128d_float32) via ORT DirectML/CPU SFace (41.6x faster)."""
-        aligned = align_face_5pt(bgr_img, face.landmarks, out_size=112)
+        aligned = align_face_5pt(bgr_img, face.landmarks, out_size=112, bbox=(face.x, face.y, face.w, face.h))
         ort_sess = self._ensure_sface_ort()
         if ort_sess is not None:
             try:
@@ -1168,9 +1224,10 @@ class FaceEngine:
                 in_name = ort_sess.get_inputs()[0].name
                 with self._infer_lock:
                     feat = np.asarray(ort_sess.run(None, {in_name: inp})[0], dtype=np.float32).reshape(-1)
-                norm = float(np.linalg.norm(feat))
-                if norm > 1e-8:
-                    return aligned, (feat / norm).astype(np.float32)
+                if np.all(np.isfinite(feat)):
+                    norm = float(np.linalg.norm(feat))
+                    if math.isfinite(norm) and norm > 1e-8:
+                        return aligned, (feat / norm).astype(np.float32)
             except Exception:
                 pass
         _, sface_path = self._ensure_paths()
@@ -1182,8 +1239,10 @@ class FaceEngine:
             if abs(face.roll_deg) < 15.0 and not face.detector_kind.startswith("scrfd"):
                 aligned = recognizer.alignCrop(bgr_img, face.raw_row)
             feat = recognizer.feature(aligned).reshape(-1).astype(np.float32)
+        if not np.all(np.isfinite(feat)):
+            return aligned, np.zeros_like(feat, dtype=np.float32)
         norm = float(np.linalg.norm(feat))
-        if norm > 1e-8:
+        if math.isfinite(norm) and norm > 1e-8:
             feat = feat / norm
         return aligned, feat
 
@@ -1238,14 +1297,16 @@ class FaceEngine:
             if v1 is None or v2 is None:
                 v1 = np.asarray(sess.run(None, {in_name: batch[0:1]})[0], dtype=np.float32).reshape(-1)
                 v2 = np.asarray(sess.run(None, {in_name: batch[1:2]})[0], dtype=np.float32).reshape(-1)
+        if not np.all(np.isfinite(v1)) or not np.all(np.isfinite(v2)):
+            return None, 0.0
         n1 = float(np.linalg.norm(v1))
         n2 = float(np.linalg.norm(v2))
-        if n1 <= 1e-8 or n2 <= 1e-8:
+        if not math.isfinite(n1) or not math.isfinite(n2) or n1 <= 1e-8 or n2 <= 1e-8:
             return None, 0.0
         avg_norm = 0.5 * (n1 + n2)
         fused = (v1 / n1) + (v2 / n2)
         fn = float(np.linalg.norm(fused))
-        if fn <= 1e-8:
+        if not math.isfinite(fn) or fn <= 1e-8:
             return None, 0.0
         return (fused / fn).astype(np.float32), avg_norm
 
@@ -1255,56 +1316,98 @@ class FaceEngine:
         crops: list[np.ndarray],
         *,
         is_bgr: bool,
+        max_chunk: int = 16,
     ) -> list[tuple[Optional[np.ndarray], float]]:
-        """Batch W600K/AdaFace crops, including flip TTA, with per-crop fallback."""
+        """Batch W600K/AdaFace crops (chunked to max_chunk=16, 32 with flip TTA).
+
+        Honors static batch=1 models (e.g., W600K BN_129) and caches batch failures
+        in `self._sess_batch2_ok` so DirectML never crashes repeatedly per batch.
+        """
         if sess is None or not crops:
             return [(None, 0.0) for _ in crops]
-        try:
-            prepped = []
-            for crop in crops:
-                img = crop
-                if img is None or getattr(img, "size", 0) == 0:
-                    prepped.append(None)
-                    continue
-                if img.shape[0] != 112 or img.shape[1] != 112:
-                    img = cv2.resize(img, (112, 112), interpolation=cv2.INTER_LINEAR)
-                arr = img if is_bgr else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                norm = (arr.astype(np.float32) - 127.5) / 127.5
-                chw = np.transpose(norm, (2, 0, 1)).astype(np.float32)
-                flipped = np.transpose(((cv2.flip(img, 1) if is_bgr else cv2.cvtColor(cv2.flip(img, 1), cv2.COLOR_BGR2RGB)).astype(np.float32) - 127.5) / 127.5, (2, 0, 1)).astype(np.float32)
-                prepped.append((chw, flipped))
-            valid = [i for i, item in enumerate(prepped) if item is not None]
-            out: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0) for _ in crops]
-            if not valid:
-                return out
-            batch = np.stack([prepped[i][0] for i in valid] + [prepped[i][1] for i in valid], axis=0)
-            in_name = sess.get_inputs()[0].name
-            with self._infer_lock:
-                raw = np.asarray(sess.run(None, {in_name: batch})[0], dtype=np.float32)
-            if raw.ndim < 2 or raw.shape[0] != len(valid) * 2:
-                raise RuntimeError("unexpected batch shape")
-            half = len(valid)
-            for j, idx in enumerate(valid):
-                v1 = raw[j].reshape(-1)
-                v2 = raw[half + j].reshape(-1)
-                n1 = float(np.linalg.norm(v1))
-                n2 = float(np.linalg.norm(v2))
-                if n1 <= 1e-8 or n2 <= 1e-8:
-                    continue
-                fused = (v1 / n1) + (v2 / n2)
-                fn = float(np.linalg.norm(fused))
-                if fn <= 1e-8:
-                    continue
-                out[idx] = ((fused / fn).astype(np.float32), 0.5 * (n1 + n2))
-            return out
-        except Exception:
-            fallback = []
+        sid = id(sess)
+        with self._infer_lock:
+            can_batch = self._sess_batch2_ok.get(sid)
+            if can_batch is None:
+                try:
+                    out_shape = sess.get_outputs()[0].shape
+                    in_shape = sess.get_inputs()[0].shape
+                    if (out_shape and out_shape[0] == 1) or (in_shape and in_shape[0] == 1):
+                        can_batch = False
+                        self._sess_batch2_ok[sid] = False
+                except Exception:
+                    pass
+        if can_batch is False:
+            fallback: list[tuple[Optional[np.ndarray], float]] = []
             for crop in crops:
                 try:
                     fallback.append(self._embed_512_with_flip_tta(sess, crop, is_bgr=is_bgr))
                 except Exception:
                     fallback.append((None, 0.0))
             return fallback
+
+        prepped = []
+        for crop in crops:
+            img = crop
+            if img is None or getattr(img, "size", 0) == 0:
+                prepped.append(None)
+                continue
+            if img.shape[0] != 112 or img.shape[1] != 112:
+                img = cv2.resize(img, (112, 112), interpolation=cv2.INTER_LINEAR)
+            arr = img if is_bgr else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            norm = (arr.astype(np.float32) - 127.5) / 127.5
+            chw = np.transpose(norm, (2, 0, 1)).astype(np.float32)
+            flipped_img = cv2.flip(img, 1)
+            flipped_arr = flipped_img if is_bgr else cv2.cvtColor(flipped_img, cv2.COLOR_BGR2RGB)
+            flipped = np.transpose((flipped_arr.astype(np.float32) - 127.5) / 127.5, (2, 0, 1)).astype(np.float32)
+            prepped.append((chw, flipped))
+        valid = [i for i, item in enumerate(prepped) if item is not None]
+        out: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0) for _ in crops]
+        if not valid:
+            return out
+        in_name = sess.get_inputs()[0].name
+        chunk_sz = max(1, int(max_chunk))
+        for start in range(0, len(valid), chunk_sz):
+            sub_valid = valid[start : start + chunk_sz]
+            # Stop invoking large batches on remaining chunks once a batch failure has been cached.
+            with self._infer_lock:
+                batch_disabled = self._sess_batch2_ok.get(sid) is False
+            if batch_disabled:
+                for idx in sub_valid:
+                    try:
+                        out[idx] = self._embed_512_with_flip_tta(sess, crops[idx], is_bgr=is_bgr)
+                    except Exception:
+                        out[idx] = (None, 0.0)
+                continue
+            try:
+                batch = np.stack([prepped[i][0] for i in sub_valid] + [prepped[i][1] for i in sub_valid], axis=0)
+                with self._infer_lock:
+                    raw = np.asarray(sess.run(None, {in_name: batch})[0], dtype=np.float32)
+                    if raw.ndim < 2 or raw.shape[0] != len(sub_valid) * 2 or not np.all(np.isfinite(raw)):
+                        raise RuntimeError("unexpected or non-finite batch output")
+                    self._sess_batch2_ok[sid] = True
+                half = len(sub_valid)
+                for j, idx in enumerate(sub_valid):
+                    v1 = raw[j].reshape(-1)
+                    v2 = raw[half + j].reshape(-1)
+                    n1 = float(np.linalg.norm(v1))
+                    n2 = float(np.linalg.norm(v2))
+                    if n1 <= 1e-8 or n2 <= 1e-8:
+                        continue
+                    fused = (v1 / n1) + (v2 / n2)
+                    fn = float(np.linalg.norm(fused))
+                    if fn <= 1e-8:
+                        continue
+                    out[idx] = ((fused / fn).astype(np.float32), 0.5 * (n1 + n2))
+            except Exception:
+                with self._infer_lock:
+                    self._sess_batch2_ok[sid] = False
+                for idx in sub_valid:
+                    try:
+                        out[idx] = self._embed_512_with_flip_tta(sess, crops[idx], is_bgr=is_bgr)
+                    except Exception:
+                        out[idx] = (None, 0.0)
+        return out
 
     def embed_w600k(self, aligned_bgr: np.ndarray) -> tuple[Optional[np.ndarray], float]:
         sess = self._ensure_w600k()
@@ -1355,16 +1458,25 @@ class FaceEngine:
             in_name = sess.get_inputs()[0].name
             with self._infer_lock:
                 mask = np.asarray(sess.run(None, {in_name: inp})[0], dtype=np.float32).squeeze()
-            if mask.ndim != 2 or mask.shape[0] < 16:
+            if mask.ndim != 2 or mask.shape[0] < 16 or not np.all(np.isfinite(mask)):
                 return None
             # Elliptical face oval mask excludes hair/neck/background corners that dilute square ROIs
             oval = _get_xseg_oval_mask(mask.shape[0], mask.shape[1])
-            score = float(np.clip(np.mean(mask[oval]), 0.0, 1.0))
+            val = float(np.mean(mask[oval]))
+            if not math.isfinite(val):
+                return None
+            score = float(np.clip(val, 0.0, 1.0))
             return round(score, 4)
         except Exception:
             return None
 
-    def estimate_occlusion_batch(self, crops_bgr: list[np.ndarray], *, batch_size: int = 16) -> list[Optional[float]]:
+    def estimate_occlusion_batch(
+        self,
+        crops_bgr: list[np.ndarray],
+        *,
+        batch_size: int = 16,
+        already_context_crops: Optional[list[bool]] = None,
+    ) -> list[Optional[float]]:
         """Batched DFL XSeg inference (DirectML bs=16 is ~3.2x faster per face than bs=1)."""
         sess = self._ensure_occluder()
         n = len(crops_bgr)
@@ -1374,8 +1486,16 @@ class FaceEngine:
         in_name = sess.get_inputs()[0].name
         for start in range(0, n, batch_size):
             chunk = crops_bgr[start:start + batch_size]
+            flags = (
+                already_context_crops[start:start + batch_size]
+                if already_context_crops is not None
+                else [False] * len(chunk)
+            )
             try:
-                batch = np.stack([self._prep_xseg_nhwc(c, already_context_crop=False) for c in chunk], axis=0)
+                batch = np.stack(
+                    [self._prep_xseg_nhwc(c, already_context_crop=bool(fl)) for c, fl in zip(chunk, flags)],
+                    axis=0,
+                )
                 with self._infer_lock:
                     masks = np.asarray(sess.run(None, {in_name: batch})[0], dtype=np.float32)
                 if masks.ndim == 4:
@@ -1387,8 +1507,8 @@ class FaceEngine:
                     continue
             except Exception:
                 pass
-            for i, c in enumerate(chunk):
-                out[start + i] = self.estimate_occlusion(c)
+            for i, (c, fl) in enumerate(zip(chunk, flags)):
+                out[start + i] = self.estimate_occlusion(c, context_bgr=c if fl else None)
         return out
 
     def estimate_female_prob(
@@ -1411,13 +1531,14 @@ class FaceEngine:
             inp = np.transpose(rgb.astype(np.float32), (2, 0, 1))[None, :, :, :]
             in_name = sess.get_inputs()[0].name
             raw_out = np.asarray(sess.run(None, {in_name: inp})[0], dtype=np.float32).reshape(-1)
-            if raw_out.size < 2:
+            if raw_out.size < 2 or not np.all(np.isfinite(raw_out[:2])):
                 return None
             gender_logits = raw_out[:2].astype(np.float64)
             shifted = gender_logits - float(np.max(gender_logits))
             exps = np.exp(shifted)
             # InsightFace genderage.onnx: index 0 = female, index 1 = male
-            return round(float(exps[0] / (float(np.sum(exps)) + 1e-12)), 4)
+            prob = float(exps[0] / (float(np.sum(exps)) + 1e-12))
+            return round(prob, 4) if math.isfinite(prob) else None
         except Exception:
             return None
 
@@ -1674,6 +1795,8 @@ class FaceEngine:
         need_occlusion: list[bool],
         need_role: list[bool],
         existing_occlusions: list[Optional[float]],
+        xseg_contexts_bgr: Optional[list[Optional[np.ndarray]]] = None,
+        role_contexts_bgr: Optional[list[Optional[np.ndarray]]] = None,
     ) -> list[dict[str, Any]]:
         """Batched ensemble backfill across up to 64 crops (batches XSeg bs=16 DML & genderage bs=16 CPU)."""
         n = len(crops_bgr)
@@ -1685,17 +1808,32 @@ class FaceEngine:
         if ensemble_on:
             occ_idxs = [i for i in range(n) if need_occlusion[i]]
             if occ_idxs:
-                vals = self.estimate_occlusion_batch([crops_bgr[i] for i in occ_idxs], batch_size=16)
+                occ_inputs: list[np.ndarray] = []
+                occ_flags: list[bool] = []
+                for i in occ_idxs:
+                    ctx = xseg_contexts_bgr[i] if (xseg_contexts_bgr is not None and i < len(xseg_contexts_bgr)) else None
+                    if ctx is not None and ctx.size > 0:
+                        occ_inputs.append(ctx)
+                        occ_flags.append(True)
+                    else:
+                        occ_inputs.append(crops_bgr[i])
+                        occ_flags.append(False)
+                vals = self.estimate_occlusion_batch(occ_inputs, batch_size=16, already_context_crops=occ_flags)
                 for idx, val in zip(occ_idxs, vals):
                     occ_results[idx] = val
             role_idxs = [i for i in range(n) if need_role[i]]
             if role_idxs:
-                vals = self.estimate_female_prob_batch([crops_bgr[i] for i in role_idxs], batch_size=16)
+                role_inputs: list[np.ndarray] = []
+                for i in role_idxs:
+                    ctx = role_contexts_bgr[i] if (role_contexts_bgr is not None and i < len(role_contexts_bgr)) else None
+                    role_inputs.append(ctx if (ctx is not None and ctx.size > 0) else crops_bgr[i])
+                vals = self.estimate_female_prob_batch(role_inputs, batch_size=16)
                 for idx, val in zip(role_idxs, vals):
                     role_results[idx] = val
         w_batch: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0)] * n
         a_batch: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0)] * n
-        if ensemble_on and self._gpu_batching_enabled():
+        gpu_batching = self._gpu_batching_enabled()
+        if ensemble_on and gpu_batching:
             w_idxs = [i for i in range(n) if need_w600k[i]]
             a_idxs = [i for i in range(n) if need_adaface[i]]
             if w_idxs:
@@ -1705,10 +1843,12 @@ class FaceEngine:
                 for idx, val in zip(w_idxs, w_batch_vals):
                     w_batch[idx] = val
             if a_idxs:
+                # Call _ensure_adaface() BEFORE reading _adaface_is_bgr so channel order is detected first.
+                ada_sess = self._ensure_adaface()
                 with self._lock:
                     ada_bgr = self._adaface_is_bgr
                 a_batch_vals = self._embed_512_batch(
-                    self._ensure_adaface(), [crops_bgr[i] for i in a_idxs], is_bgr=ada_bgr
+                    ada_sess, [crops_bgr[i] for i in a_idxs], is_bgr=ada_bgr
                 )
                 for idx, val in zip(a_idxs, a_batch_vals):
                     a_batch[idx] = val
@@ -1716,11 +1856,11 @@ class FaceEngine:
         for i in range(n):
             crop = crops_bgr[i]
             if ensemble_on and need_w600k[i]:
-                w_vec, w_norm = w_batch[i] if self._gpu_batching_enabled() else self.embed_w600k(crop)
+                w_vec, w_norm = w_batch[i] if gpu_batching else self.embed_w600k(crop)
             else:
                 w_vec, w_norm = None, 0.0
             if ensemble_on and need_adaface[i]:
-                a_vec, a_norm = a_batch[i] if self._gpu_batching_enabled() else self.embed_adaface(crop)
+                a_vec, a_norm = a_batch[i] if gpu_batching else self.embed_adaface(crop)
             else:
                 a_vec, a_norm = None, 0.0
             occ = occ_results[i]

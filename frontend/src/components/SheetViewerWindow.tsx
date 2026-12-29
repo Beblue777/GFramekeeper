@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Maximize2, Minimize2, RefreshCw, X } from 'lucide-react';
 import { downloadAuthenticatedAsset, setClientSession, setSheetViewerZoomNative, sheetImageUrl } from '../api/client';
 import type { ProfileId } from '../types';
@@ -30,6 +30,8 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
 }) => {
   const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
+  const naturalSizeRef = useRef<{ w: number; h: number } | null>(null);
+  naturalSizeRef.current = naturalSize;
   const [scaleFactor, setScaleFactor] = useState<number>(
     typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
   );
@@ -58,7 +60,8 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
       }
       setZoomMode((prev) => {
         if (prev === 'native' && !onClose) {
-          setSheetViewerZoomNative('fit', naturalSize?.w || 960, naturalSize?.h || 740, 46).catch(() => {});
+          const ns = naturalSizeRef.current;
+          setSheetViewerZoomNative('fit', ns?.w || 960, ns?.h || 740, 46).catch(() => {});
         }
         return 'fit';
       });
@@ -67,7 +70,7 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
     };
     window.addEventListener('fk-sheet-reload', onReload);
     return () => window.removeEventListener('fk-sheet-reload', onReload);
-  }, [onClose, naturalSize]);
+  }, [onClose]);
 
   useEffect(() => {
     setClientSession(profile, activeEpoch);
@@ -200,6 +203,7 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
           <button
             className={zoomMode === 'fit' ? 'active-zoom' : ''}
             onClick={() => switchMode('fit')}
+            disabled={!naturalSize}
             data-testid="sheet-btn-fit"
             title="Fit to window (F)"
           >
@@ -208,6 +212,7 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
           <button
             className={zoomMode === 'native' ? 'active-zoom' : ''}
             onClick={() => switchMode('native')}
+            disabled={!naturalSize}
             data-testid="sheet-btn-100"
             title="100% native pixel size (F)"
           >
@@ -229,19 +234,22 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
           <img
             src={imgSrc}
             alt={`Screenshot sheet for ${title}`}
+            onClick={() => { if (naturalSize) void switchMode(zoomMode === 'fit' ? 'native' : 'fit'); }}
+            title={naturalSize ? (zoomMode === 'fit' ? 'Click to zoom to 100% (F)' : 'Click to fit window (F)') : undefined}
             onLoad={(e) => {
               const img = e.currentTarget;
               setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
               setStatusNote(`Fit to window (${img.naturalWidth}×${img.naturalHeight}px)`);
             }}
             onError={() => {
+              setImgSrc('');
               setErrorMsg('Browser could not decode the screenshot sheet image.');
               setStatusNote('Image decode failed');
             }}
             style={
               zoomMode === 'native' && nativeCssW && nativeCssH
-                ? { width: `${nativeCssW}px`, height: `${nativeCssH}px`, maxWidth: 'none', maxHeight: 'none' }
-                : undefined
+                ? { width: `${nativeCssW}px`, height: `${nativeCssH}px`, maxWidth: 'none', maxHeight: 'none', cursor: 'zoom-out' }
+                : { cursor: naturalSize ? 'zoom-in' : 'default' }
             }
           />
         ) : errorMsg ? (

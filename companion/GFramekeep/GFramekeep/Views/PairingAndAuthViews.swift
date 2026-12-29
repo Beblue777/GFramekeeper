@@ -995,8 +995,7 @@ struct SuperUserUnlockSheet: View {
                 appState.handleAPIError(apiErr)
                 dismiss()
             } else if case .invalidCredentials = apiErr {
-                appState.clearSuperUserQuickUnlock()
-                errorMessage = "Saved Super User password is no longer valid. Enter your password manually to unlock."
+                errorMessage = apiErr.localizedDescription
             } else {
                 errorMessage = apiErr.localizedDescription
             }

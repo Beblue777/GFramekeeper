@@ -180,7 +180,15 @@ class JobManager:
             if exclusive_group:
                 self._job_groups[job_id] = exclusive_group
 
-        self._persist_job(db, rec)
+        try:
+            self._persist_job(db, rec)
+        except BaseException:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                self._job_groups.pop(job_id, None)
+                self._threads.pop(job_id, None)
+            raise
         self.publish_event(profile, "job_update", rec.to_dict())
 
         def _progress(stage: str, progress: float, summary: dict[str, Any]) -> None:
@@ -234,7 +242,25 @@ class JobManager:
         th = threading.Thread(target=_runner, name=f"fk-{job_type}-{job_id[:6]}", daemon=True)
         with self._lock:
             self._threads[job_id] = th
-        th.start()
+        try:
+            th.start()
+        except BaseException as exc:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                self._job_groups.pop(job_id, None)
+                self._threads.pop(job_id, None)
+                rec.status = "failed"
+                rec.stage = "Failed"
+                rec.error = str(exc)
+                rec.finished_at = time.time()
+                fail_snap = rec.to_dict()
+            try:
+                self._persist_job(db, rec)
+            except Exception:
+                pass
+            self.publish_event(profile, "job_update", fail_snap)
+            raise
         return rec.to_dict()
 
     def _persist_job(self, db: ProfileDatabase, rec: JobRecord) -> None:
@@ -431,22 +457,40 @@ class JobManager:
                 if rec.profile == profile and rec.status in ("queued", "running")
             )
 
-    def cancel_profile_jobs(self, profile: str, wait_timeout: float = 1.5) -> int:
-        """Signal all running/queued jobs for `profile` to cancel and wait briefly for threads to unwind."""
+    def has_exclusive_group_job(self, profile: str, exclusive_group: str) -> bool:
+        with self._lock:
+            return any(
+                rec.profile == profile
+                and rec.status in ("queued", "running")
+                and self._job_groups.get(jid) == exclusive_group
+                for jid, rec in self._jobs.items()
+            )
+
+    def cancel_profile_jobs(
+        self,
+        profile: str,
+        wait_timeout: float = 1.5,
+        *,
+        exclusive_group: Optional[str] = None,
+    ) -> int:
+        """Signal running/queued jobs for `profile` (optionally scoped to `exclusive_group`) to cancel."""
         threads_to_join: list[threading.Thread] = []
         cancelled = 0
         with self._lock:
             for jid, rec in self._jobs.items():
-                if rec.profile == profile and rec.status in ("queued", "running"):
-                    ev = self._cancel_events.get(jid)
-                    if ev is not None:
-                        ev.set()
-                    rec.stage = "Cancelling (profile locked)..."
-                    self.publish_event(profile, "job_update", rec.to_dict())
-                    th = self._threads.get(jid)
-                    if th is not None and th.is_alive():
-                        threads_to_join.append(th)
-                    cancelled += 1
+                if rec.profile != profile or rec.status not in ("queued", "running"):
+                    continue
+                if exclusive_group is not None and self._job_groups.get(jid) != exclusive_group:
+                    continue
+                ev = self._cancel_events.get(jid)
+                if ev is not None:
+                    ev.set()
+                rec.stage = "Cancelling..." if exclusive_group else "Cancelling (profile locked)..."
+                self.publish_event(profile, "job_update", rec.to_dict())
+                th = self._threads.get(jid)
+                if th is not None and th.is_alive():
+                    threads_to_join.append(th)
+                cancelled += 1
         deadline = time.monotonic() + max(0.0, float(wait_timeout))
         cur = threading.current_thread()
         for th in threads_to_join:

@@ -87,7 +87,7 @@ def test_analyze_prunes_stale_metadata_and_keeps_filename_provenance(tmp_path: P
         monkeypatch.setattr(
             rt.analyzer,
             "_run_active_model_on_frames",
-            lambda _frames: (
+            lambda _frames, *, readiness=None, clip_readiness=None: (
                 [
                     {"tag": "Shower / Bath", "confidence": 0.8, "source": "visual", "model_used": "clip-vit-b32"},
                     {"tag": "Indoor", "confidence": 0.7, "source": "visual", "model_used": "clip-vit-b32"},

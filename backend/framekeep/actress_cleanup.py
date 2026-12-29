@@ -27,24 +27,100 @@ def _decode_obs(row: Any) -> dict[str, Any]:
     return d
 
 
-def _video_anchor(obs_list: list[dict[str, Any]]) -> Optional[np.ndarray]:
+def _video_anchor(obs_list: list[dict[str, Any]], preferred_space: Optional[str] = None) -> Optional[np.ndarray]:
     clean = [o for o in obs_list if o.get("embedding") is not None and _is_clean_saved_obs(o)]
     pool = clean or [o for o in obs_list if o.get("embedding") is not None]
     if not pool:
         return None
-    mats = []
-    for o in pool:
-        if o.get("adaface") is not None:
-            mats.append(o["adaface"])
-        elif o.get("w600k") is not None:
-            mats.append(o["w600k"])
-        else:
-            mats.append(o["embedding"])
-    # Mixed dimensions cannot be stacked; prefer the most common backbone.
-    dims = [int(v.shape[0]) for v in mats]
-    dim = max(set(dims), key=dims.count)
-    stacked = np.stack([v for v in mats if int(v.shape[0]) == dim], axis=0)
-    return _l2_normalize(np.mean(stacked, axis=0))
+    if preferred_space:
+        vecs = [o[preferred_space] for o in pool if o.get(preferred_space) is not None]
+        if not vecs:
+            return None
+        return _l2_normalize(np.mean(np.stack(vecs, axis=0), axis=0))
+    # Never mix AdaFace IR-101 and ArcFace W600K 512-D embeddings inside one average.
+    for key in ("adaface", "w600k", "embedding"):
+        vecs = [o[key] for o in pool if o.get(key) is not None]
+        if vecs:
+            return _l2_normalize(np.mean(np.stack(vecs, axis=0), axis=0))
+    return None
+
+
+def _dominant_space(by_video: dict[int, list[dict[str, Any]]]) -> str:
+    counts = {"adaface": 0, "w600k": 0, "embedding": 0}
+    for obs_list in by_video.values():
+        # Match _video_anchor's clean-first observation pool so videos are never silently dropped.
+        clean = [o for o in obs_list if o.get("embedding") is not None and _is_clean_saved_obs(o)]
+        pool = clean or [o for o in obs_list if o.get("embedding") is not None]
+        if any(o.get("adaface") is not None for o in pool):
+            counts["adaface"] += 1
+        if any(o.get("w600k") is not None for o in pool):
+            counts["w600k"] += 1
+        if pool:
+            counts["embedding"] += 1
+    total = counts["embedding"]
+    # Only use a 512-D space when it covers ALL comparable videos (never drop videos silently).
+    if total >= 2:
+        if counts["adaface"] == total and counts["adaface"] >= counts["w600k"]:
+            return "adaface"
+        if counts["w600k"] == total:
+            return "w600k"
+    return "embedding"
+
+
+def _refresh_cover_if_removed(conn: Any, actress_id: int, now: float) -> None:
+    row = conn.execute(
+        "SELECT cover_asset_rel, cover_locked, cover_source FROM actresses WHERE id = ?",
+        (actress_id,),
+    ).fetchone()
+    if not row or int(row["cover_locked"] or 0) or str(row["cover_source"] or "") == "manual":
+        return
+    cur_cover = row["cover_asset_rel"]
+    if cur_cover:
+        still_here = conn.execute(
+            "SELECT 1 FROM face_observations WHERE actress_id = ? AND crop_asset_rel = ? LIMIT 1",
+            (actress_id, cur_cover),
+        ).fetchone()
+        if still_here:
+            return
+    replacement = conn.execute(
+        """
+        SELECT crop_asset_rel FROM face_observations
+        WHERE actress_id = ? AND crop_asset_rel IS NOT NULL
+        ORDER BY det_score DESC LIMIT 1
+        """,
+        (actress_id,),
+    ).fetchone()
+    conn.execute(
+        "UPDATE actresses SET cover_asset_rel = ?, updated_at = ? WHERE id = ?",
+        (replacement["crop_asset_rel"] if replacement else None, now, actress_id),
+    )
+
+
+def _invalidate_actress_derived_state(conn: Any, actress_ids: set[int]) -> None:
+    if not actress_ids:
+        return
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "actress_anchor_faces" in tables:
+        conn.execute(
+            """
+            DELETE FROM actress_anchor_faces
+            WHERE observation_id IS NOT NULL
+              AND observation_id IN (
+                  SELECT fo.id FROM face_observations fo
+                  WHERE fo.actress_id IS NOT NULL AND fo.actress_id != actress_anchor_faces.actress_id
+              )
+            """
+        )
+    ph = ",".join("?" for _ in actress_ids)
+    vals = tuple(sorted(actress_ids))
+    if "actress_prototypes" in tables:
+        conn.execute(f"DELETE FROM actress_prototypes WHERE actress_id IN ({ph})", vals)
+    if "borderline_suggestions" in tables:
+        # Preserve resolved Same / Different / Skip rows so Auto Grouping never reopens closed decisions!
+        conn.execute(
+            f"DELETE FROM borderline_suggestions WHERE status = 'pending' AND (actress_a IN ({ph}) OR actress_b IN ({ph}))",
+            vals + vals,
+        )
 
 
 def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, Any]:
@@ -62,9 +138,12 @@ def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, A
     for r in rows:
         by_video[int(r["video_id"])].append(_decode_obs(r))
 
+    dom_space = _dominant_space(by_video)
     anchors: dict[int, np.ndarray] = {}
     for vid, obs in by_video.items():
-        anc = _video_anchor(obs)
+        anc = _video_anchor(obs, preferred_space=dom_space)
+        if anc is None and dom_space != "embedding":
+            continue
         if anc is not None:
             anchors[vid] = anc
     if not anchors:
@@ -78,6 +157,7 @@ def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, A
     # Use the largest coherent video cluster as the identity centroid so a lumped
     # second person cannot pull the mean and hide as a false inlier.
     vids = sorted(kept)
+    join_floor = 0.48 if dom_space in ("adaface", "w600k") else 0.52
     parent = {vid: vid for vid in vids}
 
     def find(x: int) -> int:
@@ -88,7 +168,7 @@ def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, A
 
     for i, va in enumerate(vids):
         for vb in vids[i + 1 :]:
-            if float(np.dot(kept[va], kept[vb])) >= 0.52:
+            if float(np.dot(kept[va], kept[vb])) >= join_floor:
                 ra, rb = find(va), find(vb)
                 if ra != rb:
                     parent[rb] = ra
@@ -96,23 +176,28 @@ def actress_centroid_and_video_scores(conn: Any, actress_id: int) -> dict[str, A
     for vid in vids:
         clusters.setdefault(find(vid), []).append(vid)
     core = max(clusters.values(), key=len)
-    centroid = _l2_normalize(np.mean(np.stack([kept[v] for v in core], axis=0), axis=0))
+    core_mat = np.stack([kept[v] for v in core], axis=0)
+    centroid = _l2_normalize(np.mean(core_mat, axis=0))
+    # Build prototypes ONCE outside the per-video loop!
+    core_protos = None
+    try:
+        from .prototypes import build_prototypes, prototype_similarity
+        core_protos = build_prototypes(core_mat)
+    except Exception:
+        core_protos = None
+    eff_outlier_thr = 0.46 if dom_space in ("adaface", "w600k") else VIDEO_CENTROID_OUTLIER_COS
     videos: dict[int, dict[str, Any]] = {}
     for vid, vec in kept.items():
         sim = float(np.dot(centroid, vec))
-        try:
-            from .prototypes import build_prototypes, prototype_similarity
-            core_mat = np.stack([kept[v] for v in core], axis=0)
-            sim = max(sim, prototype_similarity(vec, build_prototypes(core_mat)))
-        except Exception:
-            pass
+        if core_protos is not None and len(core_protos) > 0:
+            sim = max(sim, prototype_similarity(vec, core_protos))
         crop = next((o.get("crop_asset_rel") for o in by_video[vid] if o.get("crop_asset_rel")), None)
         videos[vid] = {
             "centroid_sim": round(sim, 4),
-            "is_outlier": bool(sim < VIDEO_CENTROID_OUTLIER_COS or vid not in core),
+            "is_outlier": bool(sim < eff_outlier_thr or vid not in core),
             "crop_asset_rel": crop,
         }
-    return {"centroid": centroid, "videos": videos, "outlier_threshold": VIDEO_CENTROID_OUTLIER_COS}
+    return {"centroid": centroid, "videos": videos, "outlier_threshold": eff_outlier_thr}
 
 
 def latest_merge_provenance(conn: Any, actress_id: int, limit: int = 12) -> list[dict[str, Any]]:
@@ -144,7 +229,7 @@ def latest_merge_provenance(conn: Any, actress_id: int, limit: int = 12) -> list
     ]
 
 
-def preview_actress_split(conn: Any, actress_id: int, *, join_cos: float = 0.52) -> dict[str, Any]:
+def preview_actress_split(conn: Any, actress_id: int, *, join_cos: Optional[float] = None) -> dict[str, Any]:
     row = conn.execute("SELECT id, name, cover_asset_rel FROM actresses WHERE id = ?", (actress_id,)).fetchone()
     if not row:
         raise KeyError("Actress not found")
@@ -172,7 +257,9 @@ def preview_actress_split(conn: Any, actress_id: int, *, join_cos: float = 0.52)
     by_video: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for r in obs_rows:
         by_video[int(r["video_id"])].append(_decode_obs(r))
-    anchors = {vid: _video_anchor(by_video[vid]) for vid in vids}
+    dom_space = _dominant_space(by_video)
+    eff_join = float(join_cos) if join_cos is not None else (0.48 if dom_space in ("adaface", "w600k") else 0.52)
+    anchors = {vid: _video_anchor(by_video[vid], preferred_space=dom_space) for vid in vids}
     usable = [vid for vid in vids if anchors.get(vid) is not None]
     if len(usable) < 2:
         return {"actress_id": actress_id, "can_split": False, "clusters": [], "reason": "Not enough comparable face crops."}
@@ -189,7 +276,7 @@ def preview_actress_split(conn: Any, actress_id: int, *, join_cos: float = 0.52)
 
     for i, va in enumerate(usable):
         for vb in usable[i + 1 :]:
-            if float(np.dot(anchors[va], anchors[vb])) >= join_cos:
+            if float(np.dot(anchors[va], anchors[vb])) >= eff_join:
                 ra, rb = find(va), find(vb)
                 if ra != rb:
                     parent[rb] = ra
@@ -226,7 +313,7 @@ def preview_actress_split(conn: Any, actress_id: int, *, join_cos: float = 0.52)
             "sample_crops": sample_crops,
             "contains_locked": any(v in locked for v in members),
             "contains_cover": bool(cover_rel and any(
-                video_scores.get(v, {}).get("crop_asset_rel") == cover_rel for v in members
+                any(o.get("crop_asset_rel") == cover_rel for o in by_video.get(v, ())) for v in members
             )),
         })
     clusters.sort(key=lambda c: (c["contains_locked"], c["contains_cover"], c["video_count"], c["intra_similarity"]), reverse=True)
@@ -264,12 +351,29 @@ def apply_actress_split(
     now = time.time()
     created: list[dict[str, Any]] = []
     new_ids: list[int] = []
+    moved_vids: set[int] = set()
     for cluster in chosen:
-        vids = [int(v) for v in cluster.get("video_ids") or []]
-        if not vids or set(vids) <= keep_ids:
+        raw_vids = [int(v) for v in cluster.get("video_ids") or []]
+        # Exclude keep_ids and any already-moved video IDs so clusters never overlap.
+        vids = [v for v in dict.fromkeys(raw_vids) if v not in keep_ids and v not in moved_vids]
+        if not vids:
+            continue
+        # Only create a new actress when at least one video currently belongs to actress_id.
+        owned_vids = [
+            v for v in vids
+            if conn.execute(
+                "SELECT 1 FROM face_observations WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference' LIMIT 1",
+                (v, actress_id),
+            ).fetchone()
+            or conn.execute(
+                "SELECT 1 FROM videos WHERE id = ? AND primary_actress_id = ? LIMIT 1",
+                (v, actress_id),
+            ).fetchone()
+        ]
+        if not owned_vids:
             continue
         cover = None
-        for vid in vids:
+        for vid in owned_vids:
             row = conn.execute(
                 "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND actress_id = ? AND crop_asset_rel IS NOT NULL LIMIT 1",
                 (vid, actress_id),
@@ -286,17 +390,18 @@ def apply_actress_split(
         )
         new_aid = int(cur.lastrowid)
         new_ids.append(new_aid)
-        for vid in vids:
+        for vid in owned_vids:
             conn.execute(
                 "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
                 (new_aid, vid, actress_id),
             )
             conn.execute(
-                "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ?",
-                (new_aid, now, vid),
+                "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
+                (new_aid, now, vid, actress_id),
             )
             _transfer_frame_exclusions(conn, vid, actress_id, new_aid, now)
-        created.append({"actress_id": new_aid, "video_ids": vids, "video_count": len(vids)})
+            moved_vids.add(vid)
+        created.append({"actress_id": new_aid, "video_ids": owned_vids, "video_count": len(owned_vids)})
 
     if write_exclusions:
         partners = [actress_id] + new_ids
@@ -307,9 +412,12 @@ def apply_actress_split(
                     (*_canon_pair(a, b), now),
                 )
 
+    _refresh_cover_if_removed(conn, actress_id, now)
+    _invalidate_actress_derived_state(conn, {actress_id, *new_ids})
     _recompute_primary_actresses(
         conn,
         filter_male_costars=filter_male_costars,
+        video_ids=moved_vids or None,
         actress_ids={actress_id, *new_ids},
     )
     return {
@@ -350,14 +458,16 @@ def separate_video_from_actress(
         (new_aid, video_id, actress_id),
     )
     conn.execute(
-        "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ?",
-        (new_aid, now, video_id),
+        "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
+        (new_aid, now, video_id, actress_id),
     )
     conn.execute(
         "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
         (*_canon_pair(actress_id, new_aid), video_id, now),
     )
     _transfer_frame_exclusions(conn, video_id, actress_id, new_aid, now)
+    _refresh_cover_if_removed(conn, actress_id, now)
+    _invalidate_actress_derived_state(conn, {actress_id, new_aid})
     _recompute_primary_actresses(
         conn,
         filter_male_costars=filter_male_costars,

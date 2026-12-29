@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FolderPlus, HardDrive, RefreshCw, RotateCcw, Trash2, WifiOff } from 'lucide-react';
 import { apiRequest, pickFolderNative } from '../api/client';
 import type { ProfileId, SourceFolder } from '../types';
@@ -21,19 +21,30 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
   const [unreadable, setUnreadable] = useState<any[]>([]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const unreadableSeqRef = useRef(0);
 
-  const loadUnreadable = async () => {
-    const res = await apiRequest<{ items: any[] }>('/api/videos/unreadable');
-    setUnreadable(res.items || []);
+  const loadUnreadable = async (signal?: AbortSignal) => {
+    const seq = ++unreadableSeqRef.current;
+    try {
+      const res = await apiRequest<{ items: any[] }>('/api/videos/unreadable', { signal });
+      if (seq !== unreadableSeqRef.current || signal?.aborted) return;
+      setUnreadable(res.items || []);
+    } catch {
+      // Non-fatal unreadable list refresh
+    }
   };
 
   useEffect(() => {
-    loadUnreadable().catch(() => {});
+    const ac = new AbortController();
+    void loadUnreadable(ac.signal);
+    return () => ac.abort();
   }, [profile, epoch, sources]);
 
   const handleAddSource = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPath.trim()) return;
+    if (!newPath.trim() || busy) return;
+    setBusy(true);
     setError('');
     try {
       await apiRequest('/api/sources', { method: 'POST', body: JSON.stringify({ path: newPath.trim() }) });
@@ -42,6 +53,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
       setNotice('Source folder added. Use Scan for new or changed videos to ingest it.');
     } catch (err: any) {
       setError(err?.message || 'Could not add folder');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -51,6 +64,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
   };
 
   const handleScan = async (mode: 'incremental' | 'full', sourceId?: number) => {
+    if (busy) return;
+    setBusy(true);
     setError('');
     setNotice('');
     try {
@@ -61,10 +76,14 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
       setNotice(mode === 'incremental' ? 'Started: Scan for new or changed videos.' : 'Started: Rescan and re-analyze all videos.');
     } catch (err: any) {
       setError(err?.message || 'Could not start scan');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleReconnect = async (s: SourceFolder, overridePath?: string) => {
+    if (busy) return;
+    setBusy(true);
     setError('');
     setNotice('');
     try {
@@ -83,6 +102,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
       setNotice(`Reconnected ${s.name}.`);
     } catch (err: any) {
       setError(err?.message || 'Source is still offline');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -94,6 +115,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
   };
 
   const handleRetryUnreadable = async () => {
+    if (busy) return;
+    setBusy(true);
     setError('');
     setNotice('');
     try {
@@ -103,6 +126,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
       onSourcesChanged();
     } catch (err: any) {
       setError(err?.message || 'Retry failed');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -116,10 +141,10 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn-primary" onClick={() => handleScan('incremental')}>
+          <button className="btn-primary" disabled={busy} onClick={() => handleScan('incremental')}>
             <RefreshCw size={14} /> Scan for new or changed videos
           </button>
-          <button onClick={() => handleScan('full')}>
+          <button disabled={busy} onClick={() => handleScan('full')}>
             <RotateCcw size={14} /> Rescan and re-analyze all videos
           </button>
         </div>
@@ -139,7 +164,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
             style={{ flex: 1 }}
           />
           <button type="button" onClick={handleBrowse}>Browse</button>
-          <button type="submit" className="btn-primary"><FolderPlus size={14} /> Add folder</button>
+          <button type="submit" className="btn-primary" disabled={busy}><FolderPlus size={14} /> Add folder</button>
         </form>
       </div>
 
@@ -166,25 +191,35 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {s.status === 'offline' && (
                 <>
-                  <button className="btn-primary" onClick={() => handleReconnect(s)}>Reconnect</button>
-                  <button onClick={() => {
+                  <button className="btn-primary" disabled={busy} onClick={() => handleReconnect(s)}>Reconnect</button>
+                  <button disabled={busy} onClick={() => {
                     setReconnectOpenId((cur) => (cur === s.id ? null : s.id));
                     setReconnectDrafts((prev) => (prev[s.id] !== undefined ? prev : { ...prev, [s.id]: s.path }));
                   }}>Change path</button>
                 </>
               )}
-              <button onClick={() => handleScan('incremental', s.id)}>Scan new/changed</button>
-              <button onClick={() => handleScan('full', s.id)}>Rescan all</button>
+              <button disabled={busy} onClick={() => handleScan('incremental', s.id)}>Scan new/changed</button>
+              <button disabled={busy} onClick={() => handleScan('full', s.id)}>Rescan all</button>
               <button
+                disabled={busy}
                 data-testid={`refresh-folder-thumbnails-${s.id}`}
                 title="Regenerate face thumbnails in this folder. Locked thumbnails stay in place."
-                onClick={() => {
-                  apiRequest('/api/thumbnails/refresh', {
-                    method: 'POST',
-                    body: JSON.stringify({ source_id: s.id, blocking: false }),
-                  })
-                    .then(() => setNotice(`Refreshing thumbnails in ${s.name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`))
-                    .catch((err) => setError(err?.message || 'Could not refresh thumbnails'));
+                onClick={async () => {
+                  if (busy) return;
+                  setBusy(true);
+                  setError('');
+                  setNotice('');
+                  try {
+                    await apiRequest('/api/thumbnails/refresh', {
+                      method: 'POST',
+                      body: JSON.stringify({ source_id: s.id, blocking: false }),
+                    });
+                    setNotice(`Refreshing thumbnails in ${s.name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`);
+                  } catch (err: any) {
+                    setError(err?.message || 'Could not refresh thumbnails');
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 <RefreshCw size={13} /> Refresh thumbnails

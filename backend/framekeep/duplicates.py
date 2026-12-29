@@ -112,15 +112,19 @@ def index_duplicates(
         if not fpath.is_file():
             continue
 
-        new_sha = v.get("full_sha256")
-        new_phash_json = v.get("perceptual_sig_json")
+        sig_changed = v.get("fingerprint_sig") != sig
+        new_sha = None if sig_changed else v.get("full_sha256")
+        new_phash_json = None if sig_changed else v.get("perceptual_sig_json")
+        sha_ok = not need_sha
+        phash_ok = not need_phash
 
         if need_sha:
             try:
                 new_sha = compute_full_sha256(fpath)
                 hashed_count += 1
+                sha_ok = True
             except OSError:
-                pass
+                sha_ok = False
 
         if need_phash:
             try:
@@ -128,8 +132,15 @@ def index_duplicates(
                 if phs:
                     new_phash_json = json.dumps(phs)
                     perceptual_computed += 1
+                    phash_ok = True
+                else:
+                    phash_ok = False
             except Exception:
-                pass
+                phash_ok = False
+
+        if not sha_ok and not phash_ok and not sig_changed:
+            continue
+        persist_sig = sig if (sha_ok and phash_ok) else (None if sig_changed else v.get("fingerprint_sig"))
 
         with db.tx() as conn:
             conn.execute(
@@ -138,7 +149,7 @@ def index_duplicates(
                 SET full_sha256 = ?, perceptual_sig_json = ?, fingerprint_sig = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_sha, new_phash_json, sig, time.time(), vid),
+                (new_sha, new_phash_json, persist_sig, time.time(), vid),
             )
 
         if progress_cb and (idx % 3 == 0 or idx == len(videos) - 1):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -27,8 +28,11 @@ def _unit_rows(n: int, dim: int, seed: int) -> np.ndarray:
 
 
 def main() -> None:
-    tmp = Path("/tmp/gframekeep-bench-inc")
-    tmp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gframekeep-bench-inc-") as tmp_str:
+        _run(Path(tmp_str))
+
+
+def _run(tmp: Path) -> None:
     db = ProfileDatabase("default", tmp / "bench.db", encrypted=False)
     cfg = ConfigStore(tmp / "cfg")
     cfg.update_ai(enable_incremental_grouping=True)

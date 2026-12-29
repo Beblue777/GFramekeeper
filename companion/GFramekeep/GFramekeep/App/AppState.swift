@@ -23,7 +23,11 @@ final class AppState: ObservableObject {
     @Published var sessionEpoch: Int = 1
     @Published var superuserInitialized: Bool = false
     @Published var superuserUnlocked: Bool = false
-    @Published var allowInsecureHTTPStreamCompat: Bool = false
+    @Published var allowInsecureHTTPStreamCompat: Bool = UserDefaults.standard.bool(
+        forKey: "gframekeep_allow_insecure_http_stream"
+    ) {
+        didSet { UserDefaults.standard.set(allowInsecureHTTPStreamCompat, forKey: "gframekeep_allow_insecure_http_stream") }
+    }
     @Published var selectedQuality: StreamQuality = .auto
     @Published var selectedCodec: StreamCodecPreference = StreamCodecPreference(
         rawValue: UserDefaults.standard.string(forKey: "gframekeep_stream_codec") ?? "auto"

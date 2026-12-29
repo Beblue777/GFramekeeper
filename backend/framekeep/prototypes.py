@@ -23,39 +23,75 @@ def build_prototypes(
     *,
     pinned_mask: Optional[np.ndarray] = None,
     max_k: int = MAX_PROTOTYPES,
-) -> np.ndarray:
-    """Return up to max_k L2-normalized prototypes. Pinned rows seed the set."""
+    return_indices: bool = False,
+) -> Any:
+    """Return up to max_k L2-normalized diverse prototypes. Pinned rows seed the set.
+
+    When `return_indices=True`, returns `(prototypes, chosen_indices)` so callers
+    can persist matching crop asset references.
+    """
     mat = np.asarray(embeddings, dtype=np.float32)
     if mat.ndim == 1:
         mat = mat.reshape(1, -1)
     if len(mat) == 0:
-        return np.zeros((0, 0), dtype=np.float32)
+        empty = np.zeros((0, 0), dtype=np.float32)
+        return (empty, []) if return_indices else empty
     mat = np.stack([_l2(row) for row in mat], axis=0)
-    seeds: list[np.ndarray] = []
+    k = int(min(max_k, max(1, len(mat))))
+    chosen: list[int] = []
+    # Map pinned indices directly instead of argmax lookup (handles exact duplicates cleanly).
     if pinned_mask is not None and len(pinned_mask) == len(mat):
         for i, flag in enumerate(pinned_mask):
-            if flag:
-                seeds.append(mat[i])
-    k = int(min(max_k, max(1, len(mat))))
-    if len(mat) <= k and not seeds:
-        return mat
-    chosen: list[int] = []
-    if seeds:
-        for seed in seeds[:max_k]:
-            sims = mat @ seed
-            idx = int(np.argmax(sims))
-            if idx not in chosen:
-                chosen.append(idx)
+            if flag and i not in chosen:
+                chosen.append(i)
+                if len(chosen) >= max_k:
+                    break
+    centroid = _l2(np.mean(mat, axis=0))
+    medoid_idx = int(np.argmax(mat @ centroid))
+    # Always place medoid at proto[0] when not already pinned; keep pinned items after or insert medoid first.
     if not chosen:
-        chosen.append(int(np.argmax(np.linalg.norm(mat, axis=1))))
+        chosen.append(medoid_idx)
+    elif medoid_idx not in chosen:
+        if len(chosen) < max_k:
+            chosen.insert(0, medoid_idx)
+        else:
+            chosen[0] = medoid_idx
+    elif chosen[0] != medoid_idx:
+        chosen.remove(medoid_idx)
+        chosen.insert(0, medoid_idx)
+    # Precompute pairwise similarity for neighbor support gate on larger groups.
+    gram = (mat @ mat.T) if len(mat) >= 6 else None
     while len(chosen) < k:
         sims = mat @ mat[chosen].T
         nearest = np.max(sims, axis=1)
-        nxt = int(np.argmin(nearest))
-        if nxt in chosen or float(nearest[nxt]) > (1.0 - MIN_PROTOTYPE_SPLIT):
+        # Mask already chosen indices so argmin always inspects remaining candidates.
+        masked_nearest = nearest.copy()
+        for ci in chosen:
+            masked_nearest[ci] = 2.0
+        # Gate farthest-point additions with a cohesion floor so single outlier crops cannot become Prototype #2!
+        cent_sims = mat @ centroid
+        valid = np.flatnonzero(
+            (masked_nearest <= (1.0 - MIN_PROTOTYPE_SPLIT))
+            & (cent_sims >= 0.35)
+        )
+        if valid.size == 0:
+            break
+        if gram is not None:
+            # Require >= 2 peers within 0.65 (including self) so isolated mislabeled crops are rejected.
+            supported = [
+                int(vi) for vi in valid
+                if int(np.count_nonzero(gram[int(vi)] >= 0.65)) >= 2
+            ]
+            if not supported:
+                break
+            nxt = min(supported, key=lambda idx: float(masked_nearest[idx]))
+        else:
+            nxt = int(valid[int(np.argmin(masked_nearest[valid]))])
+        if nxt in chosen:
             break
         chosen.append(nxt)
-    return mat[chosen]
+    out = mat[chosen]
+    return (out, chosen) if return_indices else out
 
 
 def prototype_similarity(query: np.ndarray, prototypes: np.ndarray) -> float:

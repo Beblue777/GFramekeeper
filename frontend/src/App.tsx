@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, Bookmark, BookmarkPlus, Copy, Eye, EyeOff, Film, Folder, Grid, Grid2x2, Grid3x3, Image,
+  Activity, CheckSquare, PanelRight, Star, Bookmark, BookmarkPlus, Copy, Eye, EyeOff, Film, Folder, Grid, Grid2x2, Grid3x3, Image,
   Layers, LayoutGrid, List, Lock, Maximize2, Monitor, Moon, Play, Search, Shield, SlidersHorizontal,
   Smartphone, Sparkles, Sun, Tag, Users, X,
 } from 'lucide-react';
@@ -30,7 +30,7 @@ import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { WatchProgressBar } from './components/WatchProgressBar';
-import { VideoHoverThumb } from './components/VideoHoverThumb';
+import { VideoHoverThumb, clearScrubCache } from './components/VideoHoverThumb';
 import { VideoQuickDrawer } from './components/VideoQuickDrawer';
 import { ActressesView } from './components/ActressesView';
 import { AISettingsView } from './components/AISettingsView';
@@ -118,6 +118,7 @@ export const App: React.FC = () => {
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [videoState, setVideoState] = useState<PageState>('loading');
   const [videoTotal, setVideoTotal] = useState(0);
+  const [libraryVideoTotal, setLibraryVideoTotal] = useState<number | null>(null);
   const [videoTotalPages, setVideoTotalPages] = useState(1);
   const [facets, setFacets] = useState<VideoFacets>({
     formats: [],
@@ -143,9 +144,14 @@ export const App: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [lastSelectedId, setLastSelectedId] = useState<number | null>(null);
   const [focusedVideoId, setFocusedVideoId] = useState<number | null>(null);
+  const focusedVideoIdRef = useRef<number | null>(null);
+  focusedVideoIdRef.current = focusedVideoId;
+  const hoveredVideoIdRef = useRef<number | null>(null);
   const [drawerVideoId, setDrawerVideoId] = useState<number | null>(null);
   const [batchTag, setBatchTag] = useState('');
   const [batchActressId, setBatchActressId] = useState('');
+  const [batchRating, setBatchRating] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [showSaveCollectionModal, setShowSaveCollectionModal] = useState(false);
 
   // Shared collections, sources, jobs, downloads, toasts
@@ -228,8 +234,10 @@ export const App: React.FC = () => {
   const profile = profileState.profile;
   const epoch = profileState.epoch;
 
-  // Debounce live search query to prevent request floods while typing
+  // Debounce live search query & duration inputs to prevent request floods while typing
   const [debouncedQ, setDebouncedQ] = useState(filters.q);
+  const [debouncedDurMin, setDebouncedDurMin] = useState(filters.duration_min);
+  const [debouncedDurMax, setDebouncedDurMax] = useState(filters.duration_max);
   const searchPending = debouncedQ !== filters.q;
   const showVideos = !searchPending && (videoState === 'ready' || videoState === 'stale');
   useEffect(() => {
@@ -241,6 +249,13 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(() => setDebouncedQ(trimmed), 180);
     return () => window.clearTimeout(timer);
   }, [filters.q]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedDurMin(filters.duration_min);
+      setDebouncedDurMax(filters.duration_max);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [filters.duration_min, filters.duration_max]);
 
   const hydrateHealth = useCallback(async () => {
     const h = await apiRequest<any>('/api/health', { skipEpochHeaders: true });
@@ -401,7 +416,7 @@ export const App: React.FC = () => {
     let cancelled = false;
     apiRequest<{ total: number }>('/api/videos?page=1&page_size=24&include_facets=false')
       .then((res) => {
-        if (!cancelled && typeof res?.total === 'number') setVideoTotal(res.total);
+        if (!cancelled && typeof res?.total === 'number') setLibraryVideoTotal(res.total);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -424,8 +439,8 @@ export const App: React.FC = () => {
     if (filters.source_id !== null) params.set('source_id', String(filters.source_id));
     if (filters.keyword) params.set('keyword', filters.keyword);
     if (filters.ext) params.set('ext', filters.ext);
-    if (filters.duration_min) params.set('duration_min', filters.duration_min);
-    if (filters.duration_max) params.set('duration_max', filters.duration_max);
+    if (debouncedDurMin) params.set('duration_min', debouncedDurMin);
+    if (debouncedDurMax) params.set('duration_max', debouncedDurMax);
     if (filters.resolution) params.set('resolution', filters.resolution);
     if (filters.uncredited) params.set('uncredited', 'true');
     else if (filters.actress_id !== null) params.set('actress_id', String(filters.actress_id));
@@ -442,8 +457,8 @@ export const App: React.FC = () => {
     filters.source_id,
     filters.keyword,
     filters.ext,
-    filters.duration_min,
-    filters.duration_max,
+    debouncedDurMin,
+    debouncedDurMax,
     filters.resolution,
     filters.uncredited,
     filters.actress_id,
@@ -458,7 +473,21 @@ export const App: React.FC = () => {
     videoAbortRef.current = ac;
     const seq = ++videoSeqRef.current;
 
-    const facetKey = JSON.stringify([profile, epoch, refreshToken, debouncedQ, filters.source_id, filters.keyword, filters.ext, filters.duration_min, filters.duration_max, filters.resolution, filters.actress_id, filters.uncredited, filters.watched, filters.rating, filters.continue_watching]);
+    const isUnfiltered = (
+      !debouncedQ.trim()
+      && filters.source_id === null
+      && !filters.keyword
+      && !filters.ext
+      && !debouncedDurMin
+      && !debouncedDurMax
+      && !filters.resolution
+      && !filters.uncredited
+      && filters.actress_id === null
+      && !filters.watched
+      && !filters.rating
+      && !filters.continue_watching
+    );
+    const facetKey = JSON.stringify([profile, epoch, refreshToken, debouncedQ, filters.source_id, filters.keyword, filters.ext, debouncedDurMin, debouncedDurMax, filters.resolution, filters.actress_id, filters.uncredited, filters.watched, filters.rating, filters.continue_watching]);
     const includeFacets = videoPage === 1 || !facetsPopulatedRef.current || lastFacetKeyRef.current !== facetKey;
     const reqPath = buildVideosPath(videoPage, includeFacets);
     const cached = getCachedPage<VideoPage>(profile, epoch, reqPath);
@@ -466,6 +495,7 @@ export const App: React.FC = () => {
     if (cached) {
       setVideos(cached.data.items || []);
       setVideoTotal(cached.data.total || 0);
+      if (isUnfiltered) setLibraryVideoTotal(cached.data.total || 0);
       setVideoTotalPages(cached.data.total_pages || 1);
       if (cached.data.facets) {
         setFacets(cached.data.facets);
@@ -485,6 +515,7 @@ export const App: React.FC = () => {
         return;
       }
       setVideoState('ready');
+      if (isUnfiltered) setLibraryVideoTotal(res.total || 0);
       if (!result.notModified) {
         setVideos(res.items || []);
         setVideoTotal(res.total || 0);
@@ -518,6 +549,7 @@ export const App: React.FC = () => {
       }
     } catch {
       if (ac.signal.aborted || seq !== videoSeqRef.current) return;
+      pendingScrollYRef.current = null;
       setVideoState(cached ? 'stale' : 'error');
     }
   }, [backendReady, profile, epoch, videoPage, refreshToken, buildVideosPath, debouncedQ]);
@@ -540,6 +572,16 @@ export const App: React.FC = () => {
     setLastSelectedId(null);
   };
 
+  const clearFilters = () => {
+    setFilters(({ sort_by, sort_dir, group_by_actress }) => ({
+      ...DEFAULT_FILTERS, sort_by: sort_by === 'continue_watching' ? 'recent' : sort_by, sort_dir, group_by_actress,
+    }));
+    setDebouncedQ('');
+    setDebouncedDurMin('');
+    setDebouncedDurMax('');
+    setVideoPage(1);
+  };
+
   const updateFilter = <K extends keyof CatalogueFilterState>(key: K, value: CatalogueFilterState[K]) => {
     setFilters((prev) => ({ ...prev, [key]: value }));
     if (key === 'q' && !String(value)) setDebouncedQ('');
@@ -549,7 +591,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     clearVideoSelection();
-  }, [debouncedQ, filters, videoPage]);
+    setDrawerVideoId(null);
+    setFocusedVideoId(null);
+    hoveredVideoIdRef.current = null;
+    if (contentScrollRef.current && pendingScrollYRef.current === null) contentScrollRef.current.scrollTop = 0;
+  }, [debouncedQ, filters, videoPage, videoPageSize]);
 
   // Profile switching with strict isolation & immediate stale-state clearing
   const applySwitchedProfile = (next: ProfileState) => {
@@ -560,12 +606,18 @@ export const App: React.FC = () => {
       videoPrefetchTimerRef.current = null;
     }
     clearAllClientCaches();
+    clearScrubCache();
     lastFacetKeyRef.current = '';
     sideMetaSeqRef.current += 1;
     closeAllSheetWindowsNative();
     setInlineSheet(null);
     setStillPreview(null);
     setDeleteTarget(null);
+    setPlayingVideo(null);
+    setBatchTag('');
+    setBatchActressId('');
+    setBatchRating('');
+    pendingScrollYRef.current = null;
     setShowSaveCollectionModal(false);
     setBannerNotice('');
     setClientSession(next.profile, next.epoch);
@@ -573,6 +625,7 @@ export const App: React.FC = () => {
     setVideoState('loading');
     setVideos([]);
     setVideoTotal(0);
+    setLibraryVideoTotal(null);
     setVideoTotalPages(1);
     setFacets({ formats: [], keywords: [], actresses: [], pending_tag_count: 0 });
     facetsPopulatedRef.current = false;
@@ -595,6 +648,8 @@ export const App: React.FC = () => {
     setActressPage(1);
     setFilters(DEFAULT_FILTERS);
     setDebouncedQ('');
+    setDebouncedDurMin('');
+    setDebouncedDurMax('');
     setRefreshToken((t) => t + 1);
   };
 
@@ -716,6 +771,8 @@ export const App: React.FC = () => {
     setTab(last.tab);
     setFilters(last.filters);
     setDebouncedQ(last.filters.q);
+    setDebouncedDurMin(last.filters.duration_min);
+    setDebouncedDurMax(last.filters.duration_max);
     setVideoPage(last.videoPage);
     setVideoPageSize(last.videoPageSize);
     setActressPage(last.actressPage);
@@ -744,8 +801,9 @@ export const App: React.FC = () => {
         else if (stillPreview !== null) setStillPreview(null);
         else if (inlineSheet) setInlineSheet(null);
         else if (showSaveCollectionModal || deleteTarget || showProfileModal || legacyInfo?.detected) return;
+        else if (isEditable) return;
         else if (drawerVideoId !== null) setDrawerVideoId(null);
-        else if (selectedIds.length > 0) setSelectedIds([]);
+        else if (selectedIds.length > 0) clearVideoSelection();
         else if (selectedVideoId !== null || selectedActressId !== null) handleBack();
       }
     };
@@ -762,12 +820,20 @@ export const App: React.FC = () => {
     setSelectedActressId(null);
     setTab('videos');
     const nextFilters = { ...DEFAULT_FILTERS, ...col.filters };
+    if (nextFilters.sort_by === 'continue_watching') {
+      nextFilters.continue_watching = true;
+      nextFilters.sort_by = 'recent';
+    }
     setFilters(nextFilters);
     setDebouncedQ(nextFilters.q);
+    setDebouncedDurMin(nextFilters.duration_min);
+    setDebouncedDurMax(nextFilters.duration_max);
     setVideoPage(1);
   };
 
   const handleBulkApplyPending = async () => {
+    if (bulkBusy) return;
+    setBulkBusy(true);
     try {
       const res = await apiRequest<{ applied_count: number }>('/api/tags/bulk-apply', {
         method: 'POST',
@@ -780,6 +846,8 @@ export const App: React.FC = () => {
       setRefreshToken((t) => t + 1);
     } catch (err: any) {
       pushToast(err?.message || 'Failed to apply detected keywords', 'err');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -821,6 +889,8 @@ export const App: React.FC = () => {
       label: `Duration: ${filters.duration_min || '0'}s–${filters.duration_max || '∞'}s`,
       clear: () => {
         setFilters((prev) => ({ ...prev, duration_min: '', duration_max: '' }));
+        setDebouncedDurMin('');
+        setDebouncedDurMax('');
         setVideoPage(1);
       },
     });
@@ -841,23 +911,120 @@ export const App: React.FC = () => {
     }
   };
 
+  const advancedCount = activeFilterChips.filter(({ key }) => !['q', 'watch', 'continue'].includes(key)).length;
+
+  const groupedSections = useMemo(() => {
+    const out: Array<{ heading: string | null; items: VideoItem[] }> = [];
+    if (filters.group_by_actress) {
+      const byAct = new Map<string, VideoItem[]>();
+      for (const v of videos) {
+        const key = v.primary_actress_id == null ? v.primary_actress_name || 'Uncredited' : String(v.primary_actress_id);
+        const arr = byAct.get(key) || [];
+        arr.push(v);
+        byAct.set(key, arr);
+      }
+      byAct.forEach((arr) => out.push({ heading: arr[0].primary_actress_name || 'Uncredited', items: arr }));
+    } else {
+      out.push({ heading: null, items: videos });
+    }
+    return out;
+  }, [filters.group_by_actress, videos]);
+
+  // A filtered refresh can remove rows without changing the page or the filter itself.
+  useEffect(() => {
+    const visible = new Set(videos.map((item) => item.id));
+    setSelectedIds((prev) => prev.every((id) => visible.has(id)) ? prev : prev.filter((id) => visible.has(id)));
+    setLastSelectedId((id) => id != null && visible.has(id) ? id : null);
+  }, [videos]);
+
+  const updateVideo = useCallback(async (id: number, patch: Pick<VideoItem, 'rating'> | Pick<VideoItem, 'watched'>) => {
+    const seq = videoSeqRef.current;
+    try {
+      await apiRequest(`/api/videos/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+      invalidateProfileCache(profile);
+      if (seq !== videoSeqRef.current) {
+        setRefreshToken((t) => t + 1);
+        return;
+      }
+      setVideos((prev) => prev.map((item) => item.id === id ? { ...item, ...patch } : item));
+      const affectsResults = 'rating' in patch
+        ? filters.rating || filters.sort_by === 'rating'
+        : filters.watched || ['watched_first', 'unwatched_first'].includes(filters.sort_by) || filters.continue_watching;
+      if (affectsResults) {
+        setRefreshToken((t) => t + 1);
+      }
+    } catch (err: any) {
+      pushToast(err?.message || 'Could not update video', 'err');
+    }
+  }, [profile, filters, pushToast]);
+
+  const groupedSectionsRef = useRef(groupedSections);
+  groupedSectionsRef.current = groupedSections;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (tab !== 'videos' || selectedVideoId !== null) return;
+      if (tab !== 'videos' || selectedVideoId !== null || !showVideos || e.altKey) return;
+      const selectPage = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a';
+      if ((e.ctrlKey || e.metaKey) && !selectPage) return;
       const target = e.target as HTMLElement | null;
       const isEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
-      if (isEditable || playingVideo || inlineSheet || stillPreview || deleteTarget || drawerVideoId !== null) return;
-      const pageIds = videos.map((item) => item.id);
+      if (
+        isEditable
+        || playingVideo
+        || inlineSheet
+        || stillPreview
+        || deleteTarget
+        || drawerVideoId !== null
+        || showSaveCollectionModal
+        || showProfileModal
+        || legacyInfo?.detected
+      ) return;
+      const isInteractive = Boolean(target && typeof target.closest === 'function' && target.closest('button, a, [role="button"], [tabindex]'));
+      if (isInteractive && (e.key === 'Enter' || e.key === ' ')) return;
+      const pageItems = filters.group_by_actress
+        ? groupedSectionsRef.current.flatMap((s) => s.items)
+        : videos;
+      const pageIds = pageItems.map((item) => item.id);
       if (pageIds.length === 0) return;
-      const current = focusedVideoId && pageIds.includes(focusedVideoId) ? focusedVideoId : pageIds[0];
+      if (selectPage) {
+        e.preventDefault();
+        setSelectedIds(pageIds);
+        setLastSelectedId(null);
+        return;
+      }
+      const anchorId = focusedVideoIdRef.current ?? hoveredVideoIdRef.current;
+      const current = anchorId && pageIds.includes(anchorId) ? anchorId : pageIds[0];
       const idx = pageIds.indexOf(current);
-      const focused = videos.find((item) => item.id === current);
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      const focused = pageItems.find((item) => item.id === current);
+
+      const getGridCols = (): number => {
+        if (videoViewMode === 'list') return 1;
+        const container = document.querySelector('[data-testid="videos-collection-container"]') as HTMLElement | null;
+        if (!container) return 1;
+        const cols = window.getComputedStyle(container).gridTemplateColumns;
+        if (!cols || cols === 'none') return 1;
+        return Math.max(1, cols.trim().split(/\s+/).length);
+      };
+      const focusAndScroll = (nextId: number) => {
+        setFocusedVideoId(nextId);
+        requestAnimationFrame(() => {
+          const el = document.querySelector(`[data-testid="video-card-${nextId}"]`) as HTMLElement | null;
+          el?.scrollIntoView({ block: 'nearest' });
+        });
+      };
+
+      if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setFocusedVideoId(pageIds[Math.min(pageIds.length - 1, idx + 1)]);
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        focusAndScroll(pageIds[Math.min(pageIds.length - 1, idx + 1)]);
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setFocusedVideoId(pageIds[Math.max(0, idx - 1)]);
+        focusAndScroll(pageIds[Math.max(0, idx - 1)]);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        focusAndScroll(pageIds[Math.min(pageIds.length - 1, idx + getGridCols())]);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        focusAndScroll(pageIds[Math.max(0, idx - getGridCols())]);
       } else if (e.key === 'Enter' && focused) {
         e.preventDefault();
         setDrawerVideoId(focused.id);
@@ -867,36 +1034,17 @@ export const App: React.FC = () => {
       } else if ((e.key === 's' || e.key === 'S') && focused) {
         e.preventDefault();
         void handleOpenSheetForVideo(focused);
-      } else if (focused && e.key >= '1' && e.key <= '5') {
-        const rating = e.key === '1' ? 'Kinda Bad' : e.key === '2' ? 'Decent' : e.key === '3' ? 'Pretty Good' : 'Best';
-        void apiRequest(`/api/videos/${focused.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) })
-          .then(() => {
-            setVideos((prev) => prev.map((item) => item.id === focused.id ? { ...item, rating } : item));
-            invalidateProfileCache(profile);
-          })
-          .catch((err) => pushToast(err?.message || 'Could not save rating', 'err'));
+      } else if (focused && e.key >= '1' && e.key <= '4') {
+        // Align 1-4 directly with RATING_OPTIONS (1=Best, 2=Pretty Good, 3=Decent, 4=Kinda Bad).
+        const rating = RATING_OPTIONS[Number(e.key) - 1];
+        void updateVideo(focused.id, { rating });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tab, selectedVideoId, videos, focusedVideoId, playingVideo, inlineSheet, stillPreview, deleteTarget, profile, drawerVideoId]);
+  }, [tab, selectedVideoId, videos, filters.group_by_actress, playingVideo, inlineSheet, stillPreview, deleteTarget, showSaveCollectionModal, showProfileModal, legacyInfo?.detected, profile, epoch, drawerVideoId, videoViewMode, showVideos, updateVideo]);
 
   const activeJob = jobs.find((j) => j.status === 'running' || j.status === 'queued') || jobs[0];
-
-  // Group videos by actress when toggle is active
-  const groupedSections: Array<{ heading: string | null; items: VideoItem[] }> = [];
-  if (filters.group_by_actress) {
-    const byAct = new Map<string, VideoItem[]>();
-    for (const v of videos) {
-      const key = v.primary_actress_name || 'Uncredited';
-      const arr = byAct.get(key) || [];
-      arr.push(v);
-      byAct.set(key, arr);
-    }
-    byAct.forEach((arr, heading) => groupedSections.push({ heading, items: arr }));
-  } else {
-    groupedSections.push({ heading: null, items: videos });
-  }
 
   return (
     <div className="app-shell">
@@ -985,7 +1133,7 @@ export const App: React.FC = () => {
           onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('videos'); }}
         >
           <span className="nav-item-left"><Film size={15} /> Videos</span>
-          {(tab !== 'videos' || selectedVideoId !== null || showVideos) && <span className="badge">{videoTotal}</span>}
+          {(libraryVideoTotal !== null || showVideos) && <span className="badge">{libraryVideoTotal ?? videoTotal}</span>}
         </button>
         <button
           className={`nav-item ${tab === 'actresses' ? 'active' : ''}`}
@@ -1027,6 +1175,7 @@ export const App: React.FC = () => {
                 try {
                   await apiRequest(`/api/collections/${c.id}`, { method: 'DELETE' });
                   loadSideMetadata();
+                  pushToast(`Deleted collection "${c.name}"`);
                 } catch (err: any) {
                   pushToast(err?.message || 'Could not delete collection', 'err');
                 }
@@ -1094,153 +1243,190 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="main-pane">
-        {selectedVideoId !== null ? (
-          <VideoDetailView
-            key={`${profile}:${epoch}:${selectedVideoId}`}
-            videoId={selectedVideoId}
-            profile={profile}
-            epoch={epoch}
-            refreshToken={refreshToken}
-            onBack={handleBack}
-            onOpenActress={handleOpenActressFromVideo}
-            onOpenSheetInline={(vid, title) => setInlineSheet({ videoId: vid, title })}
-            onRequestDelete={setDeleteTarget}
-            onMutated={() => {
-              invalidateProfileCache(profile);
-              setRefreshToken((t) => t + 1);
-            }}
-          />
-        ) : tab === 'videos' ? (
+        {selectedVideoId !== null ? (() => {
+          const curIdx = videos.findIndex((item) => item.id === selectedVideoId);
+          const prevVidId = curIdx > 0 ? videos[curIdx - 1].id : null;
+          const nextVidId = curIdx >= 0 && curIdx < videos.length - 1 ? videos[curIdx + 1].id : null;
+          const posLabel = curIdx >= 0 ? `${curIdx + 1} / ${videos.length}` : undefined;
+          return (
+            <VideoDetailView
+              key={`${profile}:${epoch}`}
+              videoId={selectedVideoId}
+              profile={profile}
+              epoch={epoch}
+              refreshToken={refreshToken}
+              prevVideoId={prevVidId}
+              nextVideoId={nextVidId}
+              positionLabel={posLabel}
+              onNavigateVideo={(id) => setSelectedVideoId(id)}
+              onBack={handleBack}
+              onOpenActress={handleOpenActressFromVideo}
+              onOpenSheetInline={(vid, title) => setInlineSheet({ videoId: vid, title })}
+              onRequestDelete={setDeleteTarget}
+              onMutated={() => {
+                invalidateProfileCache(profile);
+                setRefreshToken((t) => t + 1);
+              }}
+            />
+          );
+        })() : tab === 'videos' ? (
           <>
-            {/* Top Search & Contextual Actions Bar */}
-            <div className="topbar">
+            <header className="topbar videos-header">
+              <span className="badge" data-testid="filter-result-count">
+                {videoTotal} {activeFilterChips.length > 0 ? `result${videoTotal === 1 ? '' : 's'}` : `video${videoTotal === 1 ? '' : 's'}`}
+              </span>
+
               <div className="search-wrap">
                 <Search size={15} className="search-icon" />
                 <input
                   ref={searchInputRef}
                   type="search"
-                  placeholder="Search filenames, titles, actresses, or aliases… (/)"
+                  aria-label="Search videos" placeholder="Search titles, filenames, actresses or aliases… (/)"
                   value={filters.q}
                   onChange={(e) => updateFilter('q', e.target.value)}
                   data-testid="catalogue-search-input"
                 />
               </div>
 
-              <button className={showFilters ? 'btn-primary' : ''} onClick={() => setShowFilters((s) => !s)}>
+              <button
+                className={showFilters ? 'btn-primary' : ''}
+                aria-expanded={showFilters}
+                onClick={() => setShowFilters((s) => !s)}
+              >
                 <SlidersHorizontal size={14} /> Filters
+                {advancedCount > 0 && !showFilters && <span className="badge badge-accent">{advancedCount}</span>}
               </button>
 
-              <button
-                className={filters.continue_watching ? 'btn-primary' : ''}
-                data-testid="continue-watching-toggle"
-                title="In-progress videos, most recently played first"
-                onClick={() => {
-                  setFilters((prev) => {
-                    const next = !prev.continue_watching;
-                    return {
-                      ...prev,
-                      continue_watching: next,
-                      sort_by: next ? 'continue_watching' : (prev.sort_by === 'continue_watching' ? 'recent' : prev.sort_by),
-                    };
-                  });
-                  setVideoPage(1);
-                }}
-              >
-                <Play size={14} /> Continue Watching
+              <button onClick={handleSaveCollection} aria-label="Save collection" title="Save collection">
+                <BookmarkPlus size={14} /> <span className="video-wide-label">Save collection</span>
               </button>
+              <div className="catalogue-utility-bar">
+                <div className="segmented-glass" role="group" aria-label="Watch status">
+                  {['', 'unwatched', 'watched'].map((status) => (
+                    <button key={status} aria-pressed={filters.watched === status}
+                      className={filters.watched === status ? 'is-active' : ''}
+                      onClick={() => updateFilter('watched', status)}>
+                      {status === '' ? 'All' : status === 'watched' ? 'Watched' : 'Unwatched'}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className={filters.continue_watching ? 'btn-primary' : ''}
+                  aria-pressed={filters.continue_watching}
+                  data-testid="continue-watching-toggle"
+                  aria-label="Continue Watching" title="Continue Watching"
+                  onClick={() => {
+                    setFilters((prev) => ({
+                      ...prev, continue_watching: !prev.continue_watching,
+                      sort_by: prev.sort_by === 'continue_watching' ? 'recent' : prev.sort_by,
+                    }));
+                    setVideoPage(1);
+                  }}
+                >
+                  <Play size={14} /> <span>Continue<span className="video-wide-label"> Watching</span></span>
+                </button>
 
-              <div className="sort-control" data-testid="sort-control">
-              <select
-                value={filters.continue_watching ? 'continue_watching' : filters.sort_by}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  if (value === 'continue_watching') {
-                    setFilters((prev) => ({ ...prev, continue_watching: true, sort_by: 'continue_watching' }));
-                  } else {
-                    setFilters((prev) => ({ ...prev, continue_watching: false, sort_by: value }));
-                  }
-                  setVideoPage(1);
-                }}
-                aria-label="Sort by"
-              >
-                <option value="recent">Sort: Recent</option>
-                <option value="name">Sort: Name</option>
-                <option value="duration">Sort: Duration</option>
-                <option value="actress">Sort: Actress</option>
-                <option value="rating">Sort: Rating</option>
-                <option value="watched_first">Sort: Watched first</option>
-                <option value="unwatched_first">Sort: Unwatched first</option>
-                <option value="continue_watching">Sort: Continue watching</option>
-              </select>
+                <div className="sort-control" data-testid="sort-control">
+                  <select
+                    value={filters.continue_watching ? 'continue_watching' : filters.sort_by}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      if (value === 'continue_watching') {
+                        setFilters((prev) => ({ ...prev, continue_watching: true }));
+                      } else {
+                        setFilters((prev) => ({ ...prev, continue_watching: false, sort_by: value }));
+                      }
+                      setVideoPage(1);
+                    }}
+                    aria-label="Sort by"
+                  >
+                    <option value="recent">Recent</option>
+                    <option value="name">Name</option>
+                    <option value="duration">Duration</option>
+                    <option value="actress">Actress</option>
+                    <option value="rating">Rating</option>
+                    <option value="watched_first">Watched first</option>
+                    <option value="unwatched_first">Unwatched first</option>
+                    <option value="continue_watching">Last played</option>
+                  </select>
+                  <button
+                    onClick={() => updateFilter('sort_dir', filters.sort_dir === 'desc' ? 'asc' : 'desc')}
+                    disabled={!filters.continue_watching && ['watched_first', 'unwatched_first'].includes(filters.sort_by)}
+                    title={filters.sort_dir === 'desc' ? 'Descending order' : 'Ascending order'}
+                    aria-label="Toggle sort direction"
+                  >
+                    {filters.sort_dir === 'desc' ? '↓' : '↑'}
+                  </button>
+                </div>
 
-              <button
-                onClick={() => updateFilter('sort_dir', filters.sort_dir === 'desc' ? 'asc' : 'desc')}
-                title="Toggle sort direction"
-                aria-label="Toggle sort direction"
-              >
-                {filters.sort_dir === 'desc' ? '↓' : '↑'}
-              </button>
+                <button
+                  className={filters.group_by_actress ? 'btn-primary' : ''}
+                  aria-label="Group by actress" title="Group by actress"
+                  aria-pressed={filters.group_by_actress}
+                  onClick={() => updateFilter('group_by_actress', !filters.group_by_actress)}
+                >
+                  <Layers size={15} />
+                </button>
+
+                <button data-testid="selection-toolbar" aria-label="Select all on page"
+                  title="Select all on page (Ctrl+A)" disabled={!showVideos || !videos.length}
+                  onClick={() => { setSelectedIds(videos.map((item) => item.id)); setLastSelectedId(null); }}>
+                  <CheckSquare size={15} />
+                </button>
+
+                <div className="segmented-glass" role="group" aria-label="Videos layout mode" data-testid="video-view-mode-switch">
+                  <button
+                    className={videoViewMode === 'small' ? 'is-active' : ''}
+                    aria-label="Small" aria-pressed={videoViewMode === 'small'}
+                    onClick={() => setAndPersistViewMode('small')}
+                    title="Small compact grid view"
+                  >
+                    <Grid3x3 size={15} />
+                  </button>
+                  <button
+                    className={videoViewMode === 'medium' ? 'is-active' : ''}
+                    aria-label="Medium" aria-pressed={videoViewMode === 'medium'}
+                    onClick={() => setAndPersistViewMode('medium')}
+                    title="Medium balanced grid view"
+                  >
+                    <Grid2x2 size={15} />
+                  </button>
+                  <button
+                    className={videoViewMode === 'large' ? 'is-active' : ''}
+                    aria-label="Large" aria-pressed={videoViewMode === 'large'}
+                    onClick={() => setAndPersistViewMode('large')}
+                    title="Large showcase grid view"
+                  >
+                    <Maximize2 size={15} />
+                  </button>
+                  <button
+                    className={videoViewMode === 'list' ? 'is-active' : ''}
+                    aria-label="List" aria-pressed={videoViewMode === 'list'}
+                    onClick={() => setAndPersistViewMode('list')}
+                    title="Compact list view"
+                  >
+                    <List size={15} />
+                  </button>
+                </div>
               </div>
-
-              <button
-                className={filters.group_by_actress ? 'btn-primary' : ''}
-                onClick={() => updateFilter('group_by_actress', !filters.group_by_actress)}
-              >
-                <Layers size={14} /> Group by actress
-              </button>
-
-              <div className="segmented-glass" role="group" aria-label="Videos layout mode" data-testid="video-view-mode-switch">
-                <button
-                  className={videoViewMode === 'small' ? 'is-active' : ''}
-                  onClick={() => setAndPersistViewMode('small')}
-                  title="Small compact grid view"
-                >
-                  <Grid3x3 size={14} /> Small
-                </button>
-                <button
-                  className={videoViewMode === 'medium' ? 'is-active' : ''}
-                  onClick={() => setAndPersistViewMode('medium')}
-                  title="Medium balanced grid view"
-                >
-                  <Grid2x2 size={14} /> Medium
-                </button>
-                <button
-                  className={videoViewMode === 'large' ? 'is-active' : ''}
-                  onClick={() => setAndPersistViewMode('large')}
-                  title="Large showcase grid view"
-                >
-                  <Maximize2 size={14} /> Large
-                </button>
-                <button
-                  className={videoViewMode === 'list' ? 'is-active' : ''}
-                  onClick={() => setAndPersistViewMode('list')}
-                  title="Compact list view"
-                >
-                  <List size={14} /> List
-                </button>
-              </div>
-
-              <button onClick={handleSaveCollection}>
-                <BookmarkPlus size={14} /> Save collection
-              </button>
-            </div>
+            </header>
 
             {/* Expandable Filter & Contextual Batch Bar */}
             {showFilters && (
-              <div className="filter-bar">
-                <select value={filters.source_id ?? ''} onChange={(e) => updateFilter('source_id', e.target.value ? Number(e.target.value) : null)}>
+              <div className="filter-bar video-filters">
+                <select aria-label="Filter by folder" value={filters.source_id ?? ''} onChange={(e) => updateFilter('source_id', e.target.value ? Number(e.target.value) : null)}>
                   <option value="">All folders</option>
                   {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
-                <select value={filters.keyword} onChange={(e) => updateFilter('keyword', e.target.value)}>
+                <select aria-label="Filter by keyword" value={filters.keyword} onChange={(e) => updateFilter('keyword', e.target.value)}>
                   <option value="">All keywords</option>
                   {facets.keywords.map((k) => <option key={k.tag} value={k.tag}>{k.tag} ({k.count})</option>)}
                 </select>
-                <select value={filters.ext} onChange={(e) => updateFilter('ext', e.target.value)}>
+                <select aria-label="Filter by format" value={filters.ext} onChange={(e) => updateFilter('ext', e.target.value)}>
                   <option value="">All formats</option>
                   {facets.formats.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
                 </select>
-                <select value={filters.resolution} onChange={(e) => updateFilter('resolution', e.target.value)}>
+                <select aria-label="Filter by resolution" value={filters.resolution} onChange={(e) => updateFilter('resolution', e.target.value)}>
                   <option value="">All resolutions</option>
                   <option value="4k">4K (2160p+)</option>
                   <option value="1080p">1080p</option>
@@ -1268,33 +1454,34 @@ export const App: React.FC = () => {
                     <option key={af.id} value={af.id}>{af.display_name} ({af.video_count})</option>
                   ))}
                 </select>
-                <select value={filters.watched} onChange={(e) => updateFilter('watched', e.target.value)}>
-                  <option value="">All watch states</option>
-                  <option value="unwatched">Unwatched</option>
-                  <option value="watched">Watched</option>
-                </select>
-                <select value={filters.rating} onChange={(e) => updateFilter('rating', e.target.value)}>
+                <select aria-label="Filter by rating" value={filters.rating} onChange={(e) => updateFilter('rating', e.target.value)}>
                   <option value="">All ratings</option>
                   {RATING_OPTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
                   <option value="unrated">Unrated</option>
                 </select>
                 <input
                   type="number"
+                  min={0}
+                  aria-label="Minimum duration in seconds"
                   placeholder="Min sec"
                   value={filters.duration_min}
                   onChange={(e) => updateFilter('duration_min', e.target.value)}
-                  style={{ width: 84 }}
                 />
                 <input
                   type="number"
+                  min={0}
+                  aria-label="Maximum duration in seconds"
                   placeholder="Max sec"
                   value={filters.duration_max}
                   onChange={(e) => updateFilter('duration_max', e.target.value)}
-                  style={{ width: 84 }}
                 />
-                <button onClick={() => { setFilters(DEFAULT_FILTERS); setDebouncedQ(''); setVideoPage(1); }}>Reset</button>
+                {filters.duration_min && filters.duration_max && Number(filters.duration_min) > Number(filters.duration_max) && (
+                  <span style={{ color: 'var(--danger-700)', fontSize: 12 }}>Min &gt; Max</span>
+                )}
+                <button onClick={clearFilters}>Reset</button>
 
-                <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <div className="video-library-actions">
+                  <strong>Library tools</strong>
                   <button
                     onClick={() =>
                       apiRequest('/api/stills/bulk-generate', { method: 'POST', body: JSON.stringify({}) })
@@ -1314,7 +1501,7 @@ export const App: React.FC = () => {
                     <Grid size={13} /> Bulk-generate sheets
                   </button>
                   {facets.pending_tag_count > 0 && (
-                    <button className="btn-primary" onClick={handleBulkApplyPending}>
+                    <button className="btn-primary" disabled={bulkBusy} onClick={handleBulkApplyPending}>
                       <Tag size={13} /> Apply {facets.pending_tag_count} detected keywords
                     </button>
                   )}
@@ -1324,7 +1511,6 @@ export const App: React.FC = () => {
 
             {activeFilterChips.length > 0 && (
               <div className="active-chips-bar" data-testid="active-filter-chips">
-                <span className="badge" data-testid="filter-result-count">{videoTotal} result{videoTotal === 1 ? '' : 's'}</span>
                 {activeFilterChips.map((chip) => (
                   <button key={chip.key} className="badge badge-accent chip-dismiss" onClick={chip.clear}>
                     {chip.label} <X size={11} />
@@ -1333,7 +1519,7 @@ export const App: React.FC = () => {
                 <button
                   className="btn-quiet"
                   style={{ padding: '2px 8px', fontSize: 12 }}
-                  onClick={() => { setFilters(DEFAULT_FILTERS); setDebouncedQ(''); setVideoPage(1); }}
+                  onClick={clearFilters}
                 >
                   Clear all
                 </button>
@@ -1361,24 +1547,37 @@ export const App: React.FC = () => {
                 <div className="panel" style={{ textAlign: 'center', padding: 44 }}>
                   {filters.continue_watching ? (
                     <>
-                      <h2 style={{ marginBottom: 8 }}>Nothing to continue</h2>
+                      <h2 style={{ marginBottom: 8 }}>{activeFilterChips.length > 1 ? "No in-progress videos match these filters" : "Nothing to continue"}</h2>
                       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-                        Play a video in GFramekeep. Anything you leave in progress shows up here, newest first.
+                        Videos you leave in progress appear here after five seconds of playback.
                       </p>
+                      <button onClick={clearFilters}>Show all videos</button>
                     </>
                   ) : (
                     <>
                       <h2 style={{ marginBottom: 8 }}>No videos match right now</h2>
                       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-                        Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>, or adjust your search and filters.
+                        {activeFilterChips.length > 0
+                          ? 'Try clearing or adjusting your active search and filters.'
+                          : <>Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>, or adjust your search and filters.</>}
                       </p>
-                      <button className="btn-primary" onClick={() => setTab('folders')}>Open Folders</button>
+                      <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+                        {activeFilterChips.length > 0 && (
+                          <button
+                            className="btn-primary"
+                            onClick={clearFilters}
+                          >
+                            Reset filters
+                          </button>
+                        )}
+                        <button className={activeFilterChips.length > 0 ? '' : 'btn-primary'} onClick={() => setTab('folders')}>Open Folders</button>
+                      </div>
                     </>
                   )}
                 </div>
               ) : (
                 groupedSections.map((section, idx) => (
-                  <div key={section.heading || idx} style={{ marginBottom: 24 }}>
+                  <div key={section.items[0]?.primary_actress_id ?? section.heading ?? idx} style={{ marginBottom: 24 }}>
                     {section.heading && <h2 style={{ marginBottom: 12 }}>{section.heading}</h2>}
                     <div
                       className={
@@ -1393,10 +1592,11 @@ export const App: React.FC = () => {
                           key={v.id}
                           className={`${videoViewMode === 'list' ? 'video-list-row' : 'video-card'}${selectedIds.includes(v.id) ? ' is-selected' : ''}${focusedVideoId === v.id ? ' is-focused' : ''}`}
                           data-testid={`video-card-${v.id}`}
-                          onMouseEnter={() => setFocusedVideoId(v.id)}
+                          onMouseEnter={() => { hoveredVideoIdRef.current = v.id; }}
+                          onMouseLeave={() => { if (hoveredVideoIdRef.current === v.id) hoveredVideoIdRef.current = null; }}
                         >
                           {/* Main Face Thumbnail FIRST + separately clickable Screenshot Sheet / Still BESIDE it in 1 card */}
-                          <div className="video-card-media">
+                          <div className={v.has_sheet || v.has_still ? 'video-card-media' : 'video-card-media is-single'}>
                             <label className="video-select-check" onClick={(e) => e.stopPropagation()}>
                               <input
                                 type="checkbox"
@@ -1411,7 +1611,10 @@ export const App: React.FC = () => {
                                     if (a >= 0 && b >= 0) {
                                       const [lo, hi] = a < b ? [a, b] : [b, a];
                                       const range = pageIds.slice(lo, hi + 1);
-                                      setSelectedIds((prev) => Array.from(new Set([...prev, ...range])));
+                                      const checked = e.target.checked;
+                                      setSelectedIds((prev) => checked
+                                        ? Array.from(new Set([...prev, ...range]))
+                                        : prev.filter((id) => !range.includes(id)));
                                       setLastSelectedId(v.id);
                                       return;
                                     }
@@ -1428,10 +1631,10 @@ export const App: React.FC = () => {
                               <WatchProgressBar video={v} />
                             </div>
 
-                            <button
+                            {(v.has_sheet || v.has_still) && <button
                               className="video-card-still-btn"
                               onClick={() => handleOpenSheetForVideo(v)}
-                              title={v.has_sheet ? 'Open screenshot sheet' : v.has_still ? 'Open accompanying screenshot' : 'Open video details'}
+                              title={v.has_sheet ? 'Open screenshot sheet' : 'Open accompanying screenshot'}
                             >
                               {v.has_sheet ? (
                                 <img
@@ -1441,69 +1644,23 @@ export const App: React.FC = () => {
                                   loading="lazy"
                                   decoding="async"
                                 />
-                              ) : v.has_still ? (
-                                <img src={stillImageUrl(v.id, v.updated_at)} alt="Accompanying screenshot" loading="lazy" decoding="async" />
                               ) : (
-                                <div className="media-placeholder"><Grid size={18} /><span>Sheet</span></div>
+                                <img src={stillImageUrl(v.id, v.updated_at)} alt="Accompanying screenshot" loading="lazy" decoding="async" />
                               )}
                               <span className="media-chip" style={{ fontSize: 10 }}>
-                                {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
+                                {v.has_sheet ? 'Sheet' : 'Still'}
                               </span>
-                            </button>
+                            </button>}
                           </div>
 
                           <div className="video-card-body">
-                            <div className="video-card-hover-actions" data-testid={`video-hover-actions-${v.id}`}>
-                              <button type="button" title="Play" onClick={(e) => { e.stopPropagation(); setPlayingVideo(v); }}><Play size={13} /></button>
-                              <button type="button" title="Open sheet" onClick={(e) => { e.stopPropagation(); void handleOpenSheetForVideo(v); }}><Grid size={13} /></button>
-                              <button
-                                type="button"
-                                title={v.watched ? 'Mark unwatched' : 'Mark watched'}
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  const nextWatched = !v.watched;
-                                  try {
-                                    await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ watched: nextWatched }) });
-                                    setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, watched: nextWatched } : item));
-                                    invalidateProfileCache(profile);
-                                  } catch (err: any) {
-                                    pushToast(err?.message || 'Could not update watch status', 'err');
-                                  }
-                                }}
-                              >
-                                {v.watched ? <Eye size={13} /> : <EyeOff size={13} />}
-                              </button>
-                              <button type="button" title="Quick view" onClick={(e) => { e.stopPropagation(); setDrawerVideoId(v.id); }}>View</button>
-                              {RATING_OPTIONS.map((rating, idx) => (
-                                <button
-                                  key={rating}
-                                  type="button"
-                                  title={`Rate ${rating}`}
-                                  onClick={async (e) => {
-                                    e.stopPropagation();
-                                    try {
-                                      await apiRequest(`/api/videos/${v.id}`, { method: 'PATCH', body: JSON.stringify({ rating }) });
-                                      setVideos((prev) => prev.map((item) => item.id === v.id ? { ...item, rating } : item));
-                                      invalidateProfileCache(profile);
-                                    } catch (err: any) {
-                                      pushToast(err?.message || 'Could not save rating', 'err');
-                                    }
-                                  }}
-                                >
-                                  {idx + 1}
-                                </button>
-                              ))}
-                            </div>
-                            <div className="video-card-title" onClick={() => handleOpenVideo(v.id)}>
+                            <button type="button" className="video-card-title" title={v.title} onClick={() => handleOpenVideo(v.id)}>
                               {v.title}
-                            </div>
-                            <div className="video-card-filename" title={v.path}>
-                              {v.filename}
-                            </div>
+                            </button>
+                            {v.title !== v.filename && <div className="video-card-filename" title={v.path}>{v.filename}</div>}
                             <div className="video-card-meta">
                               <span className="badge">{v.res_bucket.toUpperCase()}</span>
                               <span className="badge">{v.ext.toUpperCase()}</span>
-                              {v.rating && <span className="badge badge-green">{v.rating}</span>}
                               {v.primary_actress_name && (
                                 <button
                                   className="badge"
@@ -1513,35 +1670,30 @@ export const App: React.FC = () => {
                                   {v.primary_actress_name}
                                 </button>
                               )}
-                              <button
-                                className="btn-quiet"
-                                style={{ marginLeft: 'auto', padding: '2px 5px' }}
+                            </div>
+                            <div className="video-card-actions" data-testid={`video-hover-actions-${v.id}`}>
+                              <button className="video-play"
                                 title={v.playback_position_sec && v.playback_position_sec >= 5 ? `Resume at ${formatDuration(v.playback_position_sec)}` : 'Play video'}
-                                onClick={() => setPlayingVideo(v)}
-                              >
-                                <Play size={13} />
+                                onClick={() => setPlayingVideo(v)}>
+                                <Play size={13} fill="currentColor" />
+                                {(v.playback_position_sec ?? 0) >= 5 ? 'Resume' : 'Play'}
                               </button>
-                              <button
-                                className="btn-quiet"
-                                style={{ padding: '2px 5px' }}
-                                title={v.watched ? 'Mark unwatched' : 'Mark watched'}
-                                onClick={async () => {
-                                  const nextWatched = !v.watched;
-                                  try {
-                                    await apiRequest(`/api/videos/${v.id}`, {
-                                      method: 'PATCH',
-                                      body: JSON.stringify({ watched: nextWatched }),
-                                    });
-                                    setVideos((prev) => prev.map((item) => (
-                                      item.id === v.id ? { ...item, watched: nextWatched } : item
-                                    )));
-                                    invalidateProfileCache(profile);
-                                  } catch (err: any) {
-                                    pushToast(err?.message || 'Could not update watch status', 'err');
-                                  }
-                                }}
-                              >
-                                {v.watched ? <Eye size={13} /> : <EyeOff size={13} />}
+                              <label className="video-rating" title={v.rating || 'Rate video (1–4)'}>
+                                <Star size={15} fill={v.rating ? 'currentColor' : 'none'} />
+                                {v.rating && <span>{v.rating}</span>}
+                                <select aria-label={`Rate ${v.title}`} value={v.rating ?? ''}
+                                  onChange={(e) => void updateVideo(v.id, { rating: RATING_OPTIONS.find((r) => r === e.target.value) ?? null })}>
+                                  <option value="">Unrated</option>
+                                  {RATING_OPTIONS.map((rating) => <option key={rating} value={rating}>{rating}</option>)}
+                                </select>
+                              </label>
+                              <button className="btn-quiet" title={v.watched ? 'Mark unwatched' : 'Mark watched'}
+                                aria-label={v.watched ? 'Mark unwatched' : 'Mark watched'}
+                                onClick={() => void updateVideo(v.id, { watched: !v.watched })}>
+                                {v.watched ? <Eye size={16} /> : <EyeOff size={16} />}
+                              </button>
+                              <button className="btn-quiet" aria-label="Quick view" title="Quick view (Enter)" onClick={() => setDrawerVideoId(v.id)}>
+                                <PanelRight size={16} />
                               </button>
                             </div>
                           </div>
@@ -1552,42 +1704,41 @@ export const App: React.FC = () => {
                 ))
               )}
 
-              {showVideos && videos.length > 0 && (
-                <div className="selection-toolbar" data-testid="selection-toolbar">
-                  <button onClick={() => setSelectedIds(groupedSections.flatMap((s) => s.items.map((item) => item.id)))}>Select all on page</button>
-                  <button onClick={() => setSelectedIds([])} disabled={selectedIds.length === 0}>Clear selection</button>
-                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{selectedIds.length} selected</span>
-                </div>
-              )}
-
-              {/* Catalogue Pagination Bar */}
-              {showVideos && <div className="pagination-bar" data-testid="video-pagination">
+            </div>
+            {showVideos && videoTotal > 0 && (
+              <nav className="pagination-bar video-pagination" aria-label="Video pages" data-testid="video-pagination">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span>Videos per page:</span>
+                  <span>Per page</span>
                   <select
-                    value={videoPageSize}
+                    aria-label="Videos per page" value={videoPageSize}
                     onChange={(e) => { setVideoPageSize(Number(e.target.value) as PageSize); setVideoPage(1); }}
                   >
                     {PAGE_SIZE_OPTIONS.map((ps) => <option key={ps} value={ps}>{ps}</option>)}
                   </select>
-                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>({videoTotal} total)</span>
+                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{(videoPage - 1) * videoPageSize + 1}–{Math.min(videoTotal, videoPage * videoPageSize)} of {videoTotal}</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {videoTotalPages > 3 && <button aria-label="First page" title="First page" disabled={videoPage <= 1} onClick={() => setVideoPage(1)}>«</button>}
                   <button disabled={videoPage <= 1} onClick={() => setVideoPage((p) => Math.max(1, p - 1))}>Previous</button>
-                  <span data-testid="video-page-indicator">Page {videoPage} of {videoTotalPages}</span>
+                  <span aria-live="polite" data-testid="video-page-indicator">Page {videoPage} of {videoTotalPages}</span>
                   <button disabled={videoPage >= videoTotalPages} onClick={() => setVideoPage((p) => Math.min(videoTotalPages, p + 1))}>Next</button>
+                  {videoTotalPages > 3 && <button aria-label="Last page" title="Last page" disabled={videoPage >= videoTotalPages} onClick={() => setVideoPage(videoTotalPages)}>»</button>}
                 </div>
-              </div>}
-            </div>
+              </nav>
+            )}
             {drawerVideoId !== null && selectedVideoId === null && (
               <VideoQuickDrawer
                 videoId={drawerVideoId}
                 profile={profile}
                 onClose={() => setDrawerVideoId(null)}
                 onExpand={() => { const id = drawerVideoId; setDrawerVideoId(null); if (id) handleOpenVideo(id); }}
-                onPlay={() => {
-                  const found = videos.find((item) => item.id === drawerVideoId);
+                onPlay={(loadedVid) => {
+                  const found = loadedVid || videos.find((item) => item.id === drawerVideoId);
                   if (found) setPlayingVideo(found);
+                }}
+                onOpenSheet={(loadedVid) => {
+                  setDrawerVideoId(null);
+                  void handleOpenSheetForVideo(loadedVid);
                 }}
                 onMutated={() => { invalidateProfileCache(profile); setRefreshToken((t) => t + 1); }}
               />
@@ -1595,59 +1746,74 @@ export const App: React.FC = () => {
             {selectedIds.length > 0 && (
               <div className="batch-action-bar" data-testid="batch-action-bar">
                 <strong>{selectedIds.length} selected</strong>
-                <input value={batchTag} onChange={(e) => setBatchTag(e.target.value)} placeholder="Tag" aria-label="Batch tag" />
-                <button onClick={async () => {
-                  if (!batchTag.trim()) return;
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'add_tags', tags: [batchTag.trim()] }) });
-                  setBatchTag('');
-                  clearVideoSelection();
-                  invalidateProfileCache(profile, true);
-                  setRefreshToken((t) => t + 1);
-                }}>Add tag</button>
-                <button onClick={async () => {
-                  if (!batchTag.trim()) return;
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'remove_tags', tags: [batchTag.trim()] }) });
-                  clearVideoSelection();
-                  invalidateProfileCache(profile, true);
-                  setRefreshToken((t) => t + 1);
-                }}>Remove tag</button>
-                <select value={batchActressId} onChange={(e) => setBatchActressId(e.target.value)} aria-label="Assign actress">
-                  <option value="">Assign actress</option>
-                  {(facets.actresses || []).map((af) => <option key={af.id} value={af.id}>{af.display_name}</option>)}
-                </select>
-                <button disabled={!batchActressId} onClick={async () => {
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'assign_actress', actress_id: Number(batchActressId) }) });
-                  clearVideoSelection();
-                  invalidateProfileCache(profile, true);
-                  setRefreshToken((t) => t + 1);
-                }}>Assign</button>
-                <button onClick={async () => {
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_watched' }) });
-                  clearVideoSelection();
-                  invalidateProfileCache(profile, true);
-                  setRefreshToken((t) => t + 1);
-                }}>Mark watched</button>
-                <button onClick={async () => {
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'mark_unwatched' }) });
-                  clearVideoSelection();
-                  invalidateProfileCache(profile, true);
-                  setRefreshToken((t) => t + 1);
-                }}>Mark unwatched</button>
-                <button onClick={async () => {
-                  await apiRequest('/api/videos/bulk', { method: 'POST', body: JSON.stringify({ video_ids: selectedIds, action: 'refresh_thumbnails' }) });
-                  clearVideoSelection();
-                  pushToast('Started thumbnail refresh for the selection');
-                }}>Refresh thumbnails</button>
-                <button className="btn-danger" onClick={() => {
-                  const chosen = videos.filter((item) => selectedIds.includes(item.id));
-                  setDeleteTarget({
-                    kind: 'video',
-                    videoId: selectedIds[0],
-                    videoIds: selectedIds,
-                    title: chosen.length === 1 ? chosen[0].title : `${selectedIds.length} selected videos`,
-                    pcPath: chosen.length === 1 ? chosen[0].path : `${selectedIds.length} catalogue entries`,
-                  });
-                }}>Delete</button>
+                <button onClick={clearVideoSelection} aria-label="Clear selection" title="Clear selection"><X size={14} /></button>
+                {(() => {
+                  const runBulk = async (payload: Record<string, unknown>, okMsg: string, clearInputs?: () => void) => {
+                    if (bulkBusy) return;
+                    setBulkBusy(true);
+                    try {
+                      await apiRequest('/api/videos/bulk', {
+                        method: 'POST',
+                        body: JSON.stringify({ video_ids: selectedIds, ...payload }),
+                      });
+                      clearInputs?.();
+                      clearVideoSelection();
+                      invalidateProfileCache(profile, true);
+                      setRefreshToken((t) => t + 1);
+                      pushToast(okMsg);
+                    } catch (err: any) {
+                      pushToast(err?.message || 'Bulk action failed', 'err');
+                    } finally {
+                      setBulkBusy(false);
+                    }
+                  };
+                  return (
+                    <>
+                      <input value={batchTag} onChange={(e) => setBatchTag(e.target.value)} placeholder="Tag" aria-label="Batch tag" disabled={bulkBusy} />
+                      <button disabled={bulkBusy || !batchTag.trim()} onClick={() => void runBulk({ action: 'add_tags', tags: [batchTag.trim()] }, `Added tag "${batchTag.trim()}"`, () => setBatchTag(''))}>Add tag</button>
+                      <button disabled={bulkBusy || !batchTag.trim()} onClick={() => void runBulk({ action: 'remove_tags', tags: [batchTag.trim()] }, `Removed tag "${batchTag.trim()}"`, () => setBatchTag(''))}>Remove tag</button>
+                      <select value={batchActressId} onChange={(e) => setBatchActressId(e.target.value)} aria-label="Assign actress" disabled={bulkBusy}>
+                        <option value="">Assign actress</option>
+                        {(facets.actresses || []).map((af) => <option key={af.id} value={af.id}>{af.display_name}</option>)}
+                      </select>
+                      <button disabled={bulkBusy || !batchActressId} onClick={() => void runBulk({ action: 'assign_actress', actress_id: Number(batchActressId) }, 'Assigned actress to selection', () => setBatchActressId(''))}>Assign</button>
+                      <select value={batchRating} onChange={(e) => setBatchRating(e.target.value)} aria-label="Set rating" disabled={bulkBusy}>
+                        <option value="">Set rating</option>
+                        {RATING_OPTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                        <option value="__unrated__">Unrated</option>
+                      </select>
+                      <button
+                        disabled={bulkBusy || !batchRating}
+                        onClick={() => void runBulk(
+                          { action: 'set_rating', rating: batchRating === '__unrated__' ? null : batchRating },
+                          batchRating === '__unrated__' ? 'Cleared ratings for selection' : `Rated selection ${batchRating}`,
+                          () => setBatchRating(''),
+                        )}
+                      >
+                        Rate
+                      </button>
+                      <button disabled={bulkBusy} onClick={() => void runBulk({ action: 'mark_watched' }, 'Marked selection watched')}>Mark watched</button>
+                      <button disabled={bulkBusy} onClick={() => void runBulk({ action: 'mark_unwatched' }, 'Marked selection unwatched')}>Mark unwatched</button>
+                      <button disabled={bulkBusy} onClick={() => void runBulk({ action: 'refresh_thumbnails' }, 'Started thumbnail refresh for the selection')}>Refresh thumbnails</button>
+                      <button
+                        className="btn-danger"
+                        disabled={bulkBusy}
+                        onClick={() => {
+                          const chosen = videos.filter((item) => selectedIds.includes(item.id));
+                          setDeleteTarget({
+                            kind: 'video',
+                            videoId: selectedIds[0],
+                            videoIds: selectedIds,
+                            title: chosen.length === 1 ? chosen[0].title : `${selectedIds.length} selected videos`,
+                            pcPath: chosen.length === 1 ? chosen[0].path : `${selectedIds.length} catalogue entries`,
+                          });
+                        }}
+                      >
+                        Delete
+                      </button>
+                    </>
+                  );
+                })()}
               </div>
             )}
           </>
@@ -1681,6 +1847,9 @@ export const App: React.FC = () => {
             selectedActressId={selectedActressId}
             onSelectActress={handleOpenActressFromGallery}
             onOpenVideo={handleOpenVideo}
+            onOpenSheetInline={(videoId, title) => setInlineSheet({ videoId, title })}
+            scrollContainerRef={contentScrollRef}
+            pendingScrollYRef={pendingScrollYRef}
           />
         ) : tab === 'duplicates' ? (
           <DuplicatesView
@@ -1739,6 +1908,7 @@ export const App: React.FC = () => {
           onClose={() => setDeleteTarget(null)}
           onDeleted={() => {
             invalidateProfileCache(profile, true);
+            clearVideoSelection();
             if (deleteTarget.kind === 'folder' && deleteTarget.sourceId != null && filters.source_id === deleteTarget.sourceId) {
               setFilters((prev) => ({ ...prev, source_id: null }));
               setVideoPage(1);
@@ -1766,6 +1936,8 @@ export const App: React.FC = () => {
       {showSaveCollectionModal && (
         <SaveCollectionModal
           filters={filters}
+          folderName={filters.source_id !== null ? sources.find((s) => s.id === filters.source_id)?.name : undefined}
+          actressName={filters.actress_id !== null ? (facets.actresses || []).find((a) => a.id === filters.actress_id)?.display_name : undefined}
           onClose={() => setShowSaveCollectionModal(false)}
           onSaved={(name) => {
             loadSideMetadata();

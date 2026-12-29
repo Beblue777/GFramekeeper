@@ -319,11 +319,12 @@ struct VideoPlayerSheetView: View {
             resumeSec = 0
         }
 
-        if let prevTok = activeStreamToken, !forceHLSFallback {
+        if let prevTok = activeStreamToken {
             activeStreamToken = nil
             revokeTokenAsync(prevTok)
         }
 
+        resumeApplied = (resumeSec < 5.0)
         loading = true
         errorMessage = nil
         teardownPlayer()
@@ -503,7 +504,7 @@ struct VideoPlayerSheetView: View {
         savedResumeSec = video.playback_position_sec ?? 0
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         do {
-            struct DetailWrap: Decodable { let video: VideoDTO }
+            struct DetailWrap: Decodable, Sendable { let video: VideoDTO }
             let det: DetailWrap = try await client.request(
                 path: "/api/videos/\(video.id)",
                 sessionToken: tok,
@@ -529,6 +530,9 @@ struct VideoPlayerSheetView: View {
 
     private func savePlaybackProgress(position: Double?) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        if position == nil && player?.currentItem?.status != .readyToPlay {
+            return
+        }
         let current = position ?? player?.currentTime().seconds ?? -1
         guard current.isFinite, current >= 0 else { return }
         if savedResumeSec >= 5.0 && current < 5.0 && !resumeApplied {

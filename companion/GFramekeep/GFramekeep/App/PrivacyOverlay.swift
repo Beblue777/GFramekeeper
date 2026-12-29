@@ -27,16 +27,17 @@ final class TopWindowOverlayController {
         }
     }
 
-    func setPrivacyVisible(_ visible: Bool, preferredScheme: ColorScheme?) {
+    @discardableResult
+    func setPrivacyVisible(_ visible: Bool, preferredScheme: ColorScheme?) -> Bool {
         guard visible else {
             for win in privacyWindows.values {
                 win.isHidden = true
             }
             privacyWindows.removeAll()
-            return
+            return hasAttachedWindowScene
         }
         let scenes = connectedWindowScenes()
-        guard !scenes.isEmpty else { return }
+        guard !scenes.isEmpty else { return false }
         let liveIds = Set(scenes.map(ObjectIdentifier.init))
         for (id, win) in privacyWindows where !liveIds.contains(id) {
             win.isHidden = true
@@ -58,9 +59,11 @@ final class TopWindowOverlayController {
             win.isHidden = false
             privacyWindows[id] = win
         }
+        return true
     }
 
-    func setAppLockVisible(_ visible: Bool, lockManager: AppLockManager, preferredScheme: ColorScheme?) {
+    @discardableResult
+    func setAppLockVisible(_ visible: Bool, lockManager: AppLockManager, preferredScheme: ColorScheme?) -> Bool {
         guard visible else {
             for win in lockWindows.values {
                 let scene = win.windowScene
@@ -70,10 +73,10 @@ final class TopWindowOverlayController {
                 }
             }
             lockWindows.removeAll()
-            return
+            return hasAttachedWindowScene
         }
         let scenes = connectedWindowScenes()
-        guard !scenes.isEmpty else { return }
+        guard !scenes.isEmpty else { return false }
         let liveIds = Set(scenes.map(ObjectIdentifier.init))
         for (id, win) in lockWindows where !liveIds.contains(id) {
             win.isHidden = true
@@ -103,6 +106,7 @@ final class TopWindowOverlayController {
             win.makeKeyAndVisible()
             lockWindows[id] = win
         }
+        return true
     }
 }
 

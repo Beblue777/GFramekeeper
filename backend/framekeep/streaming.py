@@ -391,6 +391,12 @@ class HLSStreamCache:
             self._nvenc_available = bool(info["h264_nvenc"])
             return dict(info)
 
+    def fmp4_batch_step(self, codec: str) -> int:
+        """Return lookahead segment stride matching _build_fmp4_window batch size."""
+        norm = _normalize_video_codec(codec)
+        enc_info = self.probe_encoders()
+        return _FMP4_GPU_BATCH_SEGS if bool(enc_info.get(f"{norm}_nvenc", False)) else 1
+
     def _has_nvenc(self, ffmpeg: str) -> bool:
         return bool(self.probe_encoders(ffmpeg).get("h264_nvenc"))
 
@@ -1072,6 +1078,8 @@ class HLSStreamCache:
             pass
 
     def cleanup_all(self) -> None:
+        self.clear_profile("default")
+        self.clear_profile("superuser")
         shutil.rmtree(self.cache_root, ignore_errors=True)
 
 

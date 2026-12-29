@@ -10,6 +10,7 @@ import SwiftUI
 struct AdaptiveRootView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showCompactMenu = false
     @State private var pendingSuperUserAfterMenu = false
 
@@ -52,7 +53,7 @@ struct AdaptiveRootView: View {
                     }
                 }
             }
-            .task(id: "\(appState.activeProfile.rawValue):\(appState.sessionEpoch):\(appState.isSignedIn)") {
+            .task(id: "\(appState.activeProfile.rawValue):\(appState.sessionEpoch):\(appState.isSignedIn):\(scenePhase == .active):\(appState.lockManager.isLocked)") {
                 await pollActiveJobs()
             }
         }
@@ -200,7 +201,12 @@ struct AdaptiveRootView: View {
 
     private func pollActiveJobs() async {
         guard appState.isSignedIn else {
-            appState.activeJobCount = 0
+            if appState.activeJobCount != 0 {
+                appState.activeJobCount = 0
+            }
+            return
+        }
+        guard scenePhase == .active && !appState.lockManager.isLocked else {
             return
         }
         while !Task.isCancelled {
@@ -212,7 +218,10 @@ struct AdaptiveRootView: View {
                         profile: appState.activeProfile,
                         epoch: appState.sessionEpoch
                     )
-                    appState.activeJobCount = res.jobs.filter { $0.status == "running" || $0.status == "queued" }.count
+                    let newCount = res.jobs.filter { $0.status == "running" || $0.status == "queued" }.count
+                    if appState.activeJobCount != newCount {
+                        appState.activeJobCount = newCount
+                    }
                 } catch CompanionAPIError.deviceRevoked {
                     appState.handleAPIError(CompanionAPIError.deviceRevoked)
                     return

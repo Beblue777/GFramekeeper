@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { apiRequest, formatDuration, getApiBase, openLocalVideoNative, withIpcToken } from '../api/client';
+import { apiRequest, formatDuration, getApiBase, getClientSession, openLocalVideoNative, withIpcToken } from '../api/client';
 import { pcStreamRequest, webViewCanDirectPlay } from '../playback';
 import type { VideoItem } from '../types';
 
@@ -42,6 +42,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
   const hlsTriedRef = useRef(false);
   const failedRef = useRef(false);
   const aliveRef = useRef(true);
+  const sessionRef = useRef(getClientSession());
   const [mode, setMode] = useState<PlayMode>('direct');
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
@@ -52,9 +53,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     if (!playbackStartedRef.current) return;
     if (position >= 5 || resumeAtRef.current < 5) reachedResumeRef.current = true;
     if (resumeAtRef.current >= 5 && position < 5 && !reachedResumeRef.current) return;
+    const pinned = sessionRef.current;
+    const live = getClientSession();
+    if (live.profile !== pinned.profile || live.epoch !== pinned.epoch) return;
     try {
       await apiRequest(`/api/videos/${video.id}/playback`, {
         method: 'PUT',
+        skipEpochHeaders: true,
+        headers: {
+          'X-Framekeep-Profile': pinned.profile,
+          'X-Framekeep-Epoch': String(pinned.epoch),
+        },
         body: JSON.stringify({ position_sec: position, duration_sec: duration ?? video.duration ?? undefined }),
       });
     } catch {
@@ -133,11 +142,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     await attachSource(absolutize(playUrl), wantsHls ? 'hls' : 'direct');
   };
 
+  const codecRef = useRef<string | null>(video.video_codec || null);
+  const closingRef = useRef(false);
+  const savedOnCloseRef = useRef(false);
+  const handleCloseRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     let cancelled = false;
     aliveRef.current = true;
+    sessionRef.current = getClientSession();
     hlsTriedRef.current = false;
     failedRef.current = false;
+    closingRef.current = false;
+    savedOnCloseRef.current = false;
+    playbackStartedRef.current = false;
+    reachedResumeRef.current = false;
+    codecRef.current = video.video_codec || null;
     (async () => {
       try {
         const detail = await apiRequest<{ video: VideoItem }>(`/api/videos/${video.id}`);
@@ -146,6 +166,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
         resumeAtRef.current = nextResume;
         setResumeAt(nextResume);
         const codec = detail.video.video_codec || video.video_codec || null;
+        codecRef.current = codec;
         const startWithHls = !webViewCanDirectPlay(codec);
         await openStream(startWithHls, codec);
       } catch (err: any) {
@@ -159,7 +180,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
       cancelled = true;
       aliveRef.current = false;
       const el = videoRef.current;
-      if (el) void saveProgress(el.currentTime || 0, el.duration || undefined);
+      if (el && !savedOnCloseRef.current) void saveProgress(el.currentTime || 0, el.duration || undefined);
       destroyHls();
       const tok = tokenRef.current;
       tokenRef.current = null;
@@ -167,16 +188,32 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
     };
   }, [video.id]);
 
+  const handleClose = () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    savedOnCloseRef.current = true;
+    const el = videoRef.current;
+    if (el) {
+      void saveProgress(el.currentTime || 0, el.duration || undefined).finally(() => {
+        if (aliveRef.current) onClose();
+      });
+    } else {
+      onClose();
+    }
+  };
+  handleCloseRef.current = handleClose;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        e.stopImmediatePropagation();
+        handleCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, []);
 
   const handleMediaError = () => {
     if (failedRef.current) return;
@@ -188,7 +225,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
         resumeAtRef.current = live;
         setResumeAt(live);
       }
-      const codec = video.video_codec || null;
+      const codec = codecRef.current || video.video_codec || null;
       void openStream(true, codec).catch((err: any) => {
         failedRef.current = true;
         setError(err?.message || FAIL_NOTE);
@@ -202,11 +239,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
   const openExternal = () => {
     const el = videoRef.current;
     if (el) void saveProgress(el.currentTime || 0, el.duration || undefined);
-    void openLocalVideoNative(video.path).catch(() => {});
+    void openLocalVideoNative(video.path).catch((err: any) => {
+      setError(err?.message || 'Could not open video in local media player');
+    });
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose} data-testid="pc-video-player" data-playback-mode={error ? 'failed' : mode}>
+    <div className="modal-backdrop" onClick={handleClose} data-testid="pc-video-player" data-playback-mode={error ? 'failed' : mode}>
       <div
         className="pc-video-player"
         onClick={(e) => e.stopPropagation()}
@@ -219,7 +258,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
           <button type="button" data-testid="pc-open-external-player" onClick={openExternal}>
             Open in media player
           </button>
-          <button type="button" onClick={onClose} data-testid="pc-video-player-close">
+          <button type="button" onClick={handleClose} data-testid="pc-video-player-close">
             <X size={14} /> Close
           </button>
         </div>

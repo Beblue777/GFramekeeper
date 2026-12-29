@@ -555,6 +555,7 @@ struct ActressDTO: Codable, Identifiable, Hashable, Sendable {
     let video_count: Int
     let aliases: [String]
     let female_prob: Double?
+    let updated_at: Double?
 }
 
 struct ActressDetailResponse: Codable, Sendable {

@@ -7,6 +7,8 @@ struct GFramekeepApp: App {
     @AppStorage("fk_ios_appearance") private var appearanceMode: String = "system"
     @Environment(\.scenePhase) private var scenePhase
     @State private var showPrivacyCurtain: Bool = false
+    @State private var hasWindowLockOverlay: Bool = false
+    @State private var hasWindowPrivacyOverlay: Bool = false
 
     private var preferredScheme: ColorScheme? {
         switch appearanceMode {
@@ -44,19 +46,17 @@ struct GFramekeepApp: App {
                 }
                 .environmentObject(appState)
 
-                // Fallback in-window overlays ONLY when no UIWindowScene is attached yet (prevents dual mounts)
-                if !TopWindowOverlayController.shared.hasAttachedWindowScene {
-                    if appState.lockManager.isLocked {
-                        AppLockOverlayView(lockManager: appState.lockManager)
-                            .transition(.opacity)
-                            .zIndex(50)
-                    }
+                // Fallback in-window overlays ONLY when no UIWindowScene overlay is attached (prevents dual mounts)
+                if appState.lockManager.isLocked && !hasWindowLockOverlay {
+                    AppLockOverlayView(lockManager: appState.lockManager)
+                        .transition(.opacity)
+                        .zIndex(50)
+                }
 
-                    if showPrivacyCurtain {
-                        PrivacyOverlayView()
-                            .transition(.opacity)
-                            .zIndex(100)
-                    }
+                if showPrivacyCurtain && !hasWindowPrivacyOverlay {
+                    PrivacyOverlayView()
+                        .transition(.opacity)
+                        .zIndex(100)
                 }
             }
             .tint(GFramekeepTheme.accent)
@@ -81,42 +81,42 @@ struct GFramekeepApp: App {
                 switch phase {
                 case .active:
                     showPrivacyCurtain = false
-                    TopWindowOverlayController.shared.setPrivacyVisible(false, preferredScheme: preferredScheme)
+                    hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(false, preferredScheme: preferredScheme)
                     if !appState.lockManager.isLocked {
                         Task { await appState.resumeSessionOnForeground() }
                     }
                 case .inactive:
                     showPrivacyCurtain = true
-                    TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
+                    hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
                 case .background:
                     showPrivacyCurtain = true
-                    TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
+                    hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
                     appState.lockManager.lockIfEnabled()
                 @unknown default:
                     showPrivacyCurtain = true
-                    TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
+                    hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
                 }
             }
             .onChange(of: appState.lockManager.isLocked) { wasLocked, isNowLocked in
-                TopWindowOverlayController.shared.setAppLockVisible(isNowLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
+                hasWindowLockOverlay = TopWindowOverlayController.shared.setAppLockVisible(isNowLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
                 if wasLocked && !isNowLocked && scenePhase == .active {
                     Task { await appState.resumeSessionOnForeground() }
                 }
             }
             .onChange(of: appearanceMode) { _, _ in
-                TopWindowOverlayController.shared.setAppLockVisible(appState.lockManager.isLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
-                TopWindowOverlayController.shared.setPrivacyVisible(showPrivacyCurtain, preferredScheme: preferredScheme)
+                hasWindowLockOverlay = TopWindowOverlayController.shared.setAppLockVisible(appState.lockManager.isLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
+                hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(showPrivacyCurtain, preferredScheme: preferredScheme)
             }
             .onAppear {
-                TopWindowOverlayController.shared.setAppLockVisible(appState.lockManager.isLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
+                hasWindowLockOverlay = TopWindowOverlayController.shared.setAppLockVisible(appState.lockManager.isLocked, lockManager: appState.lockManager, preferredScheme: preferredScheme)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
                 showPrivacyCurtain = true
-                TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
+                hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(true, preferredScheme: preferredScheme)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 showPrivacyCurtain = false
-                TopWindowOverlayController.shared.setPrivacyVisible(false, preferredScheme: preferredScheme)
+                hasWindowPrivacyOverlay = TopWindowOverlayController.shared.setPrivacyVisible(false, preferredScheme: preferredScheme)
             }
         }
     }

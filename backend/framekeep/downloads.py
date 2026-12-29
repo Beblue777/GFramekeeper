@@ -277,15 +277,17 @@ class ModelDownloadManager:
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
         on_update: Optional[Callable[[dict[str, Any]], None]],
+        force: bool = False,
+        allow_upstream_override: bool = False,
     ) -> int:
         """Download or resume a single file into `<stage_file>.part` with bounded retries."""
         part_path = stage_file.with_suffix(stage_file.suffix + ".part")
         part_path.parent.mkdir(parents=True, exist_ok=True)
 
         # If already staged & verified from an earlier resumed run, skip HTTP
-        if stage_file.exists():
+        if stage_file.exists() and not force and not allow_upstream_override:
             sz = stage_file.stat().st_size
-            if (not fspec.sha256 and sz >= fspec.min_size_bytes) or (fspec.sha256 and sz == fspec.size_bytes and _sha256_file(stage_file) == fspec.sha256):
+            if (not fspec.sha256 and sz >= fspec.min_size_bytes) or (fspec.sha256 and sz == fspec.size_bytes and _sha256_file(stage_file).lower() == fspec.sha256.lower()):
                 self._emit(
                     pack_id, on_update,
                     state="Downloading",
@@ -377,6 +379,7 @@ class ModelDownloadManager:
                             remote_etag = remote_etag.strip('"').strip()
                         if remote_etag:
                             self._downloaded_etags[(pack_id, fspec.filename)] = remote_etag
+                        expected_file_total = 0
                         if content_len_hdr and content_len_hdr.isdigit():
                             expected_file_total = existing_len + int(content_len_hdr)
                             if expected_file_total > 0:
@@ -385,7 +388,8 @@ class ModelDownloadManager:
                                     total_pack_bytes = max(total_pack_bytes, completed_prior_bytes + expected_file_total)
 
                         # Check free disk space before writing
-                        remaining_needed = max(0, (fspec.size_bytes - existing_len))
+                        space_target = expected_file_total if expected_file_total > 0 else fspec.size_bytes
+                        remaining_needed = max(0, (space_target - existing_len))
                         free_bytes = shutil.disk_usage(str(part_path.parent)).free
                         if remaining_needed > 0 and free_bytes < remaining_needed + 32 * 1024 * 1024:
                             raise OSError(f"Insufficient disk space: need {remaining_needed:,} bytes, {free_bytes:,} free")
@@ -507,6 +511,8 @@ class ModelDownloadManager:
                     pause_ev=pause_ev,
                     cancel_ev=cancel_ev,
                     on_update=on_update,
+                    force=force,
+                    allow_upstream_override=allow_upstream_override,
                 )
                 completed_bytes += got
                 staged_paths[fspec.filename] = stage_file
@@ -572,13 +578,15 @@ class ModelDownloadManager:
                     shutil.move(str(sf), str(target))
                     verified_manifest_files[fn]["path"] = str(target.resolve())
 
-                manifest = self.registry.load_manifest()
-                manifest[pack_id] = {
+                new_entry = {
                     "version": pack.version,
                     "installed_at": time.time(),
                     "files": verified_manifest_files,
                 }
-                self.registry.save_manifest(manifest)
+                def _save_pack(m: dict[str, Any]) -> bool:
+                    m[pack_id] = new_entry
+                    return True
+                self.registry.update_manifest(_save_pack)
                 self.registry.clear_pack_update_flag(pack_id)
 
                 if moved_old and backup_dir.exists():

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, Film, Globe, Grid, Grid2x2, Grid3x3, Heart, Image, LayoutGrid, List, Maximize2, Merge, Pencil, Plus, ScanFace, Scissors, Sparkles, Upload, Users, X,
+  AlertTriangle, ArrowLeft, Check, Film, Globe, Grid, Grid2x2, Grid3x3, Heart, Image, List, Maximize2, Merge, Pencil, Pin, Plus, ScanFace, Scissors, Sparkles, Upload, Users, X,
 } from 'lucide-react';
 import { apiRequest, assetUrl, formatDuration, openSheetViewerNative, sheetImageUrl, stillImageUrl } from '../api/client';
 import { fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage, type FetchCachedResult } from '../api/cache';
@@ -20,6 +20,18 @@ import {
   type VideoItem,
 } from '../types';
 
+type ActressSortBy = 'videos' | 'name' | 'recent';
+type ActressNamedFilter = 'all' | 'named' | 'unnamed';
+type NoticeState = { kind: 'info' | 'success' | 'error'; text: string } | null;
+
+const MAX_ANCHOR_FACES = 5;
+
+function humanizeMergeReason(reason: string): string {
+  const cleaned = (reason || '').replace(/_/g, ' ').trim();
+  if (!cleaned) return 'Borderline match';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
 interface ActressesViewProps {
   profile: ProfileId;
   epoch: number;
@@ -36,13 +48,17 @@ interface ActressesViewProps {
   selectedActressId: number | null;
   onSelectActress: (id: number | null) => void;
   onOpenVideo: (videoId: number) => void;
+  onOpenSheetInline?: (videoId: number, title: string) => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  pendingScrollYRef?: React.MutableRefObject<number | null>;
 }
 
 export const ActressesView: React.FC<ActressesViewProps> = ({
   profile, epoch, sources, refreshToken,
   page, pageSize, favoritesOnly, searchQuery,
   onPageChange, onPageSizeChange, onFavoritesOnlyChange, onSearchQueryChange,
-  selectedActressId, onSelectActress, onOpenVideo,
+  selectedActressId, onSelectActress, onOpenVideo, onOpenSheetInline,
+  scrollContainerRef, pendingScrollYRef,
 }) => {
   const [items, setItems] = useState<ActressItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -50,11 +66,33 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [mergeSelected, setMergeSelected] = useState<number[]>([]);
+  const [mergeConfirmOpen, setMergeConfirmOpen] = useState(false);
+  const [mergeBusy, setMergeBusy] = useState(false);
   const [scanFolderId, setScanFolderId] = useState<string>('');
-  const [notice, setNotice] = useState('');
+  const [jobBusy, setJobBusy] = useState(false);
+  const [notice, setNotice] = useState<NoticeState>(null);
+
+  const [sortBy, setSortBy] = useState<ActressSortBy>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('fk_actress_sort_by') : null;
+      if (saved === 'videos' || saved === 'name' || saved === 'recent') return saved;
+      return 'videos';
+    } catch {
+      return 'videos';
+    }
+  });
+  const [namedFilter, setNamedFilter] = useState<ActressNamedFilter>('all');
+
+  const setAndPersistSortBy = (next: ActressSortBy) => {
+    setSortBy(next);
+    onPageChange(1);
+    try { window.localStorage.setItem('fk_actress_sort_by', next); } catch { /* ignore */ }
+  };
 
   // Online lookup state
   const [lookupStatus, setLookupStatus] = useState<{ enabled: boolean; has_api_key: boolean } | null>(null);
+  const [lookupPanelOpen, setLookupPanelOpen] = useState(false);
+  const [enableIncrementalGrouping, setEnableIncrementalGrouping] = useState<boolean>(false);
   const [lookupKeyInput, setLookupKeyInput] = useState('');
   const [lookupConfirm, setLookupConfirm] = useState<any | null>(null);
   const [lookupResult, setLookupResult] = useState<any | null>(null);
@@ -65,13 +103,30 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const detailAbortRef = useRef<AbortController | null>(null);
 
   // Drill-down detail state
-  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[]; merge_provenance?: MergeProvenance[]; prototypes?: Array<{ proto_index: number; crop_asset_rel?: string | null }> } | null>(null);
+  const [detail, setDetail] = useState<{
+    actress: ActressItem & { notes?: string };
+    videos: VideoItem[];
+    portrait_candidates: PortraitCandidate[];
+    anchor_faces?: AnchorFace[];
+    merge_provenance?: MergeProvenance[];
+    prototypes?: Array<{ proto_index: number; crop_asset_rel?: string | null }>;
+  } | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitPreview, setSplitPreview] = useState<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null } | null>(null);
   const [splitBusy, setSplitBusy] = useState(false);
+  const [separatingVideoId, setSeparatingVideoId] = useState<number | null>(null);
+  const [anchorBusy, setAnchorBusy] = useState(false);
+  const [outliersOnly, setOutliersOnly] = useState(false);
+  const [editingNotes, setEditingNotes] = useState(false);
+  const [notesDraft, setNotesDraft] = useState('');
+
+  // Suggested merge review state
   const [suggested, setSuggested] = useState<SuggestedMerge[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewIndex, setReviewIndex] = useState(0);
+  const [resolveBusy, setResolveBusy] = useState(false);
+  const reviewCardRef = useRef<HTMLDivElement | null>(null);
+
   const [aliasDraft, setAliasDraft] = useState('');
   const [actressViewMode, setActressViewMode] = useState<'small' | 'medium' | 'large' | 'list'>(() => {
     try {
@@ -98,6 +153,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const searchPending = debouncedSearch !== searchQuery;
   const showGallery = !searchPending && (galleryState === 'ready' || galleryState === 'stale');
 
+  const localScrollRef = useRef<HTMLDivElement | null>(null);
+  const setScrollNode = (node: HTMLDivElement | null) => {
+    localScrollRef.current = node;
+    if (scrollContainerRef && 'current' in scrollContainerRef) {
+      (scrollContainerRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
+    }
+  };
+  const restoreScrollIfPending = () => {
+    if (!pendingScrollYRef || pendingScrollYRef.current === null) return;
+    const targetY = pendingScrollYRef.current;
+    pendingScrollYRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (localScrollRef.current) localScrollRef.current.scrollTop = targetY;
+    });
+  };
+
   useEffect(() => {
     if (!searchQuery) {
       setDebouncedSearch('');
@@ -107,28 +178,74 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  // Capture-phase Escape handler for online lookup modals (blocks parent navigation Back)
+  // Reset profile-scoped UI state whenever switching profile or epoch
   useEffect(() => {
-    if (!lookupConfirm && !lookupResult) return;
+    setMergeSelected([]);
+    setReviewOpen(false);
+    setReviewIndex(0);
+    setLookupConfirm(null);
+    setLookupResult(null);
+    setScanFolderId('');
+  }, [profile, epoch]);
+
+  // Reset transient per-actress UI state whenever switching actress, profile, or epoch
+  useEffect(() => {
+    setSplitOpen(false);
+    setSplitPreview(null);
+    setRenamingId(null);
+    setRenameDraft('');
+    setAliasDraft('');
+    setNotice(null);
+    setOutliersOnly(false);
+    setMergeConfirmOpen(false);
+    setEditingNotes(false);
+    setNotesDraft('');
+  }, [selectedActressId, profile, epoch]);
+
+  // Focus suggested merge card when review opens so keyboard shortcuts work immediately
+  useEffect(() => {
+    if (reviewOpen && suggested.length > 0) {
+      window.setTimeout(() => {
+        reviewCardRef.current?.focus();
+      }, 0);
+    }
+  }, [reviewOpen, suggested.length]);
+
+  // Capture-phase Escape handler for modals & inline edit states (prevents parent navigation Back)
+  useEffect(() => {
+    if (!lookupConfirm && !lookupResult && !mergeConfirmOpen && renamingId === null && !splitOpen && !reviewOpen) {
+      return;
+    }
     const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (lookupConfirm || lookupResult) {
         if (!lookupBusy) {
           setLookupConfirm(null);
           setLookupResult(null);
         }
+      } else if (mergeConfirmOpen) {
+        if (!mergeBusy) setMergeConfirmOpen(false);
+      } else if (renamingId !== null) {
+        setRenamingId(null);
+      } else if (splitOpen) {
+        setSplitOpen(false);
+      } else if (reviewOpen) {
+        setReviewOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [lookupConfirm, lookupResult, lookupBusy]);
+  }, [lookupConfirm, lookupResult, lookupBusy, mergeConfirmOpen, mergeBusy, renamingId, splitOpen, reviewOpen]);
 
   const buildGalleryPath = (targetPage: number) => {
     const params = new URLSearchParams({
       page: String(targetPage),
       page_size: String(pageSize),
       favorites_only: favoritesOnly ? 'true' : 'false',
+      named_filter: namedFilter,
+      sort_by: sortBy,
     });
     if (debouncedSearch.trim()) params.set('q', debouncedSearch.trim());
     return `/api/actresses?${params.toString()}`;
@@ -146,6 +263,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       setItems(cached.data.items || []);
       setTotal(cached.data.total || 0);
       setTotalPages(cached.data.total_pages || 1);
+      restoreScrollIfPending();
     }
 
     let res: FetchCachedResult<CataloguePage<ActressItem>>;
@@ -154,6 +272,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     } catch {
       if (ac.signal.aborted || seq !== fetchSeqRef.current) return;
       setGalleryState(cached ? 'stale' : 'error');
+      restoreScrollIfPending();
       return;
     }
     if (seq !== fetchSeqRef.current) return;
@@ -168,6 +287,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       setTotal(res.data.total || 0);
       setTotalPages(maxPages);
     }
+    restoreScrollIfPending();
 
     // Quietly prefetch next page into LRU cache so paging feels instantaneous
     if (prefetchTimerRef.current) {
@@ -193,18 +313,32 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       const res = await apiRequest<any>(`/api/actresses/${id}`, { signal: ac.signal });
       if (seq !== detailSeqRef.current) return;
       setDetail(res);
+      restoreScrollIfPending();
     } catch (err: any) {
       if (err?.name === 'AbortError' || seq !== detailSeqRef.current) return;
       setDetailError(err?.message || 'Could not load actress details.');
+      restoreScrollIfPending();
     } finally {
       if (seq === detailSeqRef.current) setDetailLoading(false);
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/status')
-      .then(setLookupStatus)
+      .then((st) => {
+        if (cancelled) return;
+        setLookupStatus(st);
+        if (st?.enabled) setLookupPanelOpen(true);
+      })
       .catch(() => {});
+    apiRequest<{ settings?: { enable_incremental_grouping?: boolean } }>('/api/ai/settings')
+      .then((res) => {
+        if (cancelled) return;
+        setEnableIncrementalGrouping(Boolean(res?.settings?.enable_incremental_grouping));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
   }, [profile, epoch]);
 
   useEffect(() => {
@@ -239,7 +373,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       galleryAbortRef.current?.abort();
       if (prefetchTimerRef.current) window.clearTimeout(prefetchTimerRef.current);
     };
-  }, [profile, epoch, page, pageSize, favoritesOnly, debouncedSearch, searchPending, refreshToken, galleryRefresh, selectedActressId]);
+  }, [profile, epoch, page, pageSize, favoritesOnly, namedFilter, sortBy, debouncedSearch, searchPending, refreshToken, galleryRefresh, selectedActressId]);
 
   const handleToggleFav = async (act: ActressItem) => {
     try {
@@ -251,7 +385,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       if (selectedActressId === act.id) await loadDetail(act.id);
       else refreshGallery();
     } catch (err: any) {
-      setNotice(err?.message || 'Could not update favorite status');
+      setNotice({ kind: 'error', text: err?.message || 'Could not update favorite status' });
     }
   };
 
@@ -266,7 +400,34 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       if (selectedActressId === id) await loadDetail(id);
       else refreshGallery();
     } catch (err: any) {
-      setNotice(err?.message || 'Could not rename actress');
+      setNotice({ kind: 'error', text: err?.message || 'Could not rename actress' });
+    }
+  };
+
+  const handleSaveNotes = async (id: number) => {
+    try {
+      await apiRequest(`/api/actresses/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ notes: notesDraft }),
+      });
+      invalidateProfileCache(profile);
+      setEditingNotes(false);
+      await loadDetail(id);
+      setNotice({ kind: 'success', text: 'Notes saved.' });
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Could not save notes' });
+    }
+  };
+
+  const handleAddAlias = async (id: number) => {
+    if (!aliasDraft.trim()) return;
+    try {
+      await apiRequest(`/api/actresses/${id}`, { method: 'PATCH', body: JSON.stringify({ add_alias: aliasDraft.trim() }) });
+      invalidateProfileCache(profile);
+      setAliasDraft('');
+      await loadDetail(id);
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Could not add alias' });
     }
   };
 
@@ -279,8 +440,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   };
 
   const handleMergeSelected = async () => {
-    if (mergeSelected.length !== 2) return;
+    if (mergeSelected.length !== 2 || mergeBusy) return;
     const [winnerId, absorbedId] = mergeSelected;
+    setMergeBusy(true);
+    setNotice(null);
     try {
       await apiRequest('/api/actresses/merge', {
         method: 'POST',
@@ -288,26 +451,34 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       });
       invalidateProfileCache(profile);
       setMergeSelected([]);
-      setNotice('Merged selected actress groups.');
+      setMergeConfirmOpen(false);
+      setNotice({ kind: 'success', text: 'Merged selected actress groups.' });
       refreshGallery();
     } catch (err: any) {
-      setNotice(err?.message || 'Could not merge selected actresses');
+      setNotice({ kind: 'error', text: err?.message || 'Could not merge selected actresses' });
+      setMergeConfirmOpen(false);
+    } finally {
+      setMergeBusy(false);
     }
   };
 
   const triggerFaceJob = async (endpoint: string, body: Record<string, any> = {}) => {
-    setNotice('');
+    if (jobBusy) return;
+    setJobBusy(true);
+    setNotice(null);
     try {
       await apiRequest(endpoint, { method: 'POST', body: JSON.stringify(body) });
-      setNotice('Face job started — monitor progress in Job Status.');
+      setNotice({ kind: 'info', text: 'Face job started — monitor progress in Job Status.' });
     } catch (err: any) {
-      setNotice(err?.message || 'Could not start face job');
+      setNotice({ kind: 'error', text: err?.message || 'Could not start face job' });
+    } finally {
+      setJobBusy(false);
     }
   };
 
   const handleRequestOnlineLookup = async (actressId: number) => {
     setLookupResult(null);
-    setNotice('');
+    setNotice(null);
     try {
       const conf = await apiRequest('/api/actresses/online-lookup/confirm', {
         method: 'POST',
@@ -315,7 +486,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       });
       setLookupConfirm({ ...conf, actress_id: actressId });
     } catch (err: any) {
-      setNotice(err?.message || 'Could not prepare online performer lookup');
+      setNotice({ kind: 'error', text: err?.message || 'Could not prepare online performer lookup' });
     }
   };
 
@@ -337,11 +508,29 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       if (selectedActressId === lookupConfirm.actress_id) await loadDetail(lookupConfirm.actress_id);
       else refreshGallery();
     } catch (err: any) {
-      setNotice(err?.message || 'Online lookup failed');
+      setNotice({ kind: 'error', text: err?.message || 'Online lookup failed' });
       setLookupConfirm(null);
     } finally {
       setLookupBusy(false);
     }
+  };
+
+  const renderNoticeBanner = () => {
+    if (!notice) return null;
+    const cls =
+      notice.kind === 'error'
+        ? 'panel panel-danger'
+        : notice.kind === 'success'
+          ? 'panel panel-success'
+          : 'panel panel-notice';
+    return (
+      <div className={cls} role={notice.kind === 'error' ? 'alert' : 'status'} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+        <span>{notice.text}</span>
+        <button className="btn-quiet" onClick={() => setNotice(null)} aria-label="Dismiss notice">
+          <X size={14} />
+        </button>
+      </div>
+    );
   };
 
   const lookupModals = (
@@ -362,7 +551,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               {lookupConfirm.crops?.map((c: any) => (
                 <div key={c.actress_id} style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
                   {c.crop_asset_rel && (
-                    <img src={assetUrl(profile, c.crop_asset_rel)} alt={c.current_name} style={{ width: 56, height: 56, borderRadius: 6, objectFit: 'cover' }} />
+                    <img
+                      src={assetUrl(profile, c.crop_asset_rel)}
+                      alt={c.current_name}
+                      style={{ width: 56, height: 56, borderRadius: 6, objectFit: 'cover', objectPosition: 'center 18%' }}
+                    />
                   )}
                   <span>{c.current_name} ({c.crop_asset_rel || 'no crop'})</span>
                 </div>
@@ -412,7 +605,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                           if (selectedActressId === targetId) await loadDetail(targetId);
                           else refreshGallery();
                         } catch (err: any) {
-                          setNotice(err?.message || 'Failed to apply performer name');
+                          setNotice({ kind: 'error', text: err?.message || 'Failed to apply performer name' });
                         } finally {
                           setLookupBusy(false);
                         }
@@ -445,14 +638,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   // ---- Actress Drill-Down View ----
   if (selectedActressId !== null && !detail) {
     return (
-      <div className="content-scroll">
+      <div className="content-scroll" ref={setScrollNode}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn">
             <ArrowLeft size={14} /> Back to Actresses
           </button>
         </div>
         {detailError ? (
-          <div className="panel panel-danger" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div className="panel panel-danger" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <span>{detailError}</span>
             <button onClick={() => loadDetail(selectedActressId)}>Retry</button>
           </div>
@@ -467,13 +660,18 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
 
   if (selectedActressId !== null && detail) {
     const a = detail.actress;
+    const anchorFaces = detail.anchor_faces || [];
+    const outlierCount = detail.videos.filter((v) => v.is_outlier).length;
+    const visibleVideos = outliersOnly && outlierCount > 0 ? detail.videos.filter((v) => v.is_outlier) : detail.videos;
+    const notesText = a.notes || '';
+
     return (
-      <div className="content-scroll">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+      <div className="content-scroll" ref={setScrollNode}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
           <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn">
             <ArrowLeft size={14} /> Back to Actresses
           </button>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               data-testid="refresh-actress-thumbnails"
               title="Regenerate face thumbnails for this actress. Locked thumbnails stay in place."
@@ -482,8 +680,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   method: 'POST',
                   body: JSON.stringify({ actress_id: a.id, blocking: false }),
                 })
-                  .then(() => setNotice(`Refreshing thumbnails for ${a.display_name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`))
-                  .catch((err) => setNotice(err?.message || 'Could not refresh thumbnails'));
+                  .then(() => setNotice({
+                    kind: 'info',
+                    text: `Refreshing thumbnails for ${a.display_name}. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed.`,
+                  }))
+                  .catch((err) => setNotice({ kind: 'error', text: err?.message || 'Could not refresh thumbnails' }));
               }}
             >
               <Image size={14} /> Refresh thumbnails
@@ -500,38 +701,162 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           </div>
         </div>
 
-        {notice && <div className="panel panel-notice">{notice}</div>}
+        {renderNoticeBanner()}
 
-        <div className="panel" style={{ display: 'grid', gridTemplateColumns: '160px 1fr', gap: 18 }}>
-          <div className="glass-media-well" style={{ width: 160, height: 160, borderRadius: 16 }}>
+        <div className="panel actress-detail-header">
+          <div className="glass-media-well actress-detail-portrait">
             {a.cover_asset_rel ? (
-              <img src={assetUrl(profile, a.cover_asset_rel, a.cover_asset_rel)} alt={a.display_name} decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+              <img
+                src={assetUrl(profile, a.cover_asset_rel, a.cover_asset_rel)}
+                alt={a.display_name}
+                decoding="async"
+                style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'center 18%' }}
+              />
             ) : (
               <div className="media-placeholder">No portrait</div>
             )}
           </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+
+          <div className="actress-detail-meta">
+            {/* Identity Section */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
               {renamingId === a.id ? (
                 <>
-                  <input type="text" value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} autoFocus />
+                  <input
+                    type="text"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') { e.preventDefault(); void handleRenameSubmit(a.id); }
+                      if (e.key === 'Escape') { e.preventDefault(); setRenamingId(null); }
+                    }}
+                    aria-label="Actress name"
+                    autoFocus
+                  />
                   <button className="btn-primary" onClick={() => handleRenameSubmit(a.id)}><Check size={13} /> Save</button>
-                  <button onClick={() => setRenamingId(null)}><X size={13} /></button>
+                  <button onClick={() => setRenamingId(null)} aria-label="Cancel rename"><X size={13} /></button>
                 </>
               ) : (
                 <>
-                  <h1>{a.display_name}</h1>
+                  <h1 style={{ margin: 0 }}>{a.display_name}</h1>
                   <button onClick={() => { setRenamingId(a.id); setRenameDraft(a.name || ''); }}>
                     <Pencil size={13} /> Rename
                   </button>
                 </>
               )}
             </div>
-            <div style={{ color: 'var(--text-secondary)', marginBottom: 10 }}>
-              {a.video_count} primary {a.video_count === 1 ? 'video' : 'videos'}
-              {a.cover_locked ? ' · Manual portrait locked' : ''}
+
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: 'var(--text-secondary)', marginBottom: 10, fontSize: 13 }}>
+              <span>{a.video_count} primary {a.video_count === 1 ? 'video' : 'videos'}</span>
+              {a.cover_locked && <span className="badge badge-cover">Manual portrait locked</span>}
+              {outlierCount > 0 && <span className="badge badge-danger">{outlierCount} potential {outlierCount === 1 ? 'outlier' : 'outliers'}</span>}
+              {!a.is_named && <span className="badge">Unnamed group</span>}
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+
+            {/* Aliases */}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginBottom: 10 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Aliases:</span>
+              {a.aliases.map((al) => (
+                <span key={al} className="badge">
+                  {al}
+                  <button
+                    className="btn-quiet"
+                    style={{ padding: 0, marginLeft: 4 }}
+                    aria-label={`Remove alias ${al}`}
+                    onClick={async () => {
+                      try {
+                        await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ remove_alias: al }) });
+                        invalidateProfileCache(profile);
+                        await loadDetail(a.id);
+                      } catch (err: any) {
+                        setNotice({ kind: 'error', text: err?.message || 'Could not remove alias' });
+                      }
+                    }}
+                  ><X size={10} /></button>
+                </span>
+              ))}
+              <input
+                type="text"
+                placeholder="Add alias…"
+                value={aliasDraft}
+                onChange={(e) => setAliasDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddAlias(a.id);
+                  }
+                }}
+                aria-label="Add alias"
+                style={{ width: 140, padding: '4px 8px' }}
+              />
+              <button onClick={() => void handleAddAlias(a.id)}><Plus size={12} /> Add</button>
+            </div>
+
+            {/* Notes */}
+            <div style={{ marginBottom: 12 }}>
+              {editingNotes ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: 520 }}>
+                  <textarea
+                    rows={2}
+                    value={notesDraft}
+                    onChange={(e) => setNotesDraft(e.target.value)}
+                    placeholder="Add notes about this actress…"
+                    aria-label="Actress notes"
+                    style={{ width: '100%', padding: '6px 8px', fontFamily: 'inherit', fontSize: 12.5, borderRadius: 8 }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') { e.preventDefault(); setEditingNotes(false); }
+                    }}
+                    autoFocus
+                  />
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn-primary" onClick={() => void handleSaveNotes(a.id)}><Check size={12} /> Save notes</button>
+                    <button onClick={() => setEditingNotes(false)}>Cancel</button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+                  <span style={{ color: notesText ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
+                    {notesText ? notesText : 'No notes yet.'}
+                  </span>
+                  <button
+                    className="btn-quiet"
+                    style={{ padding: '2px 6px', fontSize: 12 }}
+                    onClick={() => { setNotesDraft(notesText); setEditingNotes(true); }}
+                  >
+                    <Pencil size={11} /> {notesText ? 'Edit notes' : 'Add notes'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Face Model & Cleanup Actions */}
+            <div className="actress-detail-actions">
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <span className="badge badge-accent" style={{ padding: '5px 10px' }}>
+                  <Upload size={12} /> &nbsp;Upload reference face
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    try {
+                      const fd = new FormData();
+                      fd.append('file', file);
+                      await apiRequest(`/api/actresses/${a.id}/reference-face`, { method: 'POST', body: fd });
+                      invalidateProfileCache(profile);
+                      setNotice({ kind: 'success', text: 'Reference face uploaded and saved.' });
+                      await loadDetail(a.id);
+                    } catch (err: any) {
+                      setNotice({ kind: 'error', text: err?.message || 'Failed to upload reference face' });
+                    }
+                  }}
+                />
+              </label>
+
               <button
                 data-testid="split-actress"
                 onClick={async () => {
@@ -549,195 +874,212 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       }
                     }, 0);
                   } catch (err: any) {
-                    setNotice(err?.message || 'Could not preview actress split');
+                    setNotice({ kind: 'error', text: err?.message || 'Could not preview actress split' });
                   } finally {
                     setSplitBusy(false);
                   }
                 }}
                 disabled={splitBusy}
               >
-                <Scissors size={13} /> Split actress
+                <Scissors size={13} /> {splitBusy ? 'Checking…' : 'Split actress'}
               </button>
             </div>
+
             {detail.merge_provenance && detail.merge_provenance.length > 0 && (
-              <div data-testid="merge-provenance" style={{ marginBottom: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
+              <div data-testid="merge-provenance" style={{ marginTop: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
                 Last grouping: {detail.merge_provenance[0].rule.replace(/_/g, ' ')}
                 {' · '}score {detail.merge_provenance[0].score.toFixed(3)}
                 {' · '}consensus {detail.merge_provenance[0].consensus_sim.toFixed(3)}
               </div>
             )}
-
-            {/* Aliases */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginBottom: 10 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Aliases:</span>
-              {a.aliases.map((al) => (
-                <span key={al} className="badge">
-                  {al}
-                  <button
-                    className="btn-quiet"
-                    style={{ padding: 0, marginLeft: 4 }}
-                    onClick={async () => {
-                      try {
-                        await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ remove_alias: al }) });
-                        invalidateProfileCache(profile);
-                        await loadDetail(a.id);
-                      } catch (err: any) {
-                        setNotice(err?.message || 'Could not remove alias');
-                      }
-                    }}
-                  ><X size={10} /></button>
-                </span>
-              ))}
-              <input
-                type="text"
-                placeholder="Add alias…"
-                value={aliasDraft}
-                onChange={(e) => setAliasDraft(e.target.value)}
-                style={{ width: 140, padding: '4px 8px' }}
-              />
-              <button
-                onClick={async () => {
-                  if (!aliasDraft.trim()) return;
-                  try {
-                    await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ add_alias: aliasDraft.trim() }) });
-                    invalidateProfileCache(profile);
-                    setAliasDraft('');
-                    await loadDetail(a.id);
-                  } catch (err: any) {
-                    setNotice(err?.message || 'Could not add alias');
-                  }
-                }}
-              ><Plus size={12} /> Add</button>
-            </div>
-
-            {/* User-labeled Reference Face Upload */}
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <span className="badge badge-accent" style={{ padding: '5px 10px' }}>
-                <Upload size={12} /> &nbsp;Upload reference face
-              </span>
-              <input
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (!file) return;
-                  try {
-                    const fd = new FormData();
-                    fd.append('file', file);
-                    await apiRequest(`/api/actresses/${a.id}/reference-face`, { method: 'POST', body: fd });
-                    invalidateProfileCache(profile);
-                    setNotice('Reference face uploaded and saved.');
-                    await loadDetail(a.id);
-                  } catch (err: any) {
-                    setNotice(err?.message || 'Failed to upload reference face');
-                  }
-                }}
-              />
-            </label>
           </div>
         </div>
 
-        {Array.isArray(detail.prototypes) && detail.prototypes.length > 0 && (
+        {/* Face Prototypes & Pinned Anchors Summary */}
+        {((Array.isArray(detail.prototypes) && detail.prototypes.length > 0) || anchorFaces.length > 0) && (
           <div className="panel" data-testid="actress-prototypes">
-            <h3>Face profiles</h3>
-            <div style={{ display: 'flex', gap: 8, overflowX: 'auto' }}>
-              {detail.prototypes.map((p) => (
-                <div key={p.proto_index} style={{ textAlign: 'center' }}>
-                  {p.crop_asset_rel ? (
-                    <img src={assetUrl(profile, p.crop_asset_rel)} alt={`Profile ${p.proto_index + 1}`} style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 6 }} />
-                  ) : (
-                    <div style={{ width: 64, height: 64, borderRadius: 6, background: 'var(--bg-muted)' }} />
-                  )}
-                  <div style={{ fontSize: 11 }}>Profile {p.proto_index + 1}</div>
-                </div>
-              ))}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+              <h3 style={{ margin: 0 }}>Face profiles &amp; anchors</h3>
+              <span className="badge" data-testid="anchor-face-count">
+                <Pin size={11} /> Pinned anchors: {anchorFaces.length} / {MAX_ANCHOR_FACES}
+              </span>
             </div>
+            {Array.isArray(detail.prototypes) && detail.prototypes.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, overflowX: 'auto', marginBottom: anchorFaces.length > 0 ? 10 : 0 }}>
+                {detail.prototypes.map((p) => (
+                  <div key={p.proto_index} style={{ textAlign: 'center', flex: '0 0 auto' }}>
+                    {p.crop_asset_rel ? (
+                      <img
+                        src={assetUrl(profile, p.crop_asset_rel)}
+                        alt={`Profile ${p.proto_index + 1}`}
+                        style={{ width: 64, height: 64, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 6 }}
+                      />
+                    ) : (
+                      <div style={{ width: 64, height: 64, borderRadius: 6, background: 'var(--bg-surface-muted)' }} />
+                    )}
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Profile {p.proto_index + 1}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {anchorFaces.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, overflowX: 'auto', alignItems: 'center', paddingTop: 4 }}>
+                {anchorFaces.map((af) => (
+                  <div key={af.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, flex: '0 0 auto' }}>
+                    {af.crop_asset_rel ? (
+                      <img
+                        src={assetUrl(profile, af.crop_asset_rel)}
+                        alt={af.pose_hint || 'Pinned anchor'}
+                        style={{ width: 52, height: 52, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 6, border: '2px solid var(--accent-primary)' }}
+                      />
+                    ) : (
+                      <div style={{ width: 52, height: 52, borderRadius: 6, background: 'var(--bg-surface-muted)', border: '2px solid var(--accent-primary)' }} />
+                    )}
+                    <button
+                      className="btn-quiet"
+                      disabled={anchorBusy}
+                      style={{ padding: '2px 6px', fontSize: 10.5 }}
+                      onClick={async () => {
+                        setAnchorBusy(true);
+                        try {
+                          await apiRequest(`/api/actresses/${a.id}/anchors/${af.id}`, { method: 'DELETE' });
+                          invalidateProfileCache(profile);
+                          await loadDetail(a.id);
+                        } catch (err: any) {
+                          setNotice({ kind: 'error', text: err?.message || 'Could not remove pinned anchor' });
+                        } finally {
+                          setAnchorBusy(false);
+                        }
+                      }}
+                    >
+                      Unpin
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {/* Portrait Chooser (Scan Crops + Verified Catalogue Thumbnail Faces) */}
         <div className="panel">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <h3>Portrait Chooser (Scan Crops & Verified Catalogue Thumbnails)</h3>
-            {a.cover_locked && (
-              <button onClick={async () => {
-                try {
-                  await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ reset_cover: true }) });
-                  invalidateProfileCache(profile);
-                  await loadDetail(a.id);
-                } catch (err: any) {
-                  setNotice(err?.message || 'Could not reset portrait');
-                }
-              }}>Reset to automatic portrait</button>
-            )}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+            <h3 style={{ margin: 0 }}>Portrait Chooser (Scan Crops &amp; Verified Catalogue Thumbnails)</h3>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {anchorFaces.length > 0 && (
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  Pinned: {anchorFaces.length} / {MAX_ANCHOR_FACES}
+                </span>
+              )}
+              {a.cover_locked && (
+                <button onClick={async () => {
+                  try {
+                    await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ reset_cover: true }) });
+                    invalidateProfileCache(profile);
+                    await loadDetail(a.id);
+                  } catch (err: any) {
+                    setNotice({ kind: 'error', text: err?.message || 'Could not reset portrait' });
+                  }
+                }}>Reset to automatic portrait</button>
+              )}
+            </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, overflowX: 'auto', paddingBottom: 6 }}>
-            {detail.portrait_candidates.map((pc) => (
-              <div key={pc.asset_rel} style={{ flex: '0 0 92px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <button
-                  onClick={async () => {
-                    try {
-                      await apiRequest(`/api/actresses/${a.id}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({ cover_asset_rel: pc.asset_rel, cover_source: pc.source }),
-                      });
-                      invalidateProfileCache(profile);
-                      await loadDetail(a.id);
-                    } catch (err: any) {
-                      setNotice(err?.message || 'Could not set portrait');
-                    }
-                  }}
-                  style={{
-                    padding: 4,
-                    flexDirection: 'column',
-                    borderColor: pc.pinned ? 'var(--accent-primary)' : (a.cover_asset_rel === pc.asset_rel ? 'var(--accent-primary)' : 'var(--border-subtle)'),
-                    borderWidth: pc.pinned || a.cover_asset_rel === pc.asset_rel ? 2 : 1,
-                  }}
-                >
-                  <img
-                    src={assetUrl(profile, pc.asset_rel)}
-                    alt={pc.source_kind}
-                    decoding="async"
-                    style={{ width: 82, height: 82, objectFit: 'cover', borderRadius: 4 }}
-                  />
-                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                    {pc.pinned ? 'Pinned anchor' : (pc.source === 'thumbnail' ? 'Thumbnail' : 'Scan crop')}
-                  </span>
-                </button>
-                {pc.observation_id ? (
-                  <button
-                    data-testid={`pin-anchor-${pc.observation_id}`}
-                    onClick={async () => {
-                      try {
-                        if (pc.pinned && pc.anchor_id) {
-                          await apiRequest(`/api/actresses/${a.id}/anchors/${pc.anchor_id}`, { method: 'DELETE' });
-                        } else {
-                          await apiRequest(`/api/actresses/${a.id}/anchors`, {
-                            method: 'POST',
-                            body: JSON.stringify({ observation_id: pc.observation_id }),
+          {detail.portrait_candidates.length === 0 ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: 13, padding: '8px 0' }}>
+              No portrait candidates available yet. Run a face scan or upload a reference face.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, overflowX: 'auto', paddingBottom: 6 }}>
+              {detail.portrait_candidates.map((pc) => {
+                const isCover = a.cover_asset_rel === pc.asset_rel;
+                return (
+                  <div key={pc.asset_rel} style={{ flex: '0 0 98px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <button
+                      onClick={async () => {
+                        try {
+                          await apiRequest(`/api/actresses/${a.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ cover_asset_rel: pc.asset_rel, cover_source: pc.source }),
                           });
+                          invalidateProfileCache(profile);
+                          await loadDetail(a.id);
+                        } catch (err: any) {
+                          setNotice({ kind: 'error', text: err?.message || 'Could not set portrait' });
                         }
-                        invalidateProfileCache(profile);
-                        await loadDetail(a.id);
-                      } catch (err: any) {
-                        setNotice(err?.message || 'Could not update pinned anchor');
-                      }
-                    }}
-                  >
-                    {pc.pinned ? 'Unpin' : 'Pin anchor'}
-                  </button>
-                ) : null}
-              </div>
-            ))}
-          </div>
+                      }}
+                      style={{
+                        padding: 4,
+                        flexDirection: 'column',
+                        position: 'relative',
+                        borderColor: isCover || pc.pinned ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        borderWidth: isCover || pc.pinned ? 2 : 1,
+                      }}
+                    >
+                      <img
+                        src={assetUrl(profile, pc.asset_rel)}
+                        alt={pc.source_kind}
+                        decoding="async"
+                        style={{ width: 88, height: 88, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 4 }}
+                      />
+                      <span style={{ display: 'flex', gap: 3, flexWrap: 'wrap', justifyContent: 'center', marginTop: 2 }}>
+                        {isCover && <span className="badge badge-cover" style={{ fontSize: 9.5, padding: '1px 5px' }}>Active cover</span>}
+                        {pc.pinned && <span className="badge badge-accent" style={{ fontSize: 9.5, padding: '1px 5px' }}>Pinned</span>}
+                        {!isCover && !pc.pinned && (
+                          <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                            {pc.source === 'thumbnail' ? 'Thumbnail' : 'Scan crop'}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                    {pc.observation_id ? (
+                      <button
+                        data-testid={`pin-anchor-${pc.observation_id}`}
+                        disabled={anchorBusy}
+                        onClick={async () => {
+                          setAnchorBusy(true);
+                          try {
+                            if (pc.pinned && pc.anchor_id) {
+                              await apiRequest(`/api/actresses/${a.id}/anchors/${pc.anchor_id}`, { method: 'DELETE' });
+                            } else {
+                              await apiRequest(`/api/actresses/${a.id}/anchors`, {
+                                method: 'POST',
+                                body: JSON.stringify({ observation_id: pc.observation_id }),
+                              });
+                            }
+                            invalidateProfileCache(profile);
+                            await loadDetail(a.id);
+                          } catch (err: any) {
+                            setNotice({ kind: 'error', text: err?.message || 'Could not update pinned anchor' });
+                          } finally {
+                            setAnchorBusy(false);
+                          }
+                        }}
+                      >
+                        {pc.pinned ? 'Unpin' : 'Pin anchor'}
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Videos under this Primary Actress (Side-by-side Face Thumbnail + Sheet Preview Grid Cards) */}
-        <h2 style={{ marginBottom: 12 }}>Videos ({detail.videos.length})</h2>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+          <h2 style={{ margin: 0 }}>Videos ({visibleVideos.length}{outliersOnly && outlierCount > 0 ? ` of ${detail.videos.length}` : ''})</h2>
+          {outlierCount > 0 && (
+            <button
+              className={outliersOnly ? 'btn-primary' : ''}
+              onClick={() => setOutliersOnly((prev) => !prev)}
+              data-testid="toggle-outliers-only"
+            >
+              <AlertTriangle size={13} /> Outliers only ({outlierCount})
+            </button>
+          )}
+        </div>
         <div className="video-grid">
-          {detail.videos.map((v) => (
+          {visibleVideos.map((v) => (
             <article key={v.id} className="video-card">
               <div className="video-card-media">
                 <div className="video-card-thumb-wrap">
@@ -761,8 +1103,16 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   onClick={() => {
                     if (v.has_sheet) {
                       openSheetViewerNative(v.id, v.title, profile, epoch)
-                        .then((opened) => { if (!opened) onOpenVideo(v.id); })
-                        .catch(() => onOpenVideo(v.id));
+                        .then((opened) => {
+                          if (!opened) {
+                            if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
+                            else onOpenVideo(v.id);
+                          }
+                        })
+                        .catch(() => {
+                          if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
+                          else onOpenVideo(v.id);
+                        });
                     } else {
                       onOpenVideo(v.id);
                     }
@@ -805,25 +1155,32 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   )}
                 </div>
                 <button
+                  className={v.is_outlier ? 'btn-danger' : 'btn-quiet'}
+                  style={{ fontSize: 11.5, padding: '3px 8px', alignSelf: 'flex-start', marginTop: 4 }}
                   data-testid={`separate-video-${v.id}`}
+                  disabled={separatingVideoId === v.id}
                   onClick={async (e) => {
                     e.stopPropagation();
+                    setSeparatingVideoId(v.id);
                     try {
                       await apiRequest(`/api/actresses/${a.id}/videos/${v.id}/separate`, { method: 'POST' });
                       invalidateProfileCache(profile);
                       await loadDetail(a.id);
-                      setNotice('Video separated from this actress.');
+                      setNotice({ kind: 'success', text: 'Video separated from this actress.' });
                     } catch (err: any) {
-                      setNotice(err?.message || 'Could not separate video');
+                      setNotice({ kind: 'error', text: err?.message || 'Could not separate video' });
+                    } finally {
+                      setSeparatingVideoId(null);
                     }
                   }}
                 >
-                  Not this person
+                  {separatingVideoId === v.id ? 'Separating…' : 'Not this person'}
                 </button>
               </div>
             </article>
           ))}
         </div>
+
         {splitOpen && splitPreview && (
           <div className="panel" data-testid="split-actress-preview" style={{ marginTop: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
@@ -845,7 +1202,12 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     </div>
                     <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                       {cluster.sample_crops.map((crop) => (
-                        <img key={crop} src={assetUrl(profile, crop)} alt="" style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 4 }} />
+                        <img
+                          key={crop}
+                          src={assetUrl(profile, crop)}
+                          alt=""
+                          style={{ width: 48, height: 48, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 4 }}
+                        />
                       ))}
                     </div>
                   </div>
@@ -854,7 +1216,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   <button
                     className="btn-primary"
                     data-testid="confirm-split-actress"
+                    disabled={splitBusy}
                     onClick={async () => {
+                      setSplitBusy(true);
                       try {
                         await apiRequest(`/api/actresses/${a.id}/split`, {
                           method: 'POST',
@@ -863,15 +1227,17 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                         invalidateProfileCache(profile);
                         setSplitOpen(false);
                         await loadDetail(a.id);
-                        setNotice('Actress split into separate groups.');
+                        setNotice({ kind: 'success', text: 'Actress split into separate groups.' });
                       } catch (err: any) {
-                        setNotice(err?.message || 'Could not split actress');
+                        setNotice({ kind: 'error', text: err?.message || 'Could not split actress' });
+                      } finally {
+                        setSplitBusy(false);
                       }
                     }}
                   >
-                    Confirm split
+                    {splitBusy ? 'Splitting…' : 'Confirm split'}
                   </button>
-                  <button onClick={() => setSplitOpen(false)}>Cancel</button>
+                  <button disabled={splitBusy} onClick={() => setSplitOpen(false)}>Cancel</button>
                 </div>
               </>
             )}
@@ -883,51 +1249,75 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   }
 
   // ---- Main Actresses Gallery ----
+  const keepItem = mergeSelected.length >= 1 ? items.find((x) => x.id === mergeSelected[0]) : undefined;
+  const absorbItem = mergeSelected.length === 2 ? items.find((x) => x.id === mergeSelected[1]) : undefined;
+
   return (
-    <div className="content-scroll">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 14, flexWrap: 'wrap', gap: 12 }}>
+    <div className="content-scroll" ref={setScrollNode}>
+      <div className="actress-gallery-header">
         <div>
           <h1>Actresses</h1>
           <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
             {showGallery && `${total} named and unnamed face groups · `}Sheet-aware visual ensemble grouping
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="btn-primary" onClick={() => triggerFaceJob('/api/faces/scan-new')}>
-            <ScanFace size={14} /> Scan new videos for faces
-          </button>
-          <select value={scanFolderId} onChange={(e) => setScanFolderId(e.target.value)}>
-            <option value="">All folders</option>
-            {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-          <button onClick={() => triggerFaceJob('/api/faces/scan-folder', scanFolderId ? { source_id: Number(scanFolderId) } : {})}>
-            Scan all videos in folder for faces
-          </button>
-          <button
-            onClick={() => triggerFaceJob('/api/faces/auto-group')}
-            title="Separates & re-checks misgrouped unlocked videos, then re-groups saved faces using multi-view centroid matching, folder structure, and filename patterns"
-          >
-            <Sparkles size={14} /> Auto-group saved faces
-          </button>
-          <button
-            data-testid="review-suggested-merges"
-            onClick={async () => {
-              try {
-                const res = await apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges');
-                setSuggested(res.items || []);
-                setReviewIndex(0);
-                setReviewOpen(true);
-              } catch (err: any) {
-                setNotice(err?.message || 'Could not load suggested merges');
-              }
-            }}
-          >
-            Review suggested merges{suggested.length ? ` (${suggested.length})` : ''}
-          </button>
+        <div className="actress-toolbar-groups">
+          {/* Group 1: Face Scan */}
+          <div className="actress-toolbar-group" role="group" aria-label="Face scan actions">
+            <button className="btn-primary" disabled={jobBusy} onClick={() => void triggerFaceJob('/api/faces/scan-new')}>
+              <ScanFace size={14} /> Scan new videos for faces
+            </button>
+            <select
+              value={scanFolderId}
+              onChange={(e) => setScanFolderId(e.target.value)}
+              aria-label="Folder to scan for faces"
+            >
+              <option value="">All folders</option>
+              {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+            <button
+              disabled={jobBusy}
+              onClick={() => void triggerFaceJob('/api/faces/scan-folder', scanFolderId ? { source_id: Number(scanFolderId) } : {})}
+            >
+              Scan all videos in folder for faces
+            </button>
+          </div>
+
+          {/* Group 2: Grouping & Review */}
+          <div className="actress-toolbar-group" role="group" aria-label="Grouping and review actions">
+            <button
+              disabled={jobBusy}
+              onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+              title={enableIncrementalGrouping
+                ? 'Runs incremental Auto-group using saved face prototypes and index (switch off in AI Settings for full regroup)'
+                : 'Separates & re-checks misgrouped unlocked videos, then re-groups saved faces using multi-view centroid matching, folder structure, and filename patterns'}
+            >
+              <Sparkles size={14} /> Auto-group saved faces
+              <span className="badge actress-group-pill">
+                {enableIncrementalGrouping ? 'Incremental' : 'Full'}
+              </span>
+            </button>
+            <button
+              data-testid="review-suggested-merges"
+              className={suggested.length > 0 ? 'btn-accent-pill' : ''}
+              onClick={async () => {
+                try {
+                  const res = await apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges');
+                  setSuggested(res.items || []);
+                  setReviewIndex(0);
+                  setReviewOpen(true);
+                } catch (err: any) {
+                  setNotice({ kind: 'error', text: err?.message || 'Could not load suggested merges' });
+                }
+              }}
+            >
+              Review suggested merges{suggested.length ? ` (${suggested.length})` : ''}
+            </button>
+          </div>
         </div>
       </div>
 
-      {notice && <div className="panel panel-notice">{notice}</div>}
+      {renderNoticeBanner()}
 
       {reviewOpen && (
         <div className="panel" data-testid="suggested-merge-review">
@@ -939,8 +1329,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             <p style={{ color: 'var(--text-secondary)', margin: 0 }}>No borderline pairs are waiting. Run Auto-group saved faces to refresh suggestions.</p>
           ) : (
             (() => {
-              const pair = suggested[Math.min(reviewIndex, suggested.length - 1)];
+              const clampedIdx = Math.min(reviewIndex, suggested.length - 1);
+              const pair = suggested[clampedIdx];
               const resolve = async (action: 'same_person' | 'different' | 'skip') => {
+                if (resolveBusy) return;
+                setResolveBusy(true);
                 try {
                   await apiRequest(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
                     method: 'POST',
@@ -952,14 +1345,19 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   invalidateProfileCache(profile);
                   if (action === 'same_person') refreshGallery();
                 } catch (err: any) {
-                  setNotice(err?.message || 'Could not resolve suggestion');
+                  setNotice({ kind: 'error', text: err?.message || 'Could not resolve suggestion' });
+                } finally {
+                  setResolveBusy(false);
                 }
               };
               return (
                 <div
+                  ref={reviewCardRef}
                   tabIndex={0}
                   data-testid="suggested-merge-card"
+                  style={{ outline: 'none' }}
                   onKeyDown={(e) => {
+                    if (resolveBusy) return;
                     if (e.key === 's' || e.key === 'S') { e.preventDefault(); void resolve('same_person'); }
                     if (e.key === 'd' || e.key === 'D') { e.preventDefault(); void resolve('different'); }
                     if (e.key === 'k' || e.key === 'K' || e.key === ' ') { e.preventDefault(); void resolve('skip'); }
@@ -967,24 +1365,50 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   }}
                 >
                   <div style={{ color: 'var(--text-secondary)', fontSize: 12.5, marginBottom: 8 }}>
-                    {reviewIndex + 1} of {suggested.length} · score {pair.score.toFixed(3)} · {pair.reason}
+                    {clampedIdx + 1} of {suggested.length} · score {pair.score.toFixed(3)} · {humanizeMergeReason(pair.reason)}
                   </div>
-                  <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 20, alignItems: 'center', flexWrap: 'wrap' }}>
                     <div>
-                      {pair.crop_a ? <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8 }} /> : <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>}
+                      {pair.crop_a ? (
+                        <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 96, height: 96, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
+                      ) : (
+                        <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>
+                      )}
                       <div><strong>{pair.name_a}</strong></div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{pair.videos_a} videos</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        {pair.videos_a} {pair.videos_a === 1 ? 'video' : 'videos'}
+                      </div>
+                      <button
+                        className="btn-quiet"
+                        style={{ padding: '2px 0', fontSize: 11.5 }}
+                        onClick={() => onSelectActress(pair.actress_a)}
+                      >
+                        Inspect
+                      </button>
                     </div>
                     <div>
-                      {pair.crop_b ? <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8 }} /> : <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>}
+                      {pair.crop_b ? (
+                        <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 96, height: 96, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
+                      ) : (
+                        <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>
+                      )}
                       <div><strong>{pair.name_b}</strong></div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{pair.videos_b} videos</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        {pair.videos_b} {pair.videos_b === 1 ? 'video' : 'videos'}
+                      </div>
+                      <button
+                        className="btn-quiet"
+                        style={{ padding: '2px 0', fontSize: 11.5 }}
+                        onClick={() => onSelectActress(pair.actress_b)}
+                      >
+                        Inspect
+                      </button>
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-                    <button className="btn-primary" onClick={() => resolve('same_person')}>Same person</button>
-                    <button onClick={() => resolve('different')}>Different</button>
-                    <button onClick={() => resolve('skip')}>Skip</button>
+                    <button className="btn-primary" disabled={resolveBusy} onClick={() => void resolve('same_person')}>Same person</button>
+                    <button disabled={resolveBusy} onClick={() => void resolve('different')}>Different</button>
+                    <button disabled={resolveBusy} onClick={() => void resolve('skip')}>Skip</button>
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>Keys: S same person, D different, Space skip.</div>
                 </div>
@@ -995,108 +1419,145 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       )}
 
       {/* Filter & Merge Bar */}
-      <div className="panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, padding: '10px 14px' }}>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <input
-            type="search"
-            placeholder="Filter actresses or aliases…"
-            value={searchQuery}
-            onChange={(e) => { onSearchQueryChange(e.target.value); onPageChange(1); }}
-            style={{ width: 220 }}
-          />
-          <button
-            className={favoritesOnly ? 'btn-primary' : ''}
-            onClick={() => { onFavoritesOnlyChange(!favoritesOnly); onPageChange(1); }}
-          >
-            <Heart size={13} fill={favoritesOnly ? '#ffffff' : 'none'} /> Favorites only
-          </button>
-          <div className="segmented-glass" role="group" aria-label="Actresses layout mode" data-testid="actress-view-mode-switch">
+      <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 14px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="search"
+              placeholder="Filter actresses or aliases…"
+              aria-label="Filter actresses or aliases"
+              value={searchQuery}
+              onChange={(e) => { onSearchQueryChange(e.target.value); onPageChange(1); }}
+              style={{ width: 220 }}
+            />
             <button
-              className={actressViewMode === 'small' ? 'is-active' : ''}
-              onClick={() => setAndPersistActressViewMode('small')}
-              title="Small portrait grid"
+              className={favoritesOnly ? 'btn-primary' : ''}
+              onClick={() => { onFavoritesOnlyChange(!favoritesOnly); onPageChange(1); }}
             >
-              <Grid3x3 size={13} /> Small
+              <Heart size={13} fill={favoritesOnly ? '#ffffff' : 'none'} /> Favorites only
             </button>
-            <button
-              className={actressViewMode === 'medium' ? 'is-active' : ''}
-              onClick={() => setAndPersistActressViewMode('medium')}
-              title="Medium portrait grid"
+            <select
+              value={namedFilter}
+              onChange={(e) => { setNamedFilter(e.target.value as ActressNamedFilter); onPageChange(1); }}
+              aria-label="Filter by named status"
             >
-              <Grid2x2 size={13} /> Medium
-            </button>
-            <button
-              className={actressViewMode === 'large' ? 'is-active' : ''}
-              onClick={() => setAndPersistActressViewMode('large')}
-              title="Large portrait grid"
+              <option value="all">All groups</option>
+              <option value="named">Named only</option>
+              <option value="unnamed">Unnamed only</option>
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => setAndPersistSortBy(e.target.value as ActressSortBy)}
+              aria-label="Sort actresses"
             >
-              <Maximize2 size={13} /> Large
-            </button>
+              <option value="videos">Most videos</option>
+              <option value="name">Name (A–Z)</option>
+              <option value="recent">Recently updated</option>
+            </select>
+            <div className="segmented-glass" role="group" aria-label="Actresses layout mode" data-testid="actress-view-mode-switch">
+              <button
+                className={actressViewMode === 'small' ? 'is-active' : ''}
+                onClick={() => setAndPersistActressViewMode('small')}
+                title="Small portrait grid"
+              >
+                <Grid3x3 size={13} /> Small
+              </button>
+              <button
+                className={actressViewMode === 'medium' ? 'is-active' : ''}
+                onClick={() => setAndPersistActressViewMode('medium')}
+                title="Medium portrait grid"
+              >
+                <Grid2x2 size={13} /> Medium
+              </button>
+              <button
+                className={actressViewMode === 'large' ? 'is-active' : ''}
+                onClick={() => setAndPersistActressViewMode('large')}
+                title="Large portrait grid"
+              >
+                <Maximize2 size={13} /> Large
+              </button>
+              <button
+                className={actressViewMode === 'list' ? 'is-active' : ''}
+                onClick={() => setAndPersistActressViewMode('list')}
+                title="Compact list view"
+              >
+                <List size={13} /> List
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {mergeSelected.length > 0 && (
+              <>
+                <button
+                  className="btn-primary"
+                  disabled={mergeSelected.length !== 2 || mergeBusy}
+                  onClick={() => setMergeConfirmOpen(true)}
+                >
+                  <Merge size={14} /> Merge selected ({mergeSelected.length}/2)
+                </button>
+                <button onClick={() => setMergeSelected([])}>Clear</button>
+              </>
+            )}
             <button
-              className={actressViewMode === 'list' ? 'is-active' : ''}
-              onClick={() => setAndPersistActressViewMode('list')}
-              title="Compact list view"
+              className={lookupPanelOpen ? 'btn-accent-pill' : ''}
+              onClick={() => setLookupPanelOpen((open) => !open)}
+              aria-expanded={lookupPanelOpen}
             >
-              <List size={13} /> List
+              <Globe size={13} /> Online performer search{lookupStatus?.enabled ? ' (On)' : ''}
             </button>
           </div>
-          {mergeSelected.length > 0 && (
-            <button
-              className="btn-primary"
-              disabled={mergeSelected.length !== 2}
-              onClick={handleMergeSelected}
-            >
-              <Merge size={14} /> Merge selected ({mergeSelected.length}/2)
-            </button>
-          )}
         </div>
 
-        {/* Optional Online Performer Search Toggle */}
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-            <input
-              type="checkbox"
-              checked={Boolean(lookupStatus?.enabled)}
-              onChange={async (e) => {
-                try {
-                  const st = await apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/settings', {
-                    method: 'POST',
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                  });
-                  setLookupStatus(st);
-                } catch (err: any) {
-                  setNotice(err?.message || 'Could not update online lookup setting');
-                }
-              }}
-            />
-            Online performer search (Google Vision + Wikidata)
-          </label>
-          {lookupStatus?.enabled && (
-            <>
+        {/* Collapsible Online Performer Search Drawer */}
+        {lookupPanelOpen && (
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', paddingTop: 8, borderTop: '1px solid var(--border-subtle)' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
               <input
-                type="password"
-                placeholder={lookupStatus.has_api_key ? 'API key saved (update…)' : 'Google Vision API key'}
-                value={lookupKeyInput}
-                onChange={(e) => setLookupKeyInput(e.target.value)}
-                style={{ width: 185, padding: '4px 8px' }}
+                type="checkbox"
+                checked={Boolean(lookupStatus?.enabled)}
+                onChange={async (e) => {
+                  try {
+                    const st = await apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/settings', {
+                      method: 'POST',
+                      body: JSON.stringify({ enabled: e.target.checked }),
+                    });
+                    setLookupStatus(st);
+                  } catch (err: any) {
+                    setNotice({ kind: 'error', text: err?.message || 'Could not update online lookup setting' });
+                  }
+                }}
               />
-              <button onClick={async () => {
-                if (!lookupKeyInput.trim()) return;
-                try {
-                  const st = await apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/settings', {
-                    method: 'POST',
-                    body: JSON.stringify({ api_key: lookupKeyInput.trim() }),
-                  });
-                  setLookupStatus(st);
-                  setLookupKeyInput('');
-                  setNotice('Google Cloud Vision API key stored securely in this profile.');
-                } catch (err: any) {
-                  setNotice(err?.message || 'Could not save API key');
-                }
-              }}>Save key</button>
-            </>
-          )}
-        </div>
+              Enable Google Vision + Wikidata lookup
+            </label>
+            {lookupStatus?.enabled && (
+              <>
+                <input
+                  type="password"
+                  placeholder={lookupStatus.has_api_key ? 'API key saved (update…)' : 'Google Vision API key'}
+                  value={lookupKeyInput}
+                  onChange={(e) => setLookupKeyInput(e.target.value)}
+                  aria-label="Google Vision API key"
+                  style={{ width: 200, padding: '4px 8px' }}
+                />
+                <button onClick={async () => {
+                  if (!lookupKeyInput.trim()) return;
+                  try {
+                    const st = await apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/settings', {
+                      method: 'POST',
+                      body: JSON.stringify({ api_key: lookupKeyInput.trim() }),
+                    });
+                    setLookupStatus(st);
+                    setLookupKeyInput('');
+                    setNotice({ kind: 'success', text: 'Google Cloud Vision API key stored securely in this profile.' });
+                  } catch (err: any) {
+                    setNotice({ kind: 'error', text: err?.message || 'Could not save API key' });
+                  }
+                }}>Save key</button>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Gallery Grid / List */}
@@ -1106,96 +1567,181 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           <Users size={28} style={{ color: 'var(--text-muted)', marginBottom: 8 }} />
           <h2 style={{ marginBottom: 6 }}>No actresses match right now</h2>
           <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-            Run <strong>Scan new videos for faces</strong> to detect performers, or clear your search and favorites filter.
+            Run <strong>Scan new videos for faces</strong> to detect performers, or clear your search and filters.
           </p>
+          {(searchQuery || favoritesOnly || namedFilter !== 'all') && (
+            <button onClick={() => {
+              onSearchQueryChange('');
+              onFavoritesOnlyChange(false);
+              setNamedFilter('all');
+              onPageChange(1);
+            }}>
+              Clear filters
+            </button>
+          )}
         </div>
       ) : (
-      <div
-        className={actressViewMode === 'list' ? 'actress-list-view' : `actress-grid grid-${actressViewMode}`}
-        data-testid="actresses-collection-container"
-      >
-        {items.map((act) => {
-          const isSel = mergeSelected.includes(act.id);
-          return (
-            <div key={act.id} className={`${actressViewMode === 'list' ? 'actress-list-row' : 'actress-card'} ${isSel ? 'selected-merge' : ''}`}>
-              <div className="actress-portrait" onClick={() => onSelectActress(act.id)}>
-                {act.cover_asset_rel ? (
-                  <img src={assetUrl(profile, act.cover_asset_rel, act.cover_asset_rel)} alt={act.display_name} loading="lazy" decoding="async" />
-                ) : (
-                  <div className="media-placeholder"><Users size={24} /></div>
-                )}
-                <span className="media-chip">{act.video_count} {act.video_count === 1 ? 'video' : 'videos'}</span>
-              </div>
-              <div className="actress-card-body">
-                <div className="actress-name-row">
-                  {renamingId === act.id ? (
-                    <div style={{ display: 'flex', gap: 4, width: '100%' }}>
-                      <input
-                        type="text"
-                        value={renameDraft}
-                        onChange={(e) => setRenameDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleRenameSubmit(act.id)}
-                        style={{ flex: 1, minWidth: 0, padding: '3px 6px' }}
-                        autoFocus
-                      />
-                      <button style={{ padding: '3px 6px' }} onClick={() => handleRenameSubmit(act.id)}><Check size={12} /></button>
-                    </div>
+        <div
+          className={actressViewMode === 'list' ? 'actress-list-view' : `actress-grid grid-${actressViewMode}`}
+          data-testid="actresses-collection-container"
+        >
+          {items.map((act) => {
+            const selIdx = mergeSelected.indexOf(act.id);
+            const isSel = selIdx !== -1;
+            const isList = actressViewMode === 'list';
+            return (
+              <div key={act.id} className={`${isList ? 'actress-list-row' : 'actress-card'} ${isSel ? 'selected-merge' : ''}`}>
+                <div className="actress-portrait" onClick={() => onSelectActress(act.id)}>
+                  {act.cover_asset_rel ? (
+                    <img
+                      src={assetUrl(profile, act.cover_asset_rel, act.cover_asset_rel)}
+                      alt={act.display_name}
+                      loading="lazy"
+                      decoding="async"
+                      style={{ objectPosition: 'center 18%' }}
+                    />
                   ) : (
-                    <>
-                      <strong
-                        onClick={() => onSelectActress(act.id)}
-                        style={{ cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      >
-                        {act.display_name}
-                      </strong>
-                      <button
-                        className="btn-quiet"
-                        style={{ padding: '3px 6px', fontSize: 12 }}
-                        onClick={() => { setRenamingId(act.id); setRenameDraft(act.name || ''); }}
-                      >
-                        <Pencil size={12} /> Rename
-                      </button>
-                    </>
+                    <div className="media-placeholder"><Users size={24} /></div>
+                  )}
+                  {!isList && (
+                    <span className="media-chip">{act.video_count} {act.video_count === 1 ? 'video' : 'videos'}</span>
                   )}
                 </div>
-                {act.aliases.length > 0 && (
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    aka {act.aliases.join(', ')}
+                <div className="actress-card-body">
+                  <div className="actress-name-row">
+                    {renamingId === act.id ? (
+                      <div style={{ display: 'flex', gap: 4, width: '100%' }}>
+                        <input
+                          type="text"
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') { e.preventDefault(); void handleRenameSubmit(act.id); }
+                            if (e.key === 'Escape') { e.preventDefault(); setRenamingId(null); }
+                          }}
+                          aria-label="Rename actress"
+                          style={{ flex: 1, minWidth: 0, padding: '3px 6px' }}
+                          autoFocus
+                        />
+                        <button style={{ padding: '3px 6px' }} aria-label="Save name" onClick={() => void handleRenameSubmit(act.id)}><Check size={12} /></button>
+                        <button style={{ padding: '3px 6px' }} aria-label="Cancel rename" onClick={() => setRenamingId(null)}><X size={12} /></button>
+                      </div>
+                    ) : (
+                      <>
+                        <strong
+                          onClick={() => onSelectActress(act.id)}
+                          style={{ cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        >
+                          {act.display_name}
+                        </strong>
+                        <button
+                          className="btn-quiet"
+                          style={{ padding: '3px 6px', fontSize: 12 }}
+                          onClick={() => { setRenamingId(act.id); setRenameDraft(act.name || ''); }}
+                          title="Rename actress"
+                        >
+                          <Pencil size={12} />{actressViewMode !== 'small' && ' Rename'}
+                        </button>
+                      </>
+                    )}
                   </div>
-                )}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
-                  <button className="btn-quiet" style={{ padding: '4px 6px' }} onClick={() => handleToggleFav(act)}>
-                    <Heart size={14} fill={act.is_favorite ? 'var(--accent-rose)' : 'none'} color={act.is_favorite ? 'var(--accent-rose)' : undefined} />
-                  </button>
-                  <button
-                    className={isSel ? 'btn-primary' : ''}
-                    style={{ padding: '4px 8px', fontSize: 11.5 }}
-                    onClick={() => handleToggleMergeSelect(act.id)}
-                  >
-                    {isSel ? 'Selected for merge' : 'Select to merge'}
-                  </button>
+                  {isList && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      {act.video_count} {act.video_count === 1 ? 'video' : 'videos'}
+                      {!act.is_named ? ' · Unnamed' : ''}
+                    </div>
+                  )}
+                  {act.aliases.length > 0 && (
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      aka {act.aliases.join(', ')}
+                    </div>
+                  )}
+                  {isSel && (
+                    <div style={{ marginTop: 2 }}>
+                      <span className={`badge ${selIdx === 0 ? 'badge-keep' : 'badge-absorb'}`}>
+                        {selIdx === 0 ? 'Keep (1st)' : 'Merge into #1 (2nd)'}
+                      </span>
+                    </div>
+                  )}
+                  <div className="actress-card-footer">
+                    <button
+                      className="btn-quiet"
+                      style={{ padding: '4px 6px' }}
+                      aria-label={act.is_favorite ? `Unfavorite ${act.display_name}` : `Favorite ${act.display_name}`}
+                      onClick={() => void handleToggleFav(act)}
+                    >
+                      <Heart size={14} fill={act.is_favorite ? 'var(--accent-rose)' : 'none'} color={act.is_favorite ? 'var(--accent-rose)' : undefined} />
+                    </button>
+                    <button
+                      className={isSel ? 'btn-primary' : ''}
+                      style={{ padding: '4px 8px', fontSize: 11.5 }}
+                      onClick={() => handleToggleMergeSelect(act.id)}
+                    >
+                      {isSel ? (selIdx === 0 ? 'Keep #1' : 'Merge #2') : (actressViewMode === 'small' ? 'Merge' : 'Select to merge')}
+                    </button>
+                  </div>
                 </div>
               </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Merge Confirmation Modal */}
+      {mergeConfirmOpen && mergeSelected.length === 2 && (
+        <div className="modal-backdrop" onClick={() => !mergeBusy && setMergeConfirmOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <h2 style={{ margin: 0 }}>Confirm actress merge</h2>
+              <button className="btn-quiet" disabled={mergeBusy} onClick={() => setMergeConfirmOpen(false)} aria-label="Close">
+                <X size={15} />
+              </button>
             </div>
-          );
-        })}
-      </div>
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+              This combines both groups under the first selected actress. Videos, aliases, and face observations move to the kept group.
+            </p>
+            <div className="panel" style={{ fontSize: 13 }}>
+              <div style={{ marginBottom: 6 }}>
+                <span className="badge badge-keep">Keep (1st)</span>{' '}
+                <strong>{keepItem?.display_name ?? `#${mergeSelected[0]}`}</strong>
+                {keepItem && ` · ${keepItem.video_count} ${keepItem.video_count === 1 ? 'video' : 'videos'}`}
+              </div>
+              <div>
+                <span className="badge badge-absorb">Merge into #1 (2nd)</span>{' '}
+                <strong>{absorbItem?.display_name ?? `#${mergeSelected[1]}`}</strong>
+                {absorbItem && ` · ${absorbItem.video_count} ${absorbItem.video_count === 1 ? 'video' : 'videos'}`}
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button disabled={mergeBusy} onClick={() => setMergeConfirmOpen(false)}>Cancel</button>
+              <button className="btn-primary" disabled={mergeBusy} onClick={() => void handleMergeSelected()}>
+                {mergeBusy ? 'Merging…' : 'Confirm merge'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Pagination Bar */}
-      {showGallery && <div className="pagination-bar" data-testid="actress-pagination">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span>Per page:</span>
-          <select value={pageSize} onChange={(e) => { onPageSizeChange(Number(e.target.value) as PageSize); onPageChange(1); }}>
-            {PAGE_SIZE_OPTIONS.map((ps) => <option key={ps} value={ps}>{ps}</option>)}
-          </select>
+      {showGallery && (
+        <div className="pagination-bar" data-testid="actress-pagination">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>Per page:</span>
+            <select
+              value={pageSize}
+              onChange={(e) => { onPageSizeChange(Number(e.target.value) as PageSize); onPageChange(1); }}
+              aria-label="Actresses per page"
+            >
+              {PAGE_SIZE_OPTIONS.map((ps) => <option key={ps} value={ps}>{ps}</option>)}
+            </select>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button disabled={page <= 1} onClick={() => onPageChange(page - 1)}>Previous</button>
+            <span data-testid="actress-page-indicator">Page {page} of {totalPages}</span>
+            <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>Next</button>
+          </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <button disabled={page <= 1} onClick={() => onPageChange(page - 1)}>Previous</button>
-          <span data-testid="actress-page-indicator">Page {page} of {totalPages}</span>
-          <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>Next</button>
-        </div>
-      </div>}
+      )}
 
       {lookupModals}
     </div>

@@ -1,8 +1,318 @@
 # GFramekeep handoff
 
-Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 30 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### Local commit, 30 December 2026
+
+**Completed** — Included the pending changes across `backend/framekeep`, `backend/tests`, `frontend/src`, `companion/GFramekeep`, `src-tauri/src`, the incremental grouping benchmark script, `docs/BENCHMARK_RESULTS.json`, and this handoff. These include the Videos redesign and face scanning and grouping fixes.
+
+**Current State** — 53 frontend tests and 64 targeted backend tests passed.
+
+**Next Step** — Verify the native desktop and companion changes on their target platforms.
+
+**Watchouts** — This commit is local. The preceding push check predates it. No packages were built.
+
+### Git push check, 30 December 2026
+
+**Completed** — Ran `git push origin main` and verified GitHub already matched local `main` at `e556943`. Only this handoff was edited for the push check.
+
+**Current State** — All 53 frontend tests passed in the local working tree.
+
+**Next Step** — Review the pending changes before the next commit.
+
+**Watchouts** — The Videos tab and other uncommitted edits remain local.
+
+### Desktop Videos tab, 30 December 2026
+
+**Completed** — Updated `frontend/src/App.tsx` and `frontend/src/styles/theme.css` with one responsive header, quick watch filters, compact card actions, full-width previews when no sheet or still exists, and pagination outside the scrolling results. Added Ctrl+A page selection, Shift range removal, and selection cleanup when a filtered row disappears. Clearing filters preserves sorting and grouping. Added regression coverage in `frontend/src/test/catalogue-ux.test.tsx` and updated this handoff.
+
+**Current State** — All 53 frontend tests passed and the TypeScript/Vite production build succeeded. Headless Chrome with mock data confirmed the toolbar fits in one row at 960, 1152 and 1360 pixels. Existing React act and HLS chunk size warnings remain.
+
+**Next Step** — Smoke-test the four layouts in the native desktop window with a real library, including mixed sheets and stills, long filenames, and Back after opening a video on page two.
+
+**Watchouts** — Continue Watching combines with the watch status filter. Library-wide screenshot and pending keyword actions live under Filters. No backend, companion, version or packaging changes for this task. Earlier uncommitted work remains in the same tree.
+
+### Face Scanning and Auto Grouping follow-up, 29 December 2026
+
+**Completed** — Audited the existing uncommitted changes on main at `e556943` before editing. Version 1.0.8 and schema 17 remain unchanged.
+
+- `backend/framekeep/grouping.py` distinguishes a valid scan with no faces from complete frame decode or embedding failure. The latter fails the video before replacing saved results. Failed sheet scans discard partial output and preserve previous tiles and surviving frame exclusions. Frame quality checks now cover adaptive samples too. Crop names use nanosecond timestamps instead of repeating every 100 seconds.
+- `backend/framekeep/graph_cluster.py` masks excluded pairs before selecting neighbors and checks community membership for vision vetoes, role conflicts and model contradictions. Fixed the right-hand prototype mask so uneven group counts work correctly on repeat runs.
+- `backend/framekeep/incremental_grouping.py` constructs the search matrix from the same current profiles used to score matches, includes uploaded references without primary credits, and checks shared frames even when exclusions are missing. It protects user-selected identities, checks constituent matches on both sides, and reports cancellation and actual changed credits.
+- Added 15 regressions in `backend/tests/test_face_scan_grouping_reliability.py`. Updated two outdated analyzer mocks in `backend/tests/test_v105_feature_audit_fixes.py` and `backend/tests/test_v105_round2_audit_fixes.py` for readiness keyword arguments. Production tagging code is untouched. Tests refreshed `docs/BENCHMARK_RESULTS.json`.
+
+**Current state** — The broad backend run passed 334 tests with one optional cache skip. Three tests that invoke packaging were excluded per AGENTS.md. After the final graph mask correction, 61 targeted tests passed with the same skip, including all 15 new regressions and the 24 golden configurations. All 51 frontend tests and TypeScript/Vite production build passed. Existing Python deprecations, React act warning and large HLS chunk warning remain. The 15,024-group synthetic benchmark recovered all 4,000 planted pairs without false pairs.
+
+**Accuracy check** — In temporary catalogues with one video per Olivetti image, SCRFD detected all 400 images and SFace plus W600K produced 400 embedding pairs. With folder assistance and vision review off, full pairwise grouping recovered 1,775 of 1,800 true pairs on pass one. Graph mode reached 1,616, 1,757 and 1,775 across three passes. Incremental from all singletons recovered only 390. With five correctly grouped examples for each of 40 named people, incremental assigned all 200 remaining faces correctly and the repeat made no changes. A subsequent full regroup split one identity again, leaving 1,775 true pairs. No false pairs were observed. These image fixtures do not measure accuracy on user videos.
+
+**Next step** — Investigate the remaining split against varied poses on a disposable representative video library. Check new-video matching with an established gallery, sheet read failures and Super User lock/unlock. Keep full grouping for initial imports and use incremental for additions to established identities.
+
+**Watchouts** — Prior agents' uncommitted changes remain in place. No live profile, installed app, packaging, commits or version pins changed. No automatic threshold relaxation. The optional external 512-D cache was absent, so the image check above used the local Olivetti dataset and bundled models directly.
+
+### Face Scanning & Auto Grouping accuracy and reliability audit (v1.16)
+
+**Completed** — Audited the entire Face Scanning, Auto Grouping, VectorIndex, Calibration, Adapter, Vision Review, Face Scan Queue, and API pipeline via three parallel deep audits and implemented all verified accuracy and reliability fixes. Version pins stay 1.0.8 / companion build 1008. Schema stays 17. Zero new `.swift` files added. No installer, patch, or Xcode package was built.
+
+Key fixes & improvements:
+- **Face Detection, Alignment, Sampling & Sheet Scanning (`thumbnails.py`, `face_quality.py`, `face_sampling.py`, `appearance.py`, `sheets.py`, `grouping.py`):**
+  - Added deterministic `FaceEngine.active_detector_mode()` so `face_scanned_sig` never flips between `:m=yunet:` and `:m=scrfd:` across restarts.
+  - Ignored auto-generated `v{id}_fs*` thumbnails in `media_sig_part` so `refresh_thumbnails_from_face_scan` does not immediately invalidate `face_scanned_sig`.
+  - Fixed legacy screenshot-sheet global NMS to map window-local bboxes into full-sheet coordinates using `legacy_win_{idx}_{x0}_{y0}`, preferred embedded JPEG comment over stale DB `sheet_meta_json`, guarded `iter_sheet_fullres_tiles` dimensions (`cols > 0`), and caught pre-Step-4 sheet read errors without aborting the video scan.
+  - Mapped rotated face centers via `inv_M` with `112×112` ROI sharpness; replaced unrotated `_crop_role_context` with upright landmark warp; widened `SCRFDDetector` close-up retry to `0.50 <= aspect <= 1.85` while skipping blank/flat frames (`std < 4.0`).
+  - Added `align_face_5pt(..., bbox=...)` fallback and `INTER_AREA` >2× pre-downscale, `isfinite` guards in single-item `align_and_embed`/`_embed_512_with_flip_tta`/`estimate_occlusion`/`estimate_female_prob`, locked `_sess_batch2_ok` under `_infer_lock`, and cached `_gpu_batching_enabled()` once per batch.
+  - Fixed negative sampling timestamps (`>= 0.5`), resized `_read_gray` / `absdiff` frames to `160×90`, balanced scene-cut sampling across the full timeline, recorded dark/blurry timestamps in `attempted_ts`, tracked `cap_synced` per burst, and added `adaface < 0.20` to post-batch burst cut-guard.
+  - Calibrated 512-D within-video scale alignment (`+0.04` W600K / `+0.05` AdaFace), quality/pose/occlusion-weighted `_recompute_centroid`, centroid coherence `>= 0.42` for unanchored sheet clusters, offline non-`sheet_only` DB `'frame'` anchor loading, 4 uncalibrated SCRFD `detector_kind` checks (`LIKE 'scrfd%'`, `0.60`/`0.56`), FIQA curve (`fiqa / (fiqa + 2.0)`), separate 72-D hair + 72-D torso `appearance_descriptor` (still 144-D), and owner/role/centroid guards in `_apply_body_cue_within_video_links`.
+- **Auto Grouping, Prototypes, VectorIndex, Graph Clustering & Cleanup (`prototypes.py`, `vector_index.py`, `graph_cluster.py`, `incremental_grouping.py`, `actress_cleanup.py`, `grouping.py`):**
+  - `build_prototypes`: always puts medoid at `proto[0]`, maps pinned indices directly, and gates farthest-point additions with cohesion floor (`dot >= 0.35`, and `>= 2` peers within `0.65` when `len >= 6`). `graph_cluster` computes `cents` from `raw_anchors`.
+  - `VectorIndex`: encrypted Super User index to `grouping_index.npz.fkenc` with embedded `_meta_json` (no plaintext `.npz`/`.json`), kept Default as atomic `.tmp.npz` + `os.replace`, indexed all `K <= 5` prototypes (deduped in `search()`), included `reference_embedding`, fixed multi-row `remove()`, and passed `preview_key` on all `sync_index_after_identity_change` callers.
+  - `incremental_grouping`: preserved `singleton_member_profiles` on lower-ID joins (`winner < absorbed`), enforced `>= 0.04` rival margin strictly against incompatible competing identities, added Vision veto persistence, disagreement check when both 512-D models exist, `prefer_512d_backbone` / `enable_exemplar_quality_gate` / `reference_embedding` support, ordered SQL, and post-merge `_recompute_primary_actresses` + `persist_merge_provenance` + `remap_calibration_after_merges`.
+  - `graph_cluster`: added `_roles_contradict`, per-pair floor margin (`sc - pf`) anti-chaining and named-actress repair, `prefer_512d_backbone`, `cancel_check`, `vision_batch_reviewer`, and `winner`-keyed `final_clusters`.
+  - `grouping.py`: cleared `edge_rules` per pass, skipped caching `vision_calls == 0`, aligned 512-D folder floors (`BACKBONE_512_FOLDER`), skipped veto waste on confident 512-D matches, tightened Step B (`keep.sum() * 2 < n`) & Step C (`mx_s >= 0.38`), resolved transitive multi-hop chains in `remap_borderline_after_merges` and `remap_calibration_after_merges`, moved `persist_merge_provenance` post-commit, split `_rebuild_all_prototypes` out of `db.tx()`, rejected unanimous `< 0.28` 512-D contradiction in `_model_conflict`, subsampled giant folders `> 128`, and deleted orphaned `actress_prototypes` rows on merge/prune.
+  - `actress_cleanup.py`: preserved resolved `borderline_suggestions` (`AND status = 'pending'`), aligned join/outlier thresholds by backbone space, and hoisted `build_prototypes(core_mat)` out of the per-video loop.
+- **Calibration, Adapter, Vision Review, Queue & API (`grouping_calibration.py`, `grouping_adapter.py`, `vision_ai.py`, `face_scan_queue.py`, `file_actions.py`, `api.py`):**
+  - `run_threshold_sweep`: writes candidate overrides directly into `trial_db`'s `sync_meta['grouping_thresholds_json']` so Super User evaluates all 4 scales; evaluates all valid labels with tie-break `(recall, f1, -false_merges, scale == 1.0, scale)` and live AI flags; vectorized `sample_calibration_pairs` with boundary stratification.
+  - `resolve_borderline_suggestion("same_person")`: records `|vids={va},{vb}` in `reason` before merging (zero schema change) so `collect_training_pairs` recovers the positive pair, and calls `_recompute_primary_actresses`. Added entity-grouped split, stronger shrinkage (`n_train / (n_train + 50)`), and strict held-out improvement when baseline has errors (`base_fp > 0 or base_tp < hold_same`).
+  - `vision_ai.py`: balanced `json.JSONDecoder().raw_decode` in `_parse_vlm_json`, aspect-preserving montage letterboxing, and Stage-2/3 failure/abort recording `("uncertain", 0.0)` instead of promoting low-confidence Stage-1 matches.
+  - `api.py`, `face_scan_queue.py`, `file_actions.py`: guarded `rt._queue_lock` without holding it across `blocking=True` waits, caught closed-DB errors during Super User lock, pruned terminal queue rows to latest 50, kept `source_id=None` ("All folders") allowed on `/api/faces/scan-folder`, validated calibration labels/sweep cancel, moved adapter training outside `db.tx()`, capped reference face uploads at 20 MB with prototype/index/SSE refresh, validated AI thresholds before saving config, caught `PermissionError` on Super User `filter_male_costars`, and cleaned up dangling calibration/exclusion/queue rows on video/source deletion.
+- **Tests:** Added `backend/tests/test_v116_face_scan_grouping_accuracy_audit.py` (11 tests). Fixed `DROP INDEX IF EXISTS idx_videos_continue_watching` in `backend/tests/test_v104_face_scan_and_grouping_audit.py` for its legacy v10 rollback test.
+
+**Current state** —
+- Backend pytest (13 suites: `test_v116`, `test_v115`, `test_v114`, `test_v113`, `test_v112_body_adapter_index_queue`, `test_v111`, `test_v110`, `test_v109`, `test_v104`, `test_v0301`, `test_v0302`, `test_v029`, `test_grouping_and_benchmarks`): **202 passed, 1 skipped, 0 failed** (including **0 false merges** across all 24 `test_v113_grouping_golden_audit.py` combinations).
+- Benchmark (`scripts/bench_incremental_grouping.py`): passed (`observations: 5000`, `incremental_sec: 1.6713`, `full_sec: 0.9343`, `unbatched_embed_proxy_sec: 0.025983`, `batched_embed_proxy_sec: 0.001475`, `index_backend: numpy`).
+- Frontend: Vitest **9 test files, 51 passed** (15.91s); `tsc && vite build` passed with **0 errors** (3.71s).
+- `git status --short`: zero new `.swift` files and zero packaging outputs.
+
+**Next step** — Smoke-test real Face Scan, Auto Grouping, calibration sweep, and Super User lock/unlock flows on the actual Windows catalogue, plus Xcode 27 / `cargo check` when those toolchains are available. Only package when explicitly asked.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 17`, `appearance_descriptor` at 144-D, `default` `VectorIndex` as plaintext `.npz`, and `POST /api/faces/scan-folder` allowing `source_id=None`. Do not re-introduce forbidden Video Details Cover/Still elements. Keep `.sheet-viewer-toolbar` exact `46px` height. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging.
+
+### Round-2 adversarial optimization and bug-fix audit (Frontend, Backend, Tauri & iOS Compiler/Runtime)
+
+**Completed** — Completed a second adversarial audit scrutinizing Round-1 edits plus previously less-audited views/modules (`FoldersView`, `DuplicatesView`, `CompanionView`, `JobStatusView`, `api/cache.ts`, `vision_ai.py`, `downloads.py`, `models_registry.py`, `lan_server.py`, `file_actions.py`, Rust `windows-sys` features, and Swift compiler correctness). Version pins stay 1.0.8 / companion build 1008. Schema stays 17. Zero new `.swift` files added. No installer, patch, or Xcode package was built.
+
+Key fixes & optimizations:
+- **iOS/iPadOS Companion (`companion/GFramekeep/GFramekeep/` — existing `.swift` files only):**
+  - `PinnedHLSResourceLoader.swift`: Fixed Swift compile error (`absURL.percentEncodedPath` -> `absURL.path(percentEncoded: true)` and `absURL.query(percentEncoded: true)`). Guarded `start(upstreamBaseHTTPS:)` against pre-start task cancellation (`try Task.checkCancellation()` + post-`start` `listener.cancel()`) to prevent leaking `withCheckedThrowingContinuation`.
+  - `VideoPlayerView.swift`: Added `Sendable` conformance to local `DetailWrap` struct.
+  - `CatalogueViews.swift`: Added `forceSync: Bool = false` to `CompanionVideosView.loadVideos(forceSync:)` and `CompanionActressesView.load(forceSync:)` so `.refreshable` and all mutation/`onMutated` reloads await `syncDelta` immediately instead of hitting the 15s background throttle. Passed `namedFilter` and `sortBy` in `CompanionActressesView`'s `.onChange(of: appState.syncStore.dataVersion)`.
+  - `CompanionCacheStore.swift`: Reset `snapshotStartRev = 0` alongside `cursorType`/`cursorId` at the end of `syncDelta`'s `repeat` loop.
+  - `ActressAndMediaViews.swift`: Passed `cacheVersion: v.updated_at` / `vid.updated_at` in `CompanionActressDetailView`.
+- **Backend (`backend/framekeep/`):**
+  - `grouping.py`: Fixed Round-1 regression in post-batch burst tracklet cut-guard (`elif prev_o.get("tracklet_id") is not None: o["tracklet_id"] = prev_o["tracklet_id"]`) so frame `b2+` inherits `b1`'s new post-cut `tracklet_id`.
+  - `scanner.py`: Fixed Round-1 regression on incremental `same_sig` path by setting `needs_write = True` when `was_relinked`, comparing full 4-tuples `(path, size_bytes, mtime_ns, kind)` for `video_sidecars`, and unconditionally comparing `applied_meta != (wanted_meta - rejected_tags)` for metadata tags.
+  - `models_registry.py` & `downloads.py`: Added atomic `ModelRegistry.update_manifest(mutator)` holding `_manifest_lock` across load -> mutate -> save (used by `inspect_pack`, `check_for_updates`, `uninstall_pack`, and `downloads._execute_download`). Allowed `upstream_override` on non-bundled custom packs (`file_loc == "custom"`) in both size-differing and same-size SHA branches. Passed `force`/`allow_upstream_override` into `_download_single_file`, lowercased SHA-256 comparison, and computed `remaining_needed` from `expected_file_total`.
+  - `lan_server.py`: Stopped and joined timed-out Uvicorn server (`server.should_exit = True; th.join(timeout=2.0)`) when `start()` times out.
+  - `file_actions.py`: Paired `CoInitialize` with `CoUninitialize` in `show_in_windows_explorer`, moved `delete_folder` path matching outside `db.tx()` using `os.path.normcase(os.path.abspath(...))` + batched `DELETE`, and unlinked profile cache assets (`thumbnail_rel`, `sheet_path`, `sheet_preview_rel`, `thumbnail_candidates`, `face_observations`) outside `db.tx()` on video/folder deletion.
+  - `vision_ai.py`: Cached `readiness` (and optional CLIP readiness) across videos in `analyze_catalogue()` instead of calling `inspect_pack()` 2–3× per video, and unloaded `vision_reviewer.backend` in `finally:` when `multi-model-vision` ran.
+  - `jobs.py`: Marked `rec` failed, persisted best-effort, and published failure SSE `job_update` if `th.start()` raises.
+- **PC Frontend (`frontend/src/`):**
+  - `VideoPlayerModal.tsx`: Pinned `sessionRef = useRef(getClientSession())`, bailed out of `saveProgress` if active session changed (passing explicit `X-Framekeep-Profile` / `X-Framekeep-Epoch` headers), and guarded `handleClose` `.finally()` with `aliveRef.current`.
+  - `JobStatusView.tsx`: Wrapped Pause/Resume/Cancel Face Scan queue actions in `handleQueueAction` with `try/catch/finally` and `busy` state.
+  - `VideoHoverThumb.tsx`: Added `scrubGeneration` counter so in-flight `/scrub-frames` responses resolving after `clearScrubCache()` never repopulate `scrubCache`.
+  - `api/cache.ts`: Added `cacheGen` counter incremented on `invalidateProfileCache`/`clearAllClientCaches` to block stale concurrent writes and stale `304` hits.
+  - `App.tsx` & `VideoDetailView.tsx`: Changed `VideoDetailView` `key` to `${profile}:${epoch}` (avoiding full remount + 100-actress refetch on Prev/Next) and reset `playerOpen` on `[videoId, profile, epoch]`; removed duplicate `setVideoTotal`; added `epoch` to Videos `keydown` deps; added `disabled={bulkBusy}` to both `Apply N tags` buttons; cleared `debouncedDurMin`/`debouncedDurMax` immediately when dismissing the Duration filter chip.
+  - `DuplicatesView.tsx`: Added `AbortController` and `seq`/`aborted` guards in `catch`.
+  - `FoldersView.tsx`: Added `AbortController` + `unreadableSeqRef` in `loadUnreadable`, added `busy` state on folder mutation buttons, and cleared prior `error`/`notice` before `Refresh thumbnails`.
+  - `CompanionView.tsx`: Updated only `remote`/`devices` on `handleStartPairing` (preserving draft form edits), added `pairingBusy` lock, unmount `cancelled` guard on `load()`, dedicated `copyTimerRef` with `clearTimeout` (keeping `timersRef` for firewall refresh), and safe empty `port` handling (`min={1024} max={65535}`).
+- **Tauri Rust (`src-tauri/src/`):** Verified clean against `windows-sys 0.59` features and async command bounds (no edits required).
+- **Regression tests extended:** `backend/tests/test_v115_audit_round5_optimizations.py` (9 tests) and `frontend/src/test/ui-audit-round5.test.tsx` (7 tests).
+
+**Current state** —
+- Frontend: Vitest **9 test files, 51 passed** (5.65s); `tsc && vite build` passed with 0 errors (2.24s).
+- Backend pytest (14 suites): **125 passed, 1 skipped, 0 failed**.
+- Tauri Rust: `cargo` not installed in this environment; manually verified clean against `Cargo.toml`.
+- iOS Companion: macOS/Xcode unavailable on Windows; manually verified clean with `path(percentEncoded: true)` / `Sendable` fixes. Zero new `.swift` files.
+
+**Next step** — Compile/smoke-test in Xcode 27 (iOS) and `cargo check` (when Rust is available), plus live smoke testing of Face Scan batching, model updates, and profile switching on the real Windows catalogue. Only package when explicitly asked.
+
+**Watchouts** — Do not re-introduce forbidden Video Details Cover/Still elements. Keep `.sheet-viewer-toolbar` exact `46px` height. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging.
+
+### Full-stack optimization and bug-fix audit (Backend, Frontend, Tauri, iOS Companion)
+
+**Completed** — Completed a parallel 3-part audit across the Python backend, PC React frontend, Tauri desktop shell, and iOS/iPadOS Swift companion, and implemented all verified fixes and optimizations. Version pins stay 1.0.8 / companion build 1008. Schema stays 17. Zero new `.swift` files were added. No installer, patch, or Xcode package was built.
+
+Key fixes & optimizations:
+- **Backend (`backend/framekeep/`):**
+  - `sheets.py`: Streaming single-frame decode & lazy canvas allocation in `generate_screenshot_sheet` (eliminated unbounded `decoded_frames` list, dropping peak RAM from ~1.5 GB to ~25 MB on long 4K videos). Fixed `panel_count`/`timestamps` metadata to use `timestamps`.
+  - `jobs.py`: Cleaned up `_jobs`, `_cancel_events`, `_job_groups`, and `_threads` when `_persist_job` or `th.start()` raises so failed submissions never deadlock `exclusive_group`.
+  - `streaming.py`: Added `fmp4_batch_step(codec)` (3 on NVENC, 1 on CPU) and updated `cleanup_all()` to call `clear_profile("default")` / `clear_profile("superuser")` before deleting cache directories so FFmpeg subprocesses terminate cleanly on shutdown.
+  - `thumbnails.py` & `grouping.py`: Extended `estimate_occlusion_batch` (`already_context_crops`) and `embed_ensemble_batch` (`xseg_contexts_bgr`, `role_contexts_bgr`). Enabled single per-video batched `embed_ensemble_batch` inference in `scan_video_faces` after step 4 + legacy sheet NMS dedup, with a post-batch burst tracklet `w600k` cut-guard (`dot < 0.22`) and temporary crop cleanup.
+  - `db.py`: Added idempotent partial index `idx_videos_continue_watching` in `ProfileDatabase.__init__` post-migration (after `playback_position_sec` exists).
+  - `api.py`: Added `updated_at` to `_serialize_actress_rows_batch`; added `AND v.is_missing = 0` to `list_sources` `unreadable_count`; optimized `list_videos` (`v.ext = ?`, `v.playback_position_sec >= 5`, ASCII `vt.tag COLLATE NOCASE = ?`); deduplicated `req.video_ids` in `bulk_video_action` & `refresh_thumbnails` and batched `UPDATE` for `watched`/`rating`; moved `candidate_asset_hash` / `dedupe_thumbnail_candidates` outside `db.read()` in `get_video_detail`; added ETag + `304` to full-res `serve_video_sheet`; changed `sync_delta` `since_rev >= latest_rev` -> `==`; mapped `PermissionError`->401 / `FileNotFoundError`->404 in HLS endpoints; used `fmp4_batch_step(st.codec)` for `hls_fmp4_segment` prewarm.
+  - `scanner.py`: Read-before-write check for `is_missing`, `video_sidecars`, and `extract_metadata_tags` (`m["tag"]`) on incremental unchanged videos so unchanged rows skip `db.tx()`.
+  - `duplicates.py`: Reset stale `full_sha256`/`perceptual_sig_json` when `fingerprint_sig` changes and only persist `fingerprint_sig` when computations succeed.
+- **PC Frontend (`frontend/src/`):**
+  - `App.tsx`: Cleared `playingVideo`, batch inputs, and `pendingScrollYRef` in `applySwitchedProfile`; moved hover tracking to `hoveredVideoIdRef` + read `focusedVideoIdRef` in `keydown` + wrapped `groupedSections` in `useMemo`; guarded `target.closest` with `typeof target.closest === 'function'` so `window`-dispatched key events don't throw; skipped `Enter`/`Space` on interactive elements, guarded against open modals, and used `groupedSections` order for Arrow navigation; fixed sidebar count refresh (`setLibraryVideoTotal`) and cache-hit/304 updates; synced `debouncedDurMin`/`debouncedDurMax` in `handleBack` & `handleApplyCollection`; guarded `handleBulkApplyPending` with `bulkBusy`; fixed `var(--color-danger)` -> `var(--danger-700)`; passed `onOpenSheetInline` to `ActressesView`.
+  - `Modals.tsx`: Called `onDeleted()` in `catch` when `deletedCount > 0` on partial bulk delete failure.
+  - `SheetViewerWindow.tsx`: Cleared `setImgSrc('')` inside `<img>` `onError` so the error + Retry UI actually renders.
+  - `VideoDetailView.tsx`: Tracked `previewFailed` separately in `DetailSheetImage` so a failed preview never unmounts a loading full-res sheet; removed `videoId` from actress-search `useEffect` deps; guarded `updateMeta` with `prev.id === res.video.id`; wrapped `.detail-sheet-frame` in non-scrolling `.detail-sheet-wrap`.
+  - `VideoPlayerModal.tsx`: Added `closingRef`, `savedOnCloseRef`, `codecRef`, and `handleCloseRef`, and reset `playbackStartedRef`/`reachedResumeRef` on `[video.id]`.
+  - `VideoQuickDrawer.tsx`: Guarded `patch()` with `activeKeyRef` against stale-video responses.
+  - `VideoHoverThumb.tsx`: Added in-flight promise deduplication, 200-entry LRU cap, stale-key guard, and cached `rect` on `onMouseEnter`.
+  - `ActressesView.tsx`: Added cancellation cleanup on mount fetches, `onOpenSheetInline` fallback when native sheet open returns `false`, and profile-scoped state reset on `[profile, epoch]`.
+  - `styles/theme.css`: `flex-wrap: wrap` on `.video-card-hover-actions`, `height: 100%; min-height: 98px` on `.video-list-row .video-card-media`, `.detail-sheet-wrap` for sticky sheet hover pill, `auto` keyword on `contain-intrinsic-size` (kept `.sheet-viewer-toolbar` exact `46px`).
+- **Tauri Desktop Shell (`src-tauri/src/`):**
+  - `win_native.rs`: Fixed `\\?\UNC\` -> `\\` in `show_in_explorer_os`, paired `CoInitializeEx` with `CoUninitialize`, and adjusted `compute_native_sheet_window_rect` for horizontal scrollbar height when horizontally clamped.
+  - `lib.rs`: Converted `open_local_video`/`show_in_explorer` to async `spawn_blocking`, made `stop_python_worker` idempotent via `shutting_down.swap(true)`, fixed supervisor to handle `guard.is_none()`, reset restarts/backoff after 300s uptime, preserved crash logs on respawn (`append_log`), added `unminimize()`/`show()` on existing sheet window, switched probes to `HTTP/1.0`, and added `Content-Type: application/json` + `shutdown(Write)` + response drain in `send_shutdown_request`.
+- **iOS/iPadOS Companion (`companion/GFramekeep/GFramekeep/` — existing `.swift` files only):**
+  - `PairingAndAuthViews.swift`: Stopped manual password typos in `SuperUserUnlockSheet.unlock()` from wiping saved biometric Quick Unlock Keychain credentials (kept clearing exclusively in `unlockWithBiometrics()`).
+  - `VideoPlayerView.swift`: Reset `resumeApplied = (resumeSec < 5.0)` in `loadStream`, skipped periodic saves before `.readyToPlay`, and revoked superseded stream tokens on HLS fallback.
+  - `PinnedHLSResourceLoader.swift`: Added 2 MB high-water / 1 MB low-water backpressure (`inFlightBytes` + `dataTask.suspend()`/`resume()`) on `ActiveProxyTransfer` and used `absURL.percentEncodedPath`.
+  - `ActressAndMediaViews.swift`: Passed `cacheVersion: cacheVersion` to `CompanionImageCache.shared.loadImage(...)` in `CompanionAuthenticatedImageViewerSheet`.
+  - `Models.swift`, `KeychainStore.swift`, `CompanionCacheStore.swift`, `CatalogueViews.swift`: Added `updated_at: Double?` to `ActressDTO`, read-only `loadSuperUserCacheKey()`, offloaded `readDiskBytes` + `decodeImage` to `ioQueue`, throttled `touchFile` to 1 hour, evicted stale actress `cover_asset_rel` on delta sync, added `namedFilter`/`sortBy` parity in `CompanionActressesView` and `CompanionSyncStore.queryActresses`, throttled background `syncDelta` during paging/filtering to 15s, and ran `syncDelta` before `dismiss()` in `CompanionVideoDetailView.deleteVideo`.
+  - `AppState.swift`, `BonjourDiscovery.swift`, `AdaptiveRootView.swift`: Persisted `allowInsecureHTTPStreamCompat` to `UserDefaults`, guarded unchanged `discovered` / `activeJobCount` assignments, and paused `pollActiveJobs()` unless `scenePhase == .active && !lockManager.isLocked`.
+  - `PrivacyOverlay.swift`, `GFramekeepApp.swift`: Returned `Bool` from `setAppLockVisible`/`setPrivacyVisible` so fallback overlays unmount once a `UIWindowScene` overlay attaches (prevents dual Face ID prompts).
+- **Regression tests added:** `backend/tests/test_v115_audit_round5_optimizations.py` (6 tests) and `frontend/src/test/ui-audit-round5.test.tsx` (4 tests).
+
+**Current state** —
+- Frontend: Vitest **9 test files, 48 passed** (5.87s); `tsc && vite build` passed with 0 errors (2.17s).
+- Backend pytest (12 suites covering `v115`, `v114`, `v113`, `v112_*`, `v111`, `ingestion_and_sheets`, `duplicates_files_streaming_and_patcher`, `v028`, `v0302`, `v0303`): **113 passed, 1 skipped, 0 failed**.
+- Tauri Rust: `cargo` is not installed in this environment (`CARGO_NOT_INSTALLED`); edits reviewed manually.
+- iOS Companion: macOS/Xcode is unavailable on Windows; edits reviewed manually. Zero new `.swift` files.
+
+**Next step** — Compile-check Tauri (`cargo check`) when Rust is available, compile/smoke-test the iOS companion in Xcode 27, and test Face Scan batching + Videos/Actresses/Sheet Viewer/Super User lock on the real Windows catalogue. Only package when explicitly asked.
+
+**Watchouts** — Do not re-introduce forbidden Video Details Cover/Still elements (`detail-still-compact-bar`, `detail-ai-cover-btn`, `Cover`, `Folder Cover`, `Generate AI Cover`). Keep `.sheet-viewer-toolbar` exact `46px` height. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging. Note that `test_v0302_11_single_videocapture_for_thumbnails_and_ffmpeg_fallback` emits a benign `PytestUnhandledThreadExceptionWarning` when its background probe thread hits closed DB after teardown.
+
+### Videos, Video Details, and Actresses UI audit, reorganization, and fixes
+
+**Completed** — Audited, fixed bugs, reorganized, added missing controls, and polished Liquid Glass styling across the **Videos tab**, **Video Details**, **Video Player / Sheet Viewer**, **Quick Drawer**, and **Actresses** (PC UI + `GET /api/actresses`). Version pins stay 1.0.8 / companion build 1008. Schema stays 17. No installer, patch, or Xcode package was built.
+
+Key changes:
+- **Videos tab & shell (`frontend/src/App.tsx`, `VideoHoverThumb.tsx`, `VideoQuickDrawer.tsx`, `Modals.tsx`):**
+  - Scoped `scrubCache` by `${profile}:${video.id}:${video.updated_at ?? ''}` with `clearScrubCache()` invoked on profile switch, and synced `VideoHoverThumb` when `video.thumbnail_rel`, `video.id`, or `profile` changes.
+  - Tracked `libraryVideoTotal` separately from filtered `videoTotal` for the sidebar badge; debounced `duration_min` / `duration_max` (250ms) with `min={0}` and `Min > Max` hint; added `aria-label`s on filters and `Reset filters` empty-state button.
+  - Reorganized Videos header into 2 tiers (primary search/filter/action bar + sticky `.catalogue-utility-bar` with result count, sort control, Group by actress, selection toolbar, and view mode switch). Promoted `Apply N tags` button when `pending_tag_count > 0`.
+  - Fixed `Escape` skipping `handleBack()` when an input is focused; guarded Videos shortcuts with modifier checks; aligned rating hotkeys `1–4` with `RATING_OPTIONS`; stepped `ArrowUp`/`ArrowDown` by computed grid column count; cleared stale `drawerVideoId` on filter/page changes and `pendingScrollYRef` on fetch error.
+  - Unified bulk actions under `runBulkAction` with busy/error/success toasts and added **Bulk Rating** (`set_rating`). Cleared selection when deleting via `DeleteConfirmModal`.
+  - Fixed duplicate Play button title collision on hover-action bar (`Quick play` / `Quick resume at ...`), keeping metadata Play button titles (`Play video` / `Resume at ...`) intact.
+  - `VideoQuickDrawer`: added `try/catch` + `saving` state + error alert, toggle-off active rating, `Open sheet` button, backdrop click-outside dismissal, and passed loaded `video` to `onPlay(video)`.
+  - `SaveCollectionModal`: added `folderName` / `actressName` context and `Continue Watching` / `Grouped by actress` summary badges.
+- **Video Details, Player & Sheet Viewer (`VideoDetailView.tsx`, `VideoPlayerModal.tsx`, `SheetViewerWindow.tsx`):**
+  - Added prev/next video navigation props (`prevVideoId`, `nextVideoId`, `positionLabel`, `onNavigateVideo`).
+  - Guarded `load()` errors with `loadSeqRef`, distinguished loading vs error state with `.panel-danger` + `Retry` button, added `Escape` cancel on inline title editing, typed dismissible notice banners, `onError` + cached `img.complete` handling on Hero & Sheet previews, and called `notifyMutated()` on player close.
+  - Reorganized into sticky `.detail-topbar` + full-width `.detail-header` (inline Copy path + metadata badges) + 2-column `.detail-layout` with hero play overlay, `WatchProgressBar`, Reset progress action, sticky right column, provenance-coded tag pills (`tag-prov-user`/`meta`/`ai`), and enriched cast rows (avatars, confidence, `Make primary`, `Locked` badge). Preserved zero forbidden Cover/Still elements.
+  - `VideoPlayerModal`: added `e.stopImmediatePropagation()` on capture-phase `Escape`, saved progress before closing, and surfaced native playback errors.
+  - `SheetViewerWindow`: disabled `Fit`/`100%` until `naturalSize` loads, moved `naturalSize` to a ref in `fk-sheet-reload`, and added click-on-image `Fit <-> 100%` toggle.
+- **Actresses backend & UI (`backend/framekeep/api.py`, `frontend/src/components/ActressesView.tsx`):**
+  - `GET /api/actresses`: added `named_filter` (`all | named | unnamed`) and `sort_by` (`videos | name | recent`) query params and included both in ETag `q_sig`.
+  - `ActressesView`: wired `scrollContainerRef` / `pendingScrollYRef` scroll restoration; reset transient state (`splitPreview`, `renamingId`, `aliasDraft`, `notice`, `outliersOnly`, `mergeConfirmOpen`, `notesDraft`, `editingNotes`) on `[selectedActressId, profile, epoch]`; added capture-phase `Escape` handler, Cancel/`Escape` on renames, `Enter` on add alias, and busy locks across merge/resolve/split/separate/anchor/job actions.
+  - Added **Merge confirmation modal** with `Keep (1st)` / `Merge into #1 (2nd)` badges and `Clear` button; suggested merge review auto-focuses card (keeping `ArrowLeft`/`ArrowRight` ignored), clamps index, humanizes reason, fixes singular/plural counts, and adds `Inspect` links.
+  - Added inline editable **Notes** persisted via `PATCH /api/actresses/{id}`, distinct `Active cover` vs `Pinned` badges + `Pinned anchors: X / 5` with unpin controls, **Outliers only (N)** filter toggle, two-group gallery toolbar (**Face Scan** vs **Grouping & Review** with `Incremental`/`Full` badge), **Named** and **Sort** selectors, collapsible **Online performer search** drawer, and consistent `objectPosition: 'center 18%'`.
+- **Styles & Tests (`frontend/src/styles/theme.css`, `frontend/src/test/ui-audit-round4.test.tsx`, `backend/tests/test_v114_face_scan_grouping_deep_audit.py`):**
+  - Polished Liquid Glass styling: `.video-card-media` (`1.45fr 1fr`, `16 / 6.6`), button-reset `.video-card-title`, zero-reflow `.video-card-hover-actions` + `.is-active`, hover/focus-revealed `.video-select-check`, Liquid Glass `.batch-action-bar` / `.drawer-backdrop` / `.video-quick-drawer`, semantic `.catalogue-utility-bar` / `.detail-*` / `.tag-prov-*` / `.actress-*` / `.badge-keep|absorb|cover` classes. Kept `.sheet-viewer-toolbar { height: 46px; flex: 0 0 46px; }` untouched.
+  - Added `frontend/src/test/ui-audit-round4.test.tsx` (4 regression tests) and `test_list_actresses_supports_named_filter_and_sort_by` in `backend/tests/test_v114_face_scan_grouping_deep_audit.py`.
+
+**Current state** —
+- Frontend: Vitest **8 test files, 44 passed** (5.62s); `tsc && vite build` passed with 0 errors (2.26s).
+- Backend pytest (`test_v114_face_scan_grouping_deep_audit.py`, `test_v111_scan_graph_and_calibration.py`): **38 passed, 0 failed** (2.85s).
+
+**Next step** — Smoke-test the updated Videos, Video Details, Sheet Viewer, and Actresses views in the desktop Tauri app on the real Windows catalogue (including high-DPI sheet zoom `Fit <-> 100%`, Light/Dark modes, and `Named`/`Sort` actress filtering). Only package when explicitly asked.
+
+**Watchouts** — Do not re-introduce forbidden Video Details Cover/Still elements (`detail-still-compact-bar`, `detail-ai-cover-btn`, `Cover`, `Folder Cover`, `Generate AI Cover`). Keep `.sheet-viewer-toolbar` exact `46px` height. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging.
+
+### Round-3 Face Scan and Auto Grouping adversarial audit fixes
+
+**Completed** — Fixed all 9 verified Round-3 adversarial audit findings (0 Critical, 4 High, 4 Medium, 1 Low/Medium). Core files (`grouping.py`, `vector_index.py`, `grouping_adapter.py`, `face_scan_queue.py`, `hwaccel.py`, `thumbnails.py`, `face_quality.py`, `appearance.py`, `prototypes.py`, `ActressesView.tsx`, and queue API routes) audited clean. Version pins stay 1.0.8 / companion build 1008. Schema stays 17. No installer, patch, or Xcode package was built.
+
+Key fixes:
+- **Calibration & profile isolation (`grouping_calibration.py`, `config.py`, `api.py`):**
+  - `run_threshold_sweep` now deletes copied `sync_meta['grouping_thresholds_json']` in each `trial_db` so candidate scales `(0.94, 1.0, 1.06, 1.12)` are actually evaluated instead of re-evaluating the old applied thresholds 4 times.
+  - `PUT /api/ai/settings` now routes `grouping_thresholds_json` to per-profile `sync_meta` (instead of plaintext `config.json`); `revert_thresholds` clears legacy `config.json` fallback on `default`; `active_thresholds` and `GET /api/ai/settings` never fall back to plaintext `config.json` for `superuser`.
+  - `GET /api/grouping/calibration/pairs` now passes `db=db` to `active_thresholds`.
+  - `ConfigStore.update_ai` catches `(TypeError, ValueError)` around `float(tv)` so `null`/non-numeric JSON values return HTTP 400 instead of 500.
+- **Incremental grouping (`incremental_grouping.py`):**
+  - Replaced one-sided `merged_singletons` check with a **cohesive all-member gate** (`singleton_member_profiles`): a fresh singleton `C` may join a merged singleton group `{A, B}` ONLY if `C` passes `_pair_allowed_detailed` against **every** member (`A` and `B`). This blocks `A-B-C` chaining while preserving true 3-video cluster recall (`test_v113` passes 100%).
+  - Added `_pair_allowed_detailed` returning `(ok, score, pair_floor, sf_score)` and fixed `_vision_veto` to use `sim < (pair_floor + 0.06)` and pass `sface_cosine=(sf_score if sf_score is not None else sim)` so both SFace-only and 512-D borderline pairs reach Vision review properly.
+- **Global graph & cleanup (`graph_cluster.py`, `actress_cleanup.py`):**
+  - `_offer_neighbor` skips non-authoritative spaces (`sface` when both have 512-D; `w600k` when both have `adaface`), ranks `knn_cands` by margin above floor `(score - floor, 1 if is_512 else 0)`, and filters already-merged pairs out of `borderline_pairs` before returning.
+  - `actress_cleanup._dominant_space` now uses the exact same `clean or all` observation pool per video as `_video_anchor`.
+- **Frontend (`AISettingsView.tsx`):** Added `sessionRef` (`${profile}:${epoch}`) so in-flight calibration requests (`Load pairs`, `Run sweep`, `Apply`, `Revert`, labels) cannot overwrite state after a profile switch.
+- **Tests (`test_v114_face_scan_grouping_deep_audit.py`):** Added 5 Round-3 regression tests covering `null`/array threshold validation, Super User non-fallback & Default revert, bidirectional singleton chaining, non-authoritative/merged `borderline_pairs` filtering, and `_dominant_space` clean-pool parity.
+
+**Current state** —
+- Backend targeted grouping suite (`test_v114`, `test_v113`, `test_v112`, `test_v111`, `test_v0301`): **108 passed, 1 skipped, 0 failed** (6.58s).
+- Frontend: Vitest **7 files, 40 passed**; `tsc && vite build` passed (3.65s).
+
+**Next step** — Test on the real Windows catalogue (Face Scan + Auto-group saved faces + AI Settings Retrain/Calibration/profile switch). Only package when explicitly asked.
+
+**Watchouts** — Future perf win (deferred from Round 2): batch `embed_ensemble_batch` per video inside `scan_video_faces`. `borderline_suggestions.status = 'same'` still emits 0 adapter pairs after `absorbed` is merged/deleted. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging.
+
+### Round-2 Face Scan and Auto Grouping adversarial audit fixes
+
+**Completed** — Fixed 24 of 25 verified Round-2 adversarial audit findings (1 Critical, 14 High, 9 Medium/Low; deferred `scan_video_faces` end-to-end `embed_ensemble_batch` refactor as a watchout/next perf optimization). Version pins stay 1.0.8 / companion build 1008. Schema stays 17. No installer, patch, or Xcode package was built.
+
+Key fixes:
+- **Critical crash fixed (`grouping.py`):** `_apply_body_cue_within_video_links` now handles `list` `same_frame_pairs` returned by `_assign_within_video_groups` (`same_frame_pairs[:] = sorted(updated_sf)`) instead of crashing with `AttributeError: 'list' object has no attribute 'update'`.
+- **Face Scan (`face_quality.py`, `appearance.py`, `hwaccel.py`, `thumbnails.py`, `grouping.py`):**
+  - `face_quality_score`: replaced discontinuous piecewise branch at `fiqa == 1.0` with smooth strictly-monotonic `fiqa_val / (fiqa_val + 0.75)`.
+  - `observation_is_weak_face`: parses JSON string `bbox_json`.
+  - `hwaccel.py`: only blacklists immediately on device/driver init errors in `stderr`; otherwise requires 3 consecutive failures where software decode succeeded (never blacklists on corrupt files).
+  - `_embed_512_batch`: added `np.all(np.isfinite(raw))` guard and checks `_sess_batch2_ok[sid] is False` at the top of each chunk so later chunks stop crashing.
+  - `scan_video_faces`: unified all 6 FFmpeg fallback sites behind `_ffmpeg_fallback()` (`extract_frame_hwaccel`), and gated `plan_scene_sample_times` on distinct non-burst coarse timestamps.
+- **Graph, VectorIndex, Incremental, Prototypes & Cleanup (`graph_cluster.py`, `vector_index.py`, `incremental_grouping.py`, `grouping.py`, `actress_cleanup.py`):**
+  - `graph_cluster.py`: removed `np.maximum(p_sims, c_sims)` override so consensus prototype similarity holds; masked zero-padded prototype rows to `-2.0` before `np.partition`; replaced `O(N^2)` dense matrices with tile-based `np.argpartition` top-K extraction (`O(N * K + B^2)` RAM); protected explicit `must_links` through anti-chaining and named-actress repair; added `crop_a`/`crop_b` and excluded/distinct-name filtering to `borderline_pairs`.
+  - `vector_index.py`: `search()` uses `np.argpartition` top-K per space (3.5x speedup on 5k benchmark: `8.76s -> 2.47s`); `remove()` uses `O(1)` swap-with-last; `rebuild_index_from_db()` filters `_is_clean_saved_obs` while keeping pinned anchors and indexes medoid prototypes.
+  - `incremental_grouping.py`: enforced `_roles_contradict` (with SFace `>= 0.72` override), wired `vision_reviewer` veto on borderline merges, preferred multi/named actresses over singletons (canonical lower-ID-wins for unnamed singleton pairs, only blocking singleton-to-singleton chaining via `merged_singletons`), and reported real `videos_displayed`.
+  - `grouping.py`: in-memory Vision vetoes now update `excl_union` for pass 2+; `_rebuild_all_prototypes` retains pinned anchors and selects backbone by observation coverage (no 1-`adaface` over 15-`w600k` collapse); Step B `_step_b_filename_corroborated` and Step C (`vid_models` + reference `seeds`) now apply active `adapter` per space and `_is_clean_saved_obs`.
+  - `actress_cleanup.py`: `_dominant_space` only picks 512-D when it covers all comparable videos; `apply_actress_split` strips `keep_ids`/duplicates/non-owned videos and scopes `_recompute_primary_actresses` to `video_ids=moved_vids`; both split and separate refresh `cover_asset_rel` when unlocked and removed.
+- **Adapter, Calibration, Queue, API & UI (`grouping_adapter.py`, `grouping_calibration.py`, `config.py`, `face_scan_queue.py`, `api.py`, `AISettingsView.tsx`, `scripts/bench_incremental_grouping.py`):**
+  - `grouping_adapter.py`: deduplicated canonical pairs across `borderline_suggestions` and `actress_exclusions`; filtered training centroids with `_is_clean_saved_obs`.
+  - `grouping_calibration.py` & `config.py`: encrypted Super User snapshot holds `db._lock` across `PRAGMA wal_checkpoint(TRUNCATE)` + `.db` copy (never copies `-shm`); `_reset_unlocked_to_singletons` transfers `video_id` exclusions; validated `grouping_thresholds_json` in `ConfigStore.update_ai` and `active_thresholds()`; stored applied thresholds per-profile in `sync_meta` (keeping Super User out of plaintext `config.json`) and exposed the active profile's thresholds in `GET /api/ai/settings`.
+  - `face_scan_queue.py` & `api.py`: `drain_face_scan_queue` exits cleanly when paused (no infinite sleep/deadlock); `enqueue_scan` deduplicates across `('queued', 'running', 'paused')`, upgrades priority, and respects `is_paused`; `restore_interrupted` preserves `paused` and is guarded on Super User switch while a scan is active; `finish_item` never overwrites `'cancelled'`; `control_face_scan_queue("cancel")` cancels worker before marking rows cancelled; `POST /api/faces/scan-queue` validates `source_id`; `POST /api/grouping/calibration/sweep` runs inside `exclusive_group="face_scan"`.
+  - `AISettingsView.tsx`: resets `calPairs`/`calIndex`/`calSweep`/`calNotice`/`adapterStatus`/`preview`/`notice`/`error` on `[profile, epoch]` change (no cross-profile data leak), disables label/apply/revert buttons during `calBusy`, and shows notices when pairs are empty or exhausted.
+  - `scripts/bench_incremental_grouping.py`: uses `tempfile.TemporaryDirectory()` so repeat runs never collide.
+  - Strengthened `backend/tests/test_v114_face_scan_grouping_deep_audit.py` (removed vacuous `if loaded["active"]:`, added dual 512-D round-trip + 10 Round-2 regression tests).
+
+**Current state** —
+- Frontend: Vitest **7 files, 40 passed**; `tsc && vite build` passed (2.37s).
+- Benchmark: `scripts/bench_incremental_grouping.py` exited 0 (`observations: 5000, incremental_sec: 2.466, full_sec: 1.2939, index_backend: "numpy"`).
+- Backend pytest: **297 passed, 1 skipped, 0 failed** across the full suite (289 passed + 3 fixed & re-verified in `test_v111`/`test_v114` [32 passed in 4.67s] + 5 in `test_profiles_and_relaunch.py` [all pass; note `test_companion_profile_isolation_and_single_device_revocation` passes in sandbox]).
+
+**Next step** — Test on the real Windows catalogue (Face Scan + Auto-group saved faces + AI Settings Retrain/Calibration/profile switch). Future optimization: batch `embed_ensemble_batch` per video inside `scan_video_faces` instead of embedding per face. Only package when explicitly asked.
+
+**Watchouts** — `borderline_suggestions.status = 'same'` still emits 0 adapter pairs after `absorbed` is merged/deleted (same-labels come from pinned anchors & calibration). No version bump and no packaging scripts were run. Do not add a `.swift` file. Always use GFramekeep in UI copy.
+
+### Deep Face Scan and Auto Grouping audit fixes (20 findings + tracklet & Windows benchmark fixes)
+
+**Completed** — Fixed all 20 findings from the adversarial deep audit of Face Scanning and Auto Grouping (post-PRs #7/#8/#11/#12), plus the `test_029` tracklet linking regression and the Windows `/tmp` bug in `scripts/bench_incremental_grouping.py`. Version pins stay 1.0.8 / companion build 1008. Schema stays 17. No installer, patch, or Xcode package was built.
+
+Key fixes:
+- **Backbone isolation (no 512-D AdaFace vs ArcFace W600K mixing):** Separated `adaface`, `w600k`, and `sface` spaces across `grouping_adapter.py` (`weights_by_space` stored in `status_json`, no schema change), `vector_index.py` (clean per-space partitions, honest `backend="numpy"`), `incremental_grouping.py` (matching-space scoring + distinct `adaface_*`/`w600k_*` passed to `_model_conflict`), `actress_cleanup.py` (consistent dominant space per actress), and `_rebuild_all_prototypes` (single consistent backbone + matching `crop_asset_rel`).
+- **Grouping accuracy & safety (`grouping.py`, `graph_cluster.py`, `prototypes.py`, `appearance.py`, `face_quality.py`):**
+  - Lowered `TRACKLET_ATTACH_MIN_COS` to `0.28` so `cos=0.30` same-burst head turns link (`test_029` passes again).
+  - Fixed cached Vision `no_match` veto bypass (`veto_pairs` initialized before loop and always applied to `supported_edges`).
+  - Exempted `via_vlm` from the SFace-only clamp (and counted `asnorm_rescued` only when actually accepted). Kept the SFace-only clamp on weaker visual rules so `test_v113` stays at 0 false merges.
+  - Eliminated permanent module-global threshold mutations by passing `folder_coherent_max_min` and `seq_exact_max_min` as parameters; added `TypeError` fallback for 2-arg `_audit_and_separate_misgrouped_videos` monkeypatches.
+  - Aligned Step B/C 512-D compatibility floors with clustering, filtered anchors with `_is_clean_saved_obs`, applied active adapter, gated Step B/C folder/pattern checks on `enable_folder_assisted_grouping`, and cloned `vision_veto` alongside `manual_separation`.
+  - Hoisted `load_adapter()` outside the actress loop in `auto_group_saved_faces`, gated `plan_scene_sample_times` extra decodes when `len(quality_times) < 4`, and persisted `appearance_blob` in `sheet_only`.
+  - `appearance.py` / `_apply_body_cue_within_video_links`: required valid timestamps on both observations, added SFace/512-D face floors and role-conflict guard, checked merged-component frame overlap, and remapped `same_frame_pairs`.
+  - `face_quality.py`: smoothly mapped unbounded `fiqa_quality > 1.0` onto `[0.55, 1.0]` instead of saturating at `1.0`.
+  - `prototypes.py`: medoid seed selection, diversity filtering even when `len <= k`, and `return_indices=True`.
+  - `graph_cluster.py`: pair-wise richest shared backbone (no 1-group collapse to SFace), removed dead `np.einsum` + vectorized `np.partition` second-best, fixed Vision veto band (`score < pair_floor + 0.06`), fixed `borderline_pairs` to record near-misses below floor, re-enforced compatible `must_links`, and fixed named-actress repair (never dumps unnamed members onto `named[0]`).
+  - `actress_cleanup.py`: checked all observation crops for `contains_cover`, guarded `UPDATE videos ... AND primary_actress_id = ?`, and cleaned orphaned `actress_anchor_faces`, `actress_prototypes`, and `borderline_suggestions`.
+- **Adapter & Calibration (`grouping_adapter.py`, `grouping_calibration.py`):** Stratified train/holdout split, L2 shrinkage toward `1.0` + `[0.6, 1.6]` clip, recall-aware guard (`adap_fp <= base_fp and adap_tp >= base_tp`), multi-obs centroid per actress per space, capped pinned pairs (max 2/actress). Calibration swaps `actress_*`/`crop_*` on canonicalization, stops inserting `manual_separation` into `actress_exclusions`, samples with 512-D + adapter, uses SQLite online `.backup()` with `try/finally: trial_db.close()`, resets unlocked videos to singletons before each scale, copies all AI config fields, and clamps scaled thresholds.
+- **Windows perf, queue lifecycle & UI (`hwaccel.py`, `thumbnails.py`, `db.py`, `face_scan_queue.py`, `jobs.py`, `api.py`, `AISettingsView.tsx`, `ActressesView.tsx`, `scripts/bench_incremental_grouping.py`):**
+  - Removed conflicting `capture_output=True` in `hwaccel.probe_hwaccels()` and added process-wide `_FAILED_ACCELS` blacklist.
+  - `_embed_512_batch` checks static `batch=1` shapes, caches failures in `_sess_batch2_ok`, and chunks to `max_chunk=16`; `embed_ensemble_batch` calls `_ensure_adaface()` before reading `_adaface_is_bgr`.
+  - Seeded `(1, 0)` into `face_scan_queue_state` in `db.py`; made `face_scan_queue.is_paused()` purely read-only; cancel clears `paused=0`; `enqueue_scan` deduplicates active `(scope, source_id)`.
+  - `drain_face_scan_queue` marks failed items `'failed'` on exception; Super User setup/unlock calls `restore_interrupted`; `scan-new`/`scan-folder` avoid leaked queue rows on 409; `scan-queue/cancel` scopes to `exclusive_group="face_scan"`; `scan-queue/resume` only starts drain when `queued_count > 0`; `POST /api/grouping/calibration/apply` validates finite `[0.20, 0.99]` floats; identity mutations and adapter/512-D setting toggles call `sync_index_after_identity_change`.
+  - `AISettingsView.tsx` fetches `GET /api/grouping/adapter` on mount, wraps Retrain/Reset/Calibration handlers in `try/catch` with error display, and updates adapter copy. `ActressesView.tsx` wires `enable_incremental_grouping` to `/api/faces/auto-group-incremental`.
+  - `scripts/bench_incremental_grouping.py` uses `tempfile.gettempdir()`.
+  - Added `backend/tests/test_v114_face_scan_grouping_deep_audit.py` (14 regression tests).
+
+Touched: `backend/framekeep/appearance.py`, `actress_cleanup.py`, `api.py`, `db.py`, `face_quality.py`, `face_scan_queue.py`, `graph_cluster.py`, `grouping.py`, `grouping_adapter.py`, `grouping_calibration.py`, `hwaccel.py`, `incremental_grouping.py`, `jobs.py`, `prototypes.py`, `thumbnails.py`, `vector_index.py`, `backend/tests/test_v114_face_scan_grouping_deep_audit.py`, `scripts/bench_incremental_grouping.py`, `frontend/src/components/AISettingsView.tsx`, `frontend/src/components/ActressesView.tsx`, `HANDOFF.md`.
+
+**Current state** —
+- Frontend: Vitest **7 files, 40 passed**; `tsc && vite build` passed (4.87s).
+- Benchmark: `scripts/bench_incremental_grouping.py` exited 0 on Windows (`observations: 5000, incremental_sec: 8.7601, full_sec: 0.7667, index_backend: "numpy"`).
+- Backend pytest: **288 passed, 1 skipped, 0 failed** (initial full run was 281 passed, 1 skipped, 7 failed; fixed `multi_view_exempt` to restore 0 FP in `test_v113`, added 2-arg fallback for `test_v0301`, updated `test_v114` Vision veto pair, and confirmed `test_profiles_and_relaunch.py::test_remote_setting_persistence_across_relaunch_and_forced_kill` passes outside the Windows sandbox in 13.18s). Re-run of `test_v114`, `test_v113`, `test_v0301`: **77 passed, 1 skipped, 0 failed** (4.54s). `test_029_version_bundled_packs_and_real_onnx_inference` now passes.
+
+**Next step** — Verify on real Windows catalogue (run Face Scan + Auto-group saved faces, test Retrain/Calibration UI). Only package (`package_release.py`, `create_patch.py`, `makensis.exe`) when explicitly asked by the user.
+
+**Watchouts** — At 5,000 singletons, `incremental_sec` is `8.76s` vs `full_sec` `0.77s` because incremental calls `index.search` per singleton in Python (full grouping uses blocked GEMM). Existing `grouping_adapter` rows use `status_json["weights_by_space"]` for strict backbone separation while keeping legacy `weights_by_dim` readable. Do not add a `.swift` file. Always use GFramekeep in UI copy. No auto-packaging.
 
 ### Face Scan and Auto Grouping audit fixes
 

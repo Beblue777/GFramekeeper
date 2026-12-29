@@ -201,6 +201,7 @@ def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
     raw.execute("DELETE FROM schema_migrations WHERE version >= 11")
     video_cols = {str(r[1]) for r in raw.execute("PRAGMA table_info(videos)").fetchall()}
     if "playback_position_sec" in video_cols:
+        raw.execute("DROP INDEX IF EXISTS idx_videos_continue_watching")
         raw.execute("ALTER TABLE videos DROP COLUMN playback_position_sec")
     if "playback_updated_at" in video_cols:
         raw.execute("ALTER TABLE videos DROP COLUMN playback_updated_at")

@@ -155,6 +155,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [confirmRemovePackId, setConfirmRemovePackId] = useState<string | null>(null);
 
   const autoCheckedRef = useRef<string>('');
+  const sessionRef = useRef<string>(`${profile}:${epoch}`);
   const modelFolderDirtyRef = useRef<boolean>(false);
   const hydratedCompletionRef = useRef<Record<string, string>>({});
   const lastServerSnapshotRef = useRef<any | null>(null);
@@ -216,6 +217,12 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     applyServerSnapshot(res, preserveFolderDraft);
     setInitialized(true);
 
+    apiRequest<any>('/api/grouping/adapter', signal ? { signal } : undefined)
+      .then((adRes) => {
+        if (!signal?.aborted && adRes?.adapter) setAdapterStatus(adRes.adapter);
+      })
+      .catch(() => {});
+
     const sessionKey = `${profile}:${epoch}`;
     if (res.auto_check_due && autoCheckedRef.current !== sessionKey) {
       autoCheckedRef.current = sessionKey;
@@ -225,7 +232,18 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
   useEffect(() => {
     const ac = new AbortController();
+    sessionRef.current = `${profile}:${epoch}`;
     setInitialized(false);
+    // Clear profile-scoped state immediately so Super User data never leaks into Default.
+    setCalPairs([]);
+    setCalIndex(0);
+    setCalSweep(null);
+    setCalNotice('');
+    setCalBusy(false);
+    setAdapterStatus(null);
+    setPreview(null);
+    setNotice('');
+    setError('');
     modelFolderDirtyRef.current = false;
     hydrate(false, ac.signal).catch((err) => {
       if (err?.name === 'AbortError') return;
@@ -935,7 +953,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 checked={enableAdapter}
                 testId="ai-adapter-toggle"
                 title="Learn from corrections"
-                subtitle="Trains a small on-device adapter from Same, Different, Split, and calibration labels."
+                subtitle="Trains a small on-device adapter from Same, Different, Split, and pinned anchor labels."
                 onChange={(next) => {
                   setEnableAdapter(next);
                   saveSettings({ enable_grouping_adapter: next });
@@ -947,13 +965,23 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
               <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
                 <button type="button" className="btn" data-testid="ai-adapter-retrain" disabled={!initialized} onClick={async () => {
                   if (!initialized) return;
-                  const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
-                  setAdapterStatus(res.adapter);
+                  try {
+                    const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
+                    setAdapterStatus(res.adapter);
+                    setError('');
+                  } catch (err: any) {
+                    setError(err?.message || 'Could not retrain grouping adapter');
+                  }
                 }}>Retrain</button>
                 <button type="button" className="btn" data-testid="ai-adapter-reset" disabled={!initialized} onClick={async () => {
                   if (!initialized) return;
-                  const res = await apiRequest<any>('/api/grouping/adapter/reset', { method: 'POST' });
-                  setAdapterStatus(res.adapter);
+                  try {
+                    const res = await apiRequest<any>('/api/grouping/adapter/reset', { method: 'POST' });
+                    setAdapterStatus(res.adapter);
+                    setError('');
+                  } catch (err: any) {
+                    setError(err?.message || 'Could not reset grouping adapter');
+                  }
                 }}>Reset</button>
               </div>
               <ToggleRow
@@ -1045,14 +1073,24 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                     disabled={!initialized || calBusy}
                     onClick={async () => {
                       if (!initialized) return;
+                      const reqSession = sessionRef.current;
                       setCalBusy(true);
+                      setCalNotice('');
                       try {
                         const res = await apiRequest<any>('/api/grouping/calibration/pairs');
-                        setCalPairs(res.pairs || []);
+                        if (sessionRef.current !== reqSession) return;
+                        const loaded = res.pairs || [];
+                        setCalPairs(loaded);
                         setCalIndex(0);
                         setCalSweep(null);
+                        if (loaded.length === 0) {
+                          setCalNotice('No unlabeled face pairs available right now.');
+                        }
+                      } catch (err: any) {
+                        if (sessionRef.current !== reqSession) return;
+                        setCalNotice(err?.message || 'Could not load calibration pairs.');
                       } finally {
-                        setCalBusy(false);
+                        if (sessionRef.current === reqSession) setCalBusy(false);
                       }
                     }}
                   >
@@ -1065,12 +1103,18 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                     disabled={!initialized || calBusy}
                     onClick={async () => {
                       if (!initialized) return;
+                      const reqSession = sessionRef.current;
                       setCalBusy(true);
+                      setCalNotice('');
                       try {
                         const res = await apiRequest<any>('/api/grouping/calibration/sweep', { method: 'POST' });
+                        if (sessionRef.current !== reqSession) return;
                         setCalSweep(res);
+                      } catch (err: any) {
+                        if (sessionRef.current !== reqSession) return;
+                        setCalNotice(err?.message || 'Could not run threshold sweep.');
                       } finally {
-                        setCalBusy(false);
+                        if (sessionRef.current === reqSession) setCalBusy(false);
                       }
                     }}
                   >
@@ -1080,14 +1124,24 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                     type="button"
                     className="btn"
                     data-testid="ai-calibration-apply"
-                    disabled={!initialized || !calSweep?.recommended}
+                    disabled={!initialized || calBusy || !calSweep?.recommended}
                     onClick={async () => {
                       if (!initialized || !calSweep?.recommended) return;
-                      await apiRequest('/api/grouping/calibration/apply', {
-                        method: 'POST',
-                        body: JSON.stringify({ thresholds: calSweep.recommended.thresholds }),
-                      });
-                      setCalNotice('Recommended grouping thresholds applied.');
+                      const reqSession = sessionRef.current;
+                      setCalBusy(true);
+                      try {
+                        await apiRequest('/api/grouping/calibration/apply', {
+                          method: 'POST',
+                          body: JSON.stringify({ thresholds: calSweep.recommended.thresholds }),
+                        });
+                        if (sessionRef.current !== reqSession) return;
+                        setCalNotice('Recommended grouping thresholds applied.');
+                      } catch (err: any) {
+                        if (sessionRef.current !== reqSession) return;
+                        setCalNotice(err?.message || 'Could not apply thresholds.');
+                      } finally {
+                        if (sessionRef.current === reqSession) setCalBusy(false);
+                      }
                     }}
                   >
                     Apply recommended thresholds
@@ -1096,12 +1150,22 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                     type="button"
                     className="btn"
                     data-testid="ai-calibration-revert"
-                    disabled={!initialized}
+                    disabled={!initialized || calBusy}
                     onClick={async () => {
                       if (!initialized) return;
-                      await apiRequest('/api/grouping/calibration/revert', { method: 'POST' });
-                      setCalSweep(null);
-                      setCalNotice('Grouping thresholds reverted to defaults.');
+                      const reqSession = sessionRef.current;
+                      setCalBusy(true);
+                      try {
+                        await apiRequest('/api/grouping/calibration/revert', { method: 'POST' });
+                        if (sessionRef.current !== reqSession) return;
+                        setCalSweep(null);
+                        setCalNotice('Grouping thresholds reverted to defaults.');
+                      } catch (err: any) {
+                        if (sessionRef.current !== reqSession) return;
+                        setCalNotice(err?.message || 'Could not revert thresholds.');
+                      } finally {
+                        if (sessionRef.current === reqSession) setCalBusy(false);
+                      }
                     }}
                   >
                     Revert to defaults
@@ -1125,22 +1189,40 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                           type="button"
                           className="btn"
                           data-testid={`ai-calibration-${label}`}
+                          disabled={calBusy}
                           onClick={async () => {
+                            if (calBusy) return;
+                            const reqSession = sessionRef.current;
                             const pair = calPairs[calIndex];
-                            await apiRequest('/api/grouping/calibration/label', {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                video_a: pair.video_a,
-                                video_b: pair.video_b,
-                                actress_a: pair.actress_a,
-                                actress_b: pair.actress_b,
-                                score: pair.score,
-                                crop_a: pair.crop_a,
-                                crop_b: pair.crop_b,
-                                label,
-                              }),
-                            });
-                            setCalIndex((idx) => idx + 1);
+                            setCalBusy(true);
+                            try {
+                              await apiRequest('/api/grouping/calibration/label', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  video_a: pair.video_a,
+                                  video_b: pair.video_b,
+                                  actress_a: pair.actress_a,
+                                  actress_b: pair.actress_b,
+                                  score: pair.score,
+                                  crop_a: pair.crop_a,
+                                  crop_b: pair.crop_b,
+                                  label,
+                                }),
+                              });
+                              if (sessionRef.current !== reqSession) return;
+                              const nextIdx = calIndex + 1;
+                              setCalIndex(nextIdx);
+                              setCalNotice(
+                                nextIdx >= calPairs.length
+                                  ? 'All loaded pairs labeled. Click Run sweep to evaluate thresholds.'
+                                  : ''
+                              );
+                            } catch (err: any) {
+                              if (sessionRef.current !== reqSession) return;
+                              setCalNotice(err?.message || 'Could not save calibration label.');
+                            } finally {
+                              if (sessionRef.current === reqSession) setCalBusy(false);
+                            }
                           }}
                         >
                           {label === 'same' ? 'Same' : label === 'different' ? 'Different' : 'Skip'}

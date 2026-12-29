@@ -618,7 +618,7 @@ struct CompanionVideosView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(LiquidGlassAmbientBackground())
-                .refreshable { await loadVideos() }
+                .refreshable { await loadVideos(forceSync: true) }
             } else {
                 GeometryReader { geo in
                     ScrollView {
@@ -653,7 +653,7 @@ struct CompanionVideosView: View {
                                             CompanionVideoGridCard(
                                                 video: v,
                                                 sizeMode: effectiveSize,
-                                                onMutated: { scheduleReload() },
+                                                onMutated: { scheduleReload(forceSync: true) },
                                                 onOpenSheetOrStill: { vid in
                                                     if vid.has_sheet {
                                                         selectedSheetVideo = vid
@@ -680,7 +680,7 @@ struct CompanionVideosView: View {
                         }
                     }
                     .background(LiquidGlassAmbientBackground())
-                    .refreshable { await loadVideos() }
+                    .refreshable { await loadVideos(forceSync: true) }
                 }
             }
         }
@@ -833,12 +833,12 @@ struct CompanionVideosView: View {
         }
     }
 
-    private func scheduleReload() {
+    private func scheduleReload(forceSync: Bool = false) {
         searchTask?.cancel()
-        searchTask = Task { await loadVideos() }
+        searchTask = Task { await loadVideos(forceSync: forceSync) }
     }
 
-    private func loadVideos() async {
+    private func loadVideos(forceSync: Bool = false) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         let f = appState.videoFilters
 
@@ -865,8 +865,7 @@ struct CompanionVideosView: View {
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
             )
-            // Quietly check for new PC changes in background (180B when up-to-date!)
-            Task {
+            if forceSync {
                 if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
                     appState.handleAPIError(authErr)
                     return
@@ -879,6 +878,27 @@ struct CompanionVideosView: View {
                     self.facets = appState.syncStore.facets
                     if !appState.syncStore.sources.isEmpty {
                         self.sources = appState.syncStore.sources
+                    }
+                }
+            } else {
+                // Quietly check for new PC changes in background at most every 15s during paging/filtering
+                let shouldSync = appState.syncStore.lastSyncedAt.map { Date().timeIntervalSince($0) >= 15 } ?? true
+                if shouldSync {
+                    Task {
+                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                            appState.handleAPIError(authErr)
+                            return
+                        }
+                        if appState.syncStore.isHydrated {
+                            let refreshed = appState.syncStore.queryVideos(filters: appState.videoFilters, page: page, pageSize: pageSize)
+                            self.videos = refreshed.items
+                            self.total = refreshed.total
+                            self.totalPages = refreshed.totalPages
+                            self.facets = appState.syncStore.facets
+                            if !appState.syncStore.sources.isEmpty {
+                                self.sources = appState.syncStore.sources
+                            }
+                        }
                     }
                 }
             }
@@ -1002,7 +1022,7 @@ struct CompanionVideosView: View {
 
     @ViewBuilder
     private func videoListRow(_ v: VideoDTO) -> some View {
-        NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: { scheduleReload() })) {
+        NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: { scheduleReload(forceSync: true) })) {
             HStack(spacing: 10) {
                 ZStack {
                     GFramekeepTheme.cinemaWell
@@ -1074,7 +1094,7 @@ struct CompanionVideosView: View {
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
             )
-            await loadVideos()
+            await loadVideos(forceSync: true)
         } catch {
             appState.handleAPIError(error)
         }
@@ -1089,7 +1109,7 @@ struct CompanionVideosView: View {
                 path: endpoint, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
             statusBanner = notice
-            await loadVideos()
+            await loadVideos(forceSync: true)
         } catch {
             appState.handleAPIError(error)
         }
@@ -1997,6 +2017,9 @@ struct CompanionVideoDetailView: View {
                 path: "/api/files/delete-video", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
             evictVideoMediaCache()
+            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                appState.handleAPIError(authErr)
+            }
             onMutated()
             dismiss()
         } catch {
@@ -2014,6 +2037,8 @@ struct CompanionActressesView: View {
     @State private var sources: [SourceFolderDTO] = []
     @State private var searchQuery = ""
     @State private var favoritesOnly = false
+    @State private var namedFilter: String = "all"
+    @State private var sortBy: String = "videos"
     @State private var page = 1
     @State private var pageSize = 48
     @State private var totalPages = 1
@@ -2091,6 +2116,27 @@ struct CompanionActressesView: View {
                     .onChange(of: pageSize) { _, _ in page = 1; Task { await load() } }
                 }
 
+                HStack(spacing: 8) {
+                    Picker("Group Filter", selection: $namedFilter) {
+                        Text("All groups").tag("all")
+                        Text("Named only").tag("named")
+                        Text("Unnamed only").tag("unnamed")
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: namedFilter) { _, _ in page = 1; Task { await load() } }
+
+                    Picker("Sort", selection: $sortBy) {
+                        Text("Most videos").tag("videos")
+                        Text("Name (A–Z)").tag("name")
+                        Text("Recently updated").tag("recent")
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: sortBy) { _, _ in page = 1; Task { await load() } }
+
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+
                 Picker("Layout", selection: $viewMode) {
                     Text("Small").tag("small")
                     Text("Medium").tag("medium")
@@ -2127,7 +2173,7 @@ struct CompanionActressesView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(LiquidGlassAmbientBackground())
-                .refreshable { await load() }
+                .refreshable { await load(forceSync: true) }
             } else {
                 GeometryReader { geo in
                     ScrollView {
@@ -2150,7 +2196,7 @@ struct CompanionActressesView: View {
                             .padding(.bottom, 22)
                     }
                     .background(LiquidGlassAmbientBackground())
-                    .refreshable { await load() }
+                    .refreshable { await load(forceSync: true) }
                 }
             }
         }
@@ -2194,6 +2240,8 @@ struct CompanionActressesView: View {
             let local = appState.syncStore.queryActresses(
                 q: searchQuery,
                 favoritesOnly: favoritesOnly,
+                namedFilter: namedFilter,
+                sortBy: sortBy,
                 page: page,
                 pageSize: pageSize,
                 hideMaleCostars: appState.hideMaleCostarGroups
@@ -2232,7 +2280,7 @@ struct CompanionActressesView: View {
     private func actressGridCard(_ a: ActressDTO, sizeMode: String, isSelectedForMerge: Bool) -> some View {
         let isSmall = (sizeMode == "small")
         VStack(alignment: .leading, spacing: 0) {
-            NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load() } })) {
+            NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load(forceSync: true) } })) {
                 ZStack {
                     AuthenticatedRemoteImage(
                         path: a.cover_asset_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
@@ -2270,7 +2318,7 @@ struct CompanionActressesView: View {
 
             VStack(alignment: .leading, spacing: isSmall ? 3 : 5) {
                 HStack(spacing: 4) {
-                    NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load() } })) {
+                    NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load(forceSync: true) } })) {
                         Text(a.display_name)
                             .font(isSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                             .foregroundStyle(GFramekeepTheme.primaryText)
@@ -2338,7 +2386,7 @@ struct CompanionActressesView: View {
     @ViewBuilder
     private func actressRow(_ a: ActressDTO, isSelectedForMerge: Bool) -> some View {
         HStack(spacing: 12) {
-            NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load() } })) {
+            NavigationLink(destination: CompanionActressDetailView(actressId: a.id, onMutated: { Task { await load(forceSync: true) } })) {
                 HStack(spacing: 12) {
                     AuthenticatedRemoteImage(
                         path: a.cover_asset_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
@@ -2392,7 +2440,7 @@ struct CompanionActressesView: View {
             let _: IgnoredJSONResponse = try await client.request(
                 path: "/api/actresses/\(a.id)", method: "PATCH", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
-            await load()
+            await load(forceSync: true)
         } catch {
             appState.handleAPIError(error)
         }
@@ -2405,7 +2453,7 @@ struct CompanionActressesView: View {
             let _: IgnoredJSONResponse = try await client.request(
                 path: "/api/actresses/\(id)", method: "PATCH", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
-            await load()
+            await load(forceSync: true)
         } catch {
             appState.handleAPIError(error)
         }
@@ -2432,13 +2480,13 @@ struct CompanionActressesView: View {
             )
             mergeSelectedIds.removeAll()
             notice = "Merged selected actresses."
-            await load()
+            await load(forceSync: true)
         } catch {
             appState.handleAPIError(error)
         }
     }
 
-    private func load() async {
+    private func load(forceSync: Bool = false) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
 
         // Fast path: 0ms local query from persistent delta-synced snapshot!
@@ -2446,6 +2494,8 @@ struct CompanionActressesView: View {
             let local = appState.syncStore.queryActresses(
                 q: searchQuery,
                 favoritesOnly: favoritesOnly,
+                namedFilter: namedFilter,
+                sortBy: sortBy,
                 page: page,
                 pageSize: pageSize,
                 hideMaleCostars: appState.hideMaleCostarGroups
@@ -2465,7 +2515,7 @@ struct CompanionActressesView: View {
                 epoch: appState.sessionEpoch,
                 maxPixelSize: 320
             )
-            Task {
+            if forceSync {
                 if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
                     appState.handleAPIError(authErr)
                     return
@@ -2474,6 +2524,8 @@ struct CompanionActressesView: View {
                     let refreshed = appState.syncStore.queryActresses(
                         q: searchQuery,
                         favoritesOnly: favoritesOnly,
+                        namedFilter: namedFilter,
+                        sortBy: sortBy,
                         page: page,
                         pageSize: pageSize,
                         hideMaleCostars: appState.hideMaleCostarGroups
@@ -2485,6 +2537,33 @@ struct CompanionActressesView: View {
                         self.sources = appState.syncStore.sources
                     }
                 }
+            } else {
+                let shouldSync = appState.syncStore.lastSyncedAt.map { Date().timeIntervalSince($0) >= 15 } ?? true
+                if shouldSync {
+                    Task {
+                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                            appState.handleAPIError(authErr)
+                            return
+                        }
+                        if appState.syncStore.isHydrated {
+                            let refreshed = appState.syncStore.queryActresses(
+                                q: searchQuery,
+                                favoritesOnly: favoritesOnly,
+                                namedFilter: namedFilter,
+                                sortBy: sortBy,
+                                page: page,
+                                pageSize: pageSize,
+                                hideMaleCostars: appState.hideMaleCostarGroups
+                            )
+                            self.actresses = refreshed.items
+                            self.totalPages = refreshed.totalPages
+                            self.total = refreshed.total
+                            if !appState.syncStore.sources.isEmpty {
+                                self.sources = appState.syncStore.sources
+                            }
+                        }
+                    }
+                }
             }
             return
         }
@@ -2494,7 +2573,9 @@ struct CompanionActressesView: View {
         var qItems = [
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "page_size", value: "\(pageSize)"),
-            URLQueryItem(name: "favorites_only", value: favoritesOnly ? "true" : "false")
+            URLQueryItem(name: "favorites_only", value: favoritesOnly ? "true" : "false"),
+            URLQueryItem(name: "named_filter", value: namedFilter),
+            URLQueryItem(name: "sort_by", value: sortBy)
         ]
         if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
             qItems.append(URLQueryItem(name: "q", value: searchQuery))

@@ -454,7 +454,20 @@ class ConfigStore:
                     raise ValueError(f"Unsupported clustering_mode: {clustering_mode}")
                 ai.clustering_mode = clustering_mode
             if grouping_thresholds_json is not None:
-                ai.grouping_thresholds_json = str(grouping_thresholds_json)
+                raw_th = str(grouping_thresholds_json).strip()
+                if raw_th:
+                    import math as _math
+                    parsed_th = json.loads(raw_th)
+                    if not isinstance(parsed_th, dict):
+                        raise ValueError("grouping_thresholds_json must be a JSON object")
+                    for tk, tv in parsed_th.items():
+                        try:
+                            fv = float(tv)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f"Threshold '{tk}' must be a finite number between 0.20 and 0.99") from exc
+                        if not _math.isfinite(fv) or not (0.20 <= fv <= 0.99):
+                            raise ValueError(f"Threshold '{tk}' must be a finite number between 0.20 and 0.99")
+                ai.grouping_thresholds_json = raw_th
             if enable_body_cues is not None:
                 ai.enable_body_cues = bool(enable_body_cues)
             if enable_grouping_adapter is not None:

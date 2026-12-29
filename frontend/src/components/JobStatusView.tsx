@@ -206,9 +206,52 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
       </div>
 
       <div data-testid="face-scan-queue-controls" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
-        <button data-testid="face-scan-queue-pause" onClick={async () => { const res = await apiRequest<any>('/api/faces/scan-queue/pause', { method: 'POST' }); setQueueNotice(res.paused ? 'Face Scan queue paused.' : 'Face Scan queue pause requested.'); onRefresh(); }}>Pause Face Scan queue</button>
-        <button data-testid="face-scan-queue-resume" onClick={async () => { await apiRequest('/api/faces/scan-queue/resume', { method: 'POST' }); setQueueNotice('Face Scan queue resumed.'); onRefresh(); }}>Resume Face Scan queue</button>
-        <button data-testid="face-scan-queue-cancel" onClick={async () => { await apiRequest('/api/faces/scan-queue/cancel', { method: 'POST' }); setQueueNotice('Face Scan queue cancelled.'); onRefresh(); }}>Cancel Face Scan queue</button>
+        {(() => {
+          const handleQueueAction = async (endpoint: string, fallbackNotice: string, resolveNotice?: (res: any) => string) => {
+            if (busy) return;
+            setBusy(true);
+            setError('');
+            setNotice('');
+            try {
+              const res = await apiRequest<any>(endpoint, { method: 'POST' });
+              setQueueNotice(resolveNotice ? resolveNotice(res) : fallbackNotice);
+              onRefresh();
+            } catch (err: any) {
+              setError(err?.message || 'Face Scan queue action failed');
+            } finally {
+              setBusy(false);
+            }
+          };
+          return (
+            <>
+              <button
+                data-testid="face-scan-queue-pause"
+                disabled={busy}
+                onClick={() => void handleQueueAction(
+                  '/api/faces/scan-queue/pause',
+                  'Face Scan queue pause requested.',
+                  (res) => (res?.paused ? 'Face Scan queue paused.' : 'Face Scan queue pause requested.'),
+                )}
+              >
+                Pause Face Scan queue
+              </button>
+              <button
+                data-testid="face-scan-queue-resume"
+                disabled={busy}
+                onClick={() => void handleQueueAction('/api/faces/scan-queue/resume', 'Face Scan queue resumed.')}
+              >
+                Resume Face Scan queue
+              </button>
+              <button
+                data-testid="face-scan-queue-cancel"
+                disabled={busy}
+                onClick={() => void handleQueueAction('/api/faces/scan-queue/cancel', 'Face Scan queue cancelled.')}
+              >
+                Cancel Face Scan queue
+              </button>
+            </>
+          );
+        })()}
         {queueNotice && <span data-testid="face-scan-queue-notice" className="badge">{queueNotice}</span>}
       </div>
 

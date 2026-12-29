@@ -69,6 +69,16 @@ final class KeychainStore: @unchecked Sendable {
         deleteItem(key: passcodeKey)
     }
 
+    /// Read-only lookup for the Super User cache encryption key (never generates a new key on read).
+    func loadSuperUserCacheKey() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = readItem(key: cacheKeyAccount), existing.count == 32 {
+            return existing
+        }
+        return nil
+    }
+
     func loadOrCreateSuperUserCacheKey() -> Data? {
         lock.lock()
         defer { lock.unlock() }

@@ -136,7 +136,7 @@ final class CompanionImageCache: @unchecked Sendable {
         guard let raw = try? Data(contentsOf: urls.data), !raw.isEmpty else { return nil }
         let etag = (try? String(contentsOf: urls.etag, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         if profile == .superuser {
-            guard let keyData = KeychainStore.shared.loadOrCreateSuperUserCacheKey() else { return nil }
+            guard let keyData = KeychainStore.shared.loadSuperUserCacheKey() else { return nil }
             let symKey = SymmetricKey(data: keyData)
             guard let box = try? AES.GCM.SealedBox(combined: raw),
                   let dec = try? AES.GCM.open(box, using: symKey) else {
@@ -185,6 +185,11 @@ final class CompanionImageCache: @unchecked Sendable {
     }
 
     private func touchFile(_ url: URL) {
+        if let rv = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+           let mtime = rv.contentModificationDate,
+           Date().timeIntervalSince(mtime) < 3600 {
+            return
+        }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
     }
 
@@ -250,10 +255,19 @@ final class CompanionImageCache: @unchecked Sendable {
         }
 
         let isImmutable = Self.isImmutableAssetPath(path)
-        let diskHit = readDiskBytes(serverKey: serverKey, profile: profile, path: path)
+        let diskHit: (bytes: Data, etag: String?)? = await withCheckedContinuation { cont in
+            ioQueue.async { [weak self] in
+                cont.resume(returning: self?.readDiskBytes(serverKey: serverKey, profile: profile, path: path))
+            }
+        }
 
         if let hit = diskHit, isImmutable {
-            if let img = Self.decodeImage(data: hit.bytes, maxPixelSize: maxPixelSize) {
+            let decoded: UIImage? = await withCheckedContinuation { cont in
+                ioQueue.async {
+                    cont.resume(returning: Self.decodeImage(data: hit.bytes, maxPixelSize: maxPixelSize))
+                }
+            }
+            if let img = decoded {
                 storeMemoryImage(img, key: mk, profile: profile)
                 return img
             }
@@ -282,14 +296,26 @@ final class CompanionImageCache: @unchecked Sendable {
                 self.writeDiskBytes(fresh, etag: resp.etag, serverKey: serverKey, profile: profile, path: path)
                 return fresh
             }
-            if let img = Self.decodeImage(data: data, maxPixelSize: maxPixelSize) {
+            let decoded: UIImage? = await withCheckedContinuation { cont in
+                ioQueue.async {
+                    cont.resume(returning: Self.decodeImage(data: data, maxPixelSize: maxPixelSize))
+                }
+            }
+            if let img = decoded {
                 storeMemoryImage(img, key: mk, profile: profile)
                 return img
             }
         } catch {
-            if let hit = diskHit, let img = Self.decodeImage(data: hit.bytes, maxPixelSize: maxPixelSize) {
-                storeMemoryImage(img, key: mk, profile: profile)
-                return img
+            if let hit = diskHit {
+                let decoded: UIImage? = await withCheckedContinuation { cont in
+                    ioQueue.async {
+                        cont.resume(returning: Self.decodeImage(data: hit.bytes, maxPixelSize: maxPixelSize))
+                    }
+                }
+                if let img = decoded {
+                    storeMemoryImage(img, key: mk, profile: profile)
+                    return img
+                }
             }
         }
         return nil
@@ -450,7 +476,7 @@ final class CompanionSyncStore: ObservableObject {
             guard let raw = try? Data(contentsOf: url), !raw.isEmpty else { return nil }
             let jsonData: Data
             if profile == .superuser {
-                guard let keyData = KeychainStore.shared.loadOrCreateSuperUserCacheKey() else { return nil }
+                guard let keyData = KeychainStore.shared.loadSuperUserCacheKey() else { return nil }
                 let symKey = SymmetricKey(data: keyData)
                 guard let box = try? AES.GCM.SealedBox(combined: raw),
                       let dec = try? AES.GCM.open(box, using: symKey) else { return nil }
@@ -633,6 +659,16 @@ final class CompanionSyncStore: ObservableObject {
                         didMutate = true
                     }
                     for a in chunk.actresses_upserted {
+                        if let prev = actressesById[a.id],
+                           let oldCover = prev.cover_asset_rel,
+                           !oldCover.isEmpty,
+                           oldCover != a.cover_asset_rel {
+                            CompanionImageCache.shared.evict(
+                                serverKey: serverKey,
+                                profile: profile,
+                                path: "/api/assets/\(profile.rawValue)/\(oldCover)"
+                            )
+                        }
                         actressesById[a.id] = a
                         didMutate = true
                     }
@@ -671,6 +707,7 @@ final class CompanionSyncStore: ObservableObject {
                 }
                 cursorType = "videos"
                 cursorId = 0
+                snapshotStartRev = 0
             } while pendingResync && !Task.isCancelled
 
             if didMutate {
@@ -854,10 +891,20 @@ final class CompanionSyncStore: ObservableObject {
         return (slice, total, totalPages)
     }
 
-    func queryActresses(q: String, favoritesOnly: Bool, page: Int, pageSize: Int, hideMaleCostars: Bool = false) -> (items: [ActressDTO], total: Int, totalPages: Int) {
+    func queryActresses(
+        q: String,
+        favoritesOnly: Bool,
+        namedFilter: String = "all",
+        sortBy: String = "videos",
+        page: Int,
+        pageSize: Int,
+        hideMaleCostars: Bool = false
+    ) -> (items: [ActressDTO], total: Int, totalPages: Int) {
         let qLower = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var filtered = actressesById.values.filter { a in
             if favoritesOnly && !a.is_favorite { return false }
+            if namedFilter == "named" && !a.is_named { return false }
+            if namedFilter == "unnamed" && a.is_named { return false }
             if hideMaleCostars && !a.is_named && !a.is_favorite && a.video_count == 0 {
                 if let fp = a.female_prob, fp <= 0.25 { return false }
             }
@@ -870,13 +917,30 @@ final class CompanionSyncStore: ObservableObject {
         }
         filtered.sort { a, b in
             if a.is_favorite != b.is_favorite { return a.is_favorite && !b.is_favorite }
-            if a.video_count != b.video_count { return a.video_count > b.video_count }
-            if a.is_named != b.is_named { return a.is_named && !b.is_named }
-            let na = a.name ?? ""
-            let nb = b.name ?? ""
-            let cmp = na.localizedCaseInsensitiveCompare(nb)
-            if cmp != .orderedSame { return cmp == .orderedAscending }
-            return a.id < b.id
+            switch sortBy {
+            case "name":
+                if a.is_named != b.is_named { return a.is_named && !b.is_named }
+                let na = a.name ?? ""
+                let nb = b.name ?? ""
+                let cmp = na.localizedCaseInsensitiveCompare(nb)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                if a.video_count != b.video_count { return a.video_count > b.video_count }
+                return a.id < b.id
+            case "recent":
+                let ua = a.updated_at ?? 0
+                let ub = b.updated_at ?? 0
+                if ua != ub { return ua > ub }
+                if a.video_count != b.video_count { return a.video_count > b.video_count }
+                return a.id < b.id
+            default:
+                if a.video_count != b.video_count { return a.video_count > b.video_count }
+                if a.is_named != b.is_named { return a.is_named && !b.is_named }
+                let na = a.name ?? ""
+                let nb = b.name ?? ""
+                let cmp = na.localizedCaseInsensitiveCompare(nb)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return a.id < b.id
+            }
         }
         let total = filtered.count
         let safeSize = max(1, pageSize)

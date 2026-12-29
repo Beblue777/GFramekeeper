@@ -389,6 +389,8 @@ class CompanionLANServer:
                 time.sleep(0.05)
 
             if not server.started:
+                server.should_exit = True
+                th.join(timeout=2.0)
                 self._last_error = self._last_error or f"Failed to start LAN HTTPS listener on {host}:{port}"
                 self._running = False
                 return self.status()

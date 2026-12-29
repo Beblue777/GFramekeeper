@@ -22,17 +22,24 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [error, setError] = useState('');
   const loadSeqRef = useRef(0);
 
-  const load = async () => {
+  const load = async (signal?: AbortSignal) => {
     const seq = ++loadSeqRef.current;
-    const res = await apiRequest<{ groups: DuplicateGroup[]; exact_count: number; reencode_count: number }>('/api/duplicates');
-    if (seq !== loadSeqRef.current) return;
-    setError('');
-    setGroups(res.groups || []);
-    setCounts({ exact: res.exact_count || 0, reencode: res.reencode_count || 0 });
+    try {
+      const res = await apiRequest<{ groups: DuplicateGroup[]; exact_count: number; reencode_count: number }>('/api/duplicates', { signal });
+      if (seq !== loadSeqRef.current || signal?.aborted) return;
+      setError('');
+      setGroups(res.groups || []);
+      setCounts({ exact: res.exact_count || 0, reencode: res.reencode_count || 0 });
+    } catch (err: any) {
+      if (seq !== loadSeqRef.current || signal?.aborted || err?.name === 'AbortError') return;
+      setError(err?.message || 'Could not load duplicate groups');
+    }
   };
 
   useEffect(() => {
-    load().catch((err) => setError(err?.message || 'Could not load duplicate groups'));
+    const ac = new AbortController();
+    void load(ac.signal);
+    return () => ac.abort();
   }, [profile, epoch, refreshToken]);
 
   const handleScanDuplicates = async () => {

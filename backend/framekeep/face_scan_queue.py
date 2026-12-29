@@ -13,13 +13,41 @@ def enqueue_scan(
     source_id: Optional[int] = None,
     priority: int = 0,
 ) -> dict[str, Any]:
+    # Deduplicate when an identical (scope, source_id) entry is already queued, running, or paused.
+    if source_id is None:
+        existing = conn.execute(
+            """
+            SELECT * FROM face_scan_queue
+            WHERE scope = ? AND source_id IS NULL AND status IN ('queued', 'running', 'paused')
+            ORDER BY id ASC LIMIT 1
+            """,
+            (scope,),
+        ).fetchone()
+    else:
+        existing = conn.execute(
+            """
+            SELECT * FROM face_scan_queue
+            WHERE scope = ? AND source_id = ? AND status IN ('queued', 'running', 'paused')
+            ORDER BY id ASC LIMIT 1
+            """,
+            (scope, int(source_id)),
+        ).fetchone()
+    if existing is not None:
+        if str(existing["status"]) in ("queued", "paused") and int(priority) > int(existing["priority"] or 0):
+            conn.execute(
+                "UPDATE face_scan_queue SET priority = ?, updated_at = ? WHERE id = ?",
+                (int(priority), time.time(), int(existing["id"])),
+            )
+            existing = conn.execute("SELECT * FROM face_scan_queue WHERE id = ?", (int(existing["id"]),)).fetchone()
+        return dict(existing)
     now = time.time()
+    initial_status = "paused" if is_paused(conn) else "queued"
     cur = conn.execute(
         """
         INSERT INTO face_scan_queue (scope, source_id, priority, status, created_at, updated_at)
-        VALUES (?, ?, ?, 'queued', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (scope, source_id, int(priority), now, now),
+        (scope, source_id, int(priority), initial_status, now, now),
     )
     row = conn.execute("SELECT * FROM face_scan_queue WHERE id = ?", (int(cur.lastrowid),)).fetchone()
     return dict(row)
@@ -40,8 +68,8 @@ def _ensure_state(conn: Any) -> None:
 
 
 def is_paused(conn: Any) -> bool:
+    """Purely read-only pause check safe on `PRAGMA query_only = ON` connections."""
     try:
-        _ensure_state(conn)
         row = conn.execute("SELECT paused FROM face_scan_queue_state WHERE id = 1").fetchone()
         return bool(row and int(row["paused"] or 0))
     except Exception:
@@ -69,6 +97,7 @@ def set_queue_control(conn: Any, action: str) -> dict[str, Any]:
             (now,),
         )
     elif action == "cancel":
+        conn.execute("UPDATE face_scan_queue_state SET paused = 0 WHERE id = 1")
         conn.execute(
             "UPDATE face_scan_queue SET status = 'cancelled', updated_at = ? WHERE status IN ('queued', 'paused', 'running')",
             (now,),
@@ -124,19 +153,34 @@ def claim_next(conn: Any) -> Optional[dict[str, Any]]:
 
 
 def finish_item(conn: Any, item_id: int, status: str = "completed") -> None:
+    # Never overwrite an explicit 'cancelled' status set by queue cancel.
     conn.execute(
-        "UPDATE face_scan_queue SET status = ?, updated_at = ? WHERE id = ?",
+        "UPDATE face_scan_queue SET status = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'",
         (status, time.time(), item_id),
+    )
+    # Keep only the latest 50 terminal queue rows so face_scan_queue stays bounded.
+    conn.execute(
+        """
+        DELETE FROM face_scan_queue
+        WHERE status IN ('completed', 'failed', 'cancelled')
+          AND id NOT IN (
+              SELECT id FROM face_scan_queue
+              WHERE status IN ('completed', 'failed', 'cancelled')
+              ORDER BY id DESC
+              LIMIT 50
+          )
+        """
     )
 
 
 def restore_interrupted(conn: Any) -> int:
-    """Worker restart: running items become queued again so the queue survives."""
+    """Worker restart: running items become queued (or paused if queue is paused)."""
     if not _table_exists(conn, "face_scan_queue"):
         return 0
+    target_status = "paused" if is_paused(conn) else "queued"
     cur = conn.execute(
-        "UPDATE face_scan_queue SET status = 'queued', updated_at = ? WHERE status = 'running'",
-        (time.time(),),
+        "UPDATE face_scan_queue SET status = ?, updated_at = ? WHERE status = 'running'",
+        (target_status, time.time()),
     )
     return int(cur.rowcount or 0)
 

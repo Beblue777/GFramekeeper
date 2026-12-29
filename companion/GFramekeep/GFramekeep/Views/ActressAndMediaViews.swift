@@ -217,7 +217,8 @@ struct CompanionAuthenticatedImageViewerSheet: View {
                 sessionToken: tok,
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch,
-                maxPixelSize: nil
+                maxPixelSize: nil,
+                cacheVersion: cacheVersion
             ) {
                 self.uiImage = img
             } else {
@@ -445,7 +446,8 @@ struct CompanionActressDetailView: View {
                                                 GFramekeepTheme.cinemaWell
                                                 AuthenticatedRemoteImage(
                                                     path: v.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                                    contentMode: .fit
+                                                    contentMode: .fit,
+                                                    cacheVersion: v.updated_at
                                                 )
                                             }
                                             .frame(width: 96, height: 56)
@@ -528,13 +530,15 @@ struct CompanionActressDetailView: View {
         .fullScreenCover(item: $selectedSheetVideo) { vid in
             CompanionAuthenticatedImageViewerSheet(
                 title: "\(vid.title) — Sheet",
-                imagePath: "/api/videos/\(vid.id)/sheet-image"
+                imagePath: "/api/videos/\(vid.id)/sheet-image",
+                cacheVersion: vid.updated_at
             )
         }
         .fullScreenCover(item: $selectedStillVideo) { vid in
             CompanionAuthenticatedImageViewerSheet(
                 title: "\(vid.title) — Still",
-                imagePath: "/api/videos/\(vid.id)/still-image"
+                imagePath: "/api/videos/\(vid.id)/still-image",
+                cacheVersion: vid.updated_at
             )
         }
         .alert("Rename Actress", isPresented: $showRenameAlert) {

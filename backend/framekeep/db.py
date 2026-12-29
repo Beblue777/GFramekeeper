@@ -662,6 +662,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
                 paused INTEGER NOT NULL DEFAULT 0
             )
             """,
+            "INSERT OR IGNORE INTO face_scan_queue_state (id, paused) VALUES (1, 0)",
         ],
     ),
     (
@@ -770,6 +771,15 @@ class ProfileDatabase:
         self._closed = False
         self._conn = _connect_sqlite(db_path, encrypted=encrypted, db_key_hex=db_key_hex)
         self.schema_version = run_migrations(self._conn)
+        try:
+            self._conn.execute("INSERT OR IGNORE INTO face_scan_queue_state (id, paused) VALUES (1, 0)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_videos_continue_watching ON videos(playback_updated_at DESC, id DESC) "
+                "WHERE probe_status = 'ok' AND is_missing = 0 AND playback_position_sec >= 5"
+            )
+            self._conn.commit()
+        except Exception:
+            pass
         self._ensure_sync_epoch()
         self.reconcile_interrupted_jobs()
         self.compact_sync_changelog()

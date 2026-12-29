@@ -173,8 +173,14 @@ def build_face_montage_bgr(
         x0, y0 = positions[idx]
         ch, cw = c.shape[:2]
         interp = cv2.INTER_AREA if max(ch, cw) > tile_size else cv2.INTER_CUBIC
-        tile = cv2.resize(c, (tile_size, tile_size), interpolation=interp)
-        canvas[y0:y0 + tile_size, x0:x0 + tile_size] = tile
+        # Aspect-preserving letterbox fit so portrait/wide face crops are never squashed.
+        scale = float(tile_size) / float(max(1, max(ch, cw)))
+        nw = max(1, min(tile_size, int(round(cw * scale))))
+        nh = max(1, min(tile_size, int(round(ch * scale))))
+        resized = cv2.resize(c, (nw, nh), interpolation=interp)
+        ox = x0 + (tile_size - nw) // 2
+        oy = y0 + (tile_size - nh) // 2
+        canvas[oy:oy + nh, ox:ox + nw] = resized
     return canvas
 
 
@@ -327,7 +333,7 @@ def _evenly_spaced_frames(frames: list[np.ndarray], count: int) -> list[np.ndarr
 
 
 def _parse_vlm_json(text: str) -> dict[str, Any]:
-    """Parse JSON returned by local VLMs, tolerating markdown ```json fences and surrounding prose."""
+    """Parse JSON returned by local VLMs using balanced raw_decode, tolerating fences and trailing braces."""
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -339,12 +345,19 @@ def _parse_vlm_json(text: str) -> dict[str, Any]:
             return parsed
     except json.JSONDecodeError:
         pass
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end > start:
-        parsed = json.loads(cleaned[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+    dec = json.JSONDecoder()
+    pos = 0
+    while True:
+        start = cleaned.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, _end = dec.raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
     raise ValueError(f"Vision model did not return valid JSON object: {cleaned[:200]}")
 
 
@@ -1089,11 +1102,16 @@ class MultiModelVisionReviewer:
             s3_indices: list[int] = []
             for idx in s2_indices:
                 if aborted:
-                    break
+                    # Escalated pair could not be verified by Stage 2 -> record uncertainty so low-confidence
+                    # Stage-1 "match" (0.75) is never promoted as a verified match!
+                    verdicts_list[idx].append(("uncertain", 0.0))
+                    continue
                 v1, _ = verdicts_list[idx][0]
                 v2, c2, ok2 = _run_stage(1, idx)
                 if ok2:
                     verdicts_list[idx].append((v2, c2))
+                else:
+                    verdicts_list[idx].append(("uncertain", 0.0))
                 if (
                     ok2
                     and (
@@ -1106,11 +1124,14 @@ class MultiModelVisionReviewer:
             # Stage 3 across disagreements / remaining uncertainty
             for idx in s3_indices:
                 if aborted:
-                    break
+                    verdicts_list[idx].append(("uncertain", 0.0))
+                    continue
                 v3, c3, ok3 = _run_stage(2, idx)
                 if ok3:
                     verdicts_list[idx].append((v3, c3))
                     ran_s3[idx] = True
+                else:
+                    verdicts_list[idx].append(("uncertain", 0.0))
         finally:
             unload_fn = getattr(self.backend, "unload", None)
             if callable(unload_fn):
@@ -1243,16 +1264,23 @@ class LocalAIAnalyzer:
             "component_models": readiness["component_models"],
         }
 
-    def _run_active_model_on_frames(self, frames: list[np.ndarray]) -> tuple[list[dict[str, Any]], list[str], int]:
+    def _run_active_model_on_frames(
+        self,
+        frames: list[np.ndarray],
+        *,
+        readiness: Optional[dict[str, Any]] = None,
+        clip_readiness: Optional[dict[str, Any]] = None,
+    ) -> tuple[list[dict[str, Any]], list[str], int]:
         """Run the exact active local model. NEVER silently substitutes another model!"""
         ai = self.config_store.config.ai
         model_id = ai.selected_tagger
         review_mode = ai.review_mode
-        readiness = self.registry.check_active_readiness(
-            model_id=model_id,
-            review_mode=review_mode,
-            vision_runtime_available=self.vision_reviewer.is_runtime_available(),
-        )
+        if readiness is None:
+            readiness = self.registry.check_active_readiness(
+                model_id=model_id,
+                review_mode=review_mode,
+                vision_runtime_available=self.vision_reviewer.is_runtime_available(),
+            )
         if not readiness["ready"]:
             raise RuntimeError(
                 f"Active model '{readiness['model_name']}' is not ready ({'; '.join(readiness['reasons'])}). "
@@ -1303,7 +1331,7 @@ class LocalAIAnalyzer:
 
             # Optional transparent pairing with bundled CLIP ViT-B/32 for scene/attire/production tags
             if model_id in ("stashtag-adult-onnx", "adult-content-vit") and bool(getattr(ai, "combine_adult_with_clip", True)):
-                clip_check = self.registry.check_active_readiness(model_id="clip-vit-b32")
+                clip_check = clip_readiness if clip_readiness is not None else self.registry.check_active_readiness(model_id="clip-vit-b32")
                 if clip_check.get("ready"):
                     cfiles = clip_check["files"]
                     vis_path = cfiles["clip-vit-b32-visual.onnx"]["path"]
@@ -1330,6 +1358,8 @@ class LocalAIAnalyzer:
         video_id: int,
         *,
         is_reanalyze: bool = False,
+        readiness: Optional[dict[str, Any]] = None,
+        clip_readiness: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Analyze or re-analyze a single video using the active model at click time.
 
@@ -1337,11 +1367,12 @@ class LocalAIAnalyzer:
         - Auto-applies detected keywords cleanly.
         """
         ai = self.config_store.config.ai
-        readiness = self.registry.check_active_readiness(
-            model_id=ai.selected_tagger,
-            review_mode=ai.review_mode,
-            vision_runtime_available=self.vision_reviewer.is_runtime_available(),
-        )
+        if readiness is None:
+            readiness = self.registry.check_active_readiness(
+                model_id=ai.selected_tagger,
+                review_mode=ai.review_mode,
+                vision_runtime_available=self.vision_reviewer.is_runtime_available(),
+            )
         if not readiness["ready"]:
             raise RuntimeError(
                 f"Active model '{readiness['model_name']}' is not ready: {'; '.join(readiness['reasons'])}"
@@ -1364,7 +1395,11 @@ class LocalAIAnalyzer:
         frames = _sample_video_frames(vp, float(video.get("duration") or 120.0), count=sample_count)
         if not frames:
             raise RuntimeError(f"Could not decode any video frames from {vp}")
-        visual_tags, models_used, vision_calls = self._run_active_model_on_frames(frames)
+        visual_tags, models_used, vision_calls = self._run_active_model_on_frames(
+            frames,
+            readiness=readiness,
+            clip_readiness=clip_readiness,
+        )
         meta_tags = [
             {**item, "model_used": "metadata"}
             for item in extract_metadata_tags(video["path"], video.get("source_root") or "")
@@ -1518,27 +1553,51 @@ class LocalAIAnalyzer:
             "errors": [],
         }
         models_seen: list[str] = []
+        cached_readiness = self.registry.check_active_readiness(
+            model_id=ai.selected_tagger,
+            review_mode=ai.review_mode,
+            vision_runtime_available=self.vision_reviewer.is_runtime_available(),
+        )
+        cached_clip_readiness = (
+            self.registry.check_active_readiness(model_id="clip-vit-b32")
+            if ai.selected_tagger in ("stashtag-adult-onnx", "adult-content-vit") and bool(getattr(ai, "combine_adult_with_clip", True))
+            else None
+        )
+        used_vlm = ai.selected_tagger == "multi-model-vision"
 
-        for idx, vid in enumerate(ids):
-            if cancel_check and cancel_check():
-                break
-            try:
-                res = self.analyze_video(db, vid, is_reanalyze=include_previously_analyzed)
-                summary["analyzed"] += 1
-                summary["vision_calls"] += res["vision_calls"]
-                for m in res["models_used"]:
-                    if m not in models_seen:
-                        models_seen.append(m)
-                summary["models_used"] = list(models_seen)
-            except Exception as exc:
-                summary["failed"] += 1
-                summary["errors"].append({"video_id": vid, "error": str(exc)})
-            if progress_cb:
-                progress_cb(
-                    f"Analyzed {idx + 1}/{len(ids)} videos with {preview['model_name']}",
-                    (idx + 1) / float(max(1, len(ids))),
-                    summary,
-                )
+        try:
+            for idx, vid in enumerate(ids):
+                if cancel_check and cancel_check():
+                    break
+                try:
+                    res = self.analyze_video(
+                        db,
+                        vid,
+                        is_reanalyze=include_previously_analyzed,
+                        readiness=cached_readiness,
+                        clip_readiness=cached_clip_readiness,
+                    )
+                    summary["analyzed"] += 1
+                    summary["vision_calls"] += res["vision_calls"]
+                    for m in res["models_used"]:
+                        if m not in models_seen:
+                            models_seen.append(m)
+                    summary["models_used"] = list(models_seen)
+                except Exception as exc:
+                    summary["failed"] += 1
+                    summary["errors"].append({"video_id": vid, "error": str(exc)})
+                if progress_cb:
+                    progress_cb(
+                        f"Analyzed {idx + 1}/{len(ids)} videos with {preview['model_name']}",
+                        (idx + 1) / float(max(1, len(ids))),
+                        summary,
+                    )
+        finally:
+            if used_vlm and hasattr(self.vision_reviewer, "backend") and hasattr(self.vision_reviewer.backend, "unload"):
+                try:
+                    self.vision_reviewer.backend.unload()
+                except Exception:
+                    pass
         return summary
 
     def bulk_apply_pending_tags(

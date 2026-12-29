@@ -190,7 +190,7 @@ fn verify_ipc_secret(port: u16, ipc_secret: &str) -> bool {
         String::new()
     };
     let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Connection: close\r\n\r\n"
+        "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Connection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
@@ -210,7 +210,7 @@ fn probe_existing_framekeep_version(port: u16) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let req = format!(
-        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
@@ -232,15 +232,19 @@ fn send_shutdown_request(port: u16, ipc_secret: &str) {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let auth_hdr = if !ipc_secret.is_empty() {
             format!("X-Framekeep-IPC-Token: {ipc_secret}\r\n")
         } else {
             String::new()
         };
         let req = format!(
-            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/system/shutdown HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         );
         let _ = stream.write_all(req.as_bytes());
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut drain = [0u8; 256];
+        let _ = stream.read(&mut drain);
     }
 }
 
@@ -313,6 +317,7 @@ fn spawn_python_worker(
     reuse_existing: bool,
     ipc_secret: &str,
     job_object: Option<&ChildJobObject>,
+    append_log: bool,
 ) -> Option<Child> {
     if reuse_existing || std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() == Some("1") {
         return None;
@@ -341,7 +346,14 @@ fn spawn_python_worker(
     }
 
     if let Some(log_path) = worker_log_path() {
-        if let Ok(out_file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if append_log {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        if let Ok(out_file) = opts.open(&log_path) {
             if let Ok(err_file) = out_file.try_clone() {
                 cmd.stdout(Stdio::from(out_file)).stderr(Stdio::from(err_file));
             }
@@ -373,7 +385,9 @@ fn spawn_python_worker(
 }
 
 fn stop_python_worker(state: &WorkerState) {
-    state.shutting_down.store(true, Ordering::SeqCst);
+    if state.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
     // Do NOT kill an existing external/primary worker when closing a secondary window!
     if state.reuse_existing {
         return;
@@ -408,13 +422,17 @@ fn stop_python_worker(state: &WorkerState) {
 }
 
 #[tauri::command]
-fn open_local_video(path: String) -> Result<(), String> {
-    open_local_video_os(&path)
+async fn open_local_video(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_local_video_os(&path))
+        .await
+        .map_err(|e| format!("Open video failed: {e}"))?
 }
 
 #[tauri::command]
-fn show_in_explorer(path: String) -> Result<(), String> {
-    show_in_explorer_os(&path)
+async fn show_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || show_in_explorer_os(&path))
+        .await
+        .map_err(|e| format!("Show in Explorer failed: {e}"))?
 }
 
 #[tauri::command]
@@ -441,6 +459,8 @@ async fn open_sheet_viewer_window(
             "window.dispatchEvent(new CustomEvent('fk-sheet-reload', {{ detail: {{ epoch: {epoch}, profile: '{safe_profile}' }} }}));"
         );
         let _ = existing.eval(&reload_js);
+        let _ = existing.unminimize();
+        let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -606,7 +626,7 @@ pub fn run() {
     } else {
         ChildJobObject::new_kill_on_close()
     };
-    let worker_child = spawn_python_worker(ipc_port, reuse_existing, &ipc_secret, job_object.as_ref());
+    let worker_child = spawn_python_worker(ipc_port, reuse_existing, &ipc_secret, job_object.as_ref(), false);
     if !reuse_existing && worker_child.is_some() {
         if let Some(ipc_path) = runtime_ipc_path() {
             write_runtime_ipc_to_path(&ipc_path, ipc_port, &ipc_secret);
@@ -621,13 +641,14 @@ pub fn run() {
         job_object,
     });
 
-    // Background supervisor: auto-restart worker with exponential backoff (max 5 retries)
+    // Background supervisor: auto-restart worker with exponential backoff (resets after 5m healthy uptime)
     if !reuse_existing && std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() != Some("1") {
         let ws = Arc::clone(&worker_state);
         std::thread::spawn(move || {
             let addr: SocketAddr = ([127, 0, 0, 1], ipc_port).into();
             let mut backoff_secs = 3u64;
             let mut restarts = 0u32;
+            let mut last_spawn = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(backoff_secs));
                 if ws.shutting_down.load(Ordering::SeqCst) {
@@ -639,7 +660,12 @@ pub fn run() {
                         if let Ok(Some(_)) = ch.try_wait() {
                             *guard = None;
                             needs_respawn = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err();
+                        } else if last_spawn.elapsed() > Duration::from_secs(300) && restarts > 0 {
+                            restarts = 0;
+                            backoff_secs = 3;
                         }
+                    } else {
+                        needs_respawn = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err();
                     }
                 }
                 if needs_respawn {
@@ -648,11 +674,13 @@ pub fn run() {
                     }
                     restarts += 1;
                     backoff_secs = (backoff_secs * 2).min(24);
+                    last_spawn = Instant::now();
                     if let Some(new_child) = spawn_python_worker(
                         ipc_port,
                         false,
                         &ws.ipc_secret,
                         ws.job_object.as_ref(),
+                        true,
                     ) {
                         if let Ok(mut guard) = ws.child.lock() {
                             if !ws.shutting_down.load(Ordering::SeqCst) {

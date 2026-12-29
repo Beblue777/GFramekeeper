@@ -17,17 +17,24 @@ export const CompanionView: React.FC = () => {
   const [bonjourName, setBonjourName] = useState('GFramekeep PC');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
   const timersRef = useRef<number[]>([]);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       for (const id of timersRef.current) window.clearTimeout(id);
       timersRef.current = [];
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
-  const load = async () => {
+  const load = async (isCancelled?: () => boolean) => {
     const res = await apiRequest<any>('/api/companion/settings', { skipEpochHeaders: true });
+    if (isCancelled?.()) return;
     setRemote(res.remote);
     setDevices(res.devices || []);
     setUsername(res.remote.username || '');
@@ -36,14 +43,18 @@ export const CompanionView: React.FC = () => {
     setBonjourName(res.remote.bonjour_name || 'GFramekeep PC');
     try {
       const fw = await apiRequest<any>('/api/companion/firewall', { skipEpochHeaders: true });
-      setFirewall(fw);
+      if (!isCancelled?.()) setFirewall(fw);
     } catch {
-      setFirewall(null);
+      if (!isCancelled?.()) setFirewall(null);
     }
   };
 
   useEffect(() => {
-    load().catch((e) => setError(e?.message || 'Could not load companion settings'));
+    let cancelled = false;
+    load(() => cancelled).catch((e) => {
+      if (!cancelled) setError(e?.message || 'Could not load companion settings');
+    });
+    return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
@@ -131,6 +142,8 @@ export const CompanionView: React.FC = () => {
   };
 
   const handleStartPairing = async () => {
+    if (pairingBusy) return;
+    setPairingBusy(true);
     setError('');
     try {
       const res = await apiRequest<any>('/api/companion/pair/start', {
@@ -138,9 +151,14 @@ export const CompanionView: React.FC = () => {
         skipEpochHeaders: true,
       });
       setPairing(res.pairing);
-      await load();
+      // Refresh remote/devices without clobbering unsaved draft form fields
+      const st = await apiRequest<any>('/api/companion/settings', { skipEpochHeaders: true });
+      setRemote(st.remote);
+      setDevices(st.devices || []);
     } catch (err: any) {
       setError(err?.message || 'Could not start pairing');
+    } finally {
+      setPairingBusy(false);
     }
   };
 
@@ -212,7 +230,22 @@ export const CompanionView: React.FC = () => {
           </label>
           <label>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>HTTPS Port</div>
-            <input type="number" value={port} onChange={(e) => setPort(Number(e.target.value))} style={{ width: '100%' }} />
+            <input
+              type="number"
+              min={1024}
+              max={65535}
+              value={port || ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  setPort(0);
+                  return;
+                }
+                const parsed = Number(raw);
+                if (Number.isFinite(parsed)) setPort(parsed);
+              }}
+              style={{ width: '100%' }}
+            />
           </label>
           <label>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>Bonjour Name</div>
@@ -355,7 +388,7 @@ export const CompanionView: React.FC = () => {
       <div className="panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
           <h3>Pair iPhone / iPad</h3>
-          <button className="btn-primary" onClick={handleStartPairing}>
+          <button className="btn-primary" disabled={pairingBusy} onClick={handleStartPairing}>
             <QrCode size={14} /> Pair another device
           </button>
         </div>
@@ -392,8 +425,11 @@ export const CompanionView: React.FC = () => {
                       }
                       await navigator.clipboard.writeText(pairing.pairing_link);
                       setCopiedLink(true);
-                      const tid = window.setTimeout(() => setCopiedLink(false), 2000);
-                      timersRef.current.push(tid);
+                      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                      copyTimerRef.current = window.setTimeout(() => {
+                        copyTimerRef.current = null;
+                        setCopiedLink(false);
+                      }, 2000);
                     } catch (err: any) {
                       setError(err?.message || 'Could not copy pairing link. Select and copy it manually.');
                     }

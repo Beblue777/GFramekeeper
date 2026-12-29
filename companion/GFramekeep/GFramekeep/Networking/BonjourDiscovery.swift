@@ -151,7 +151,10 @@ final class BonjourDiscovery: ObservableObject {
     }
 
     private func rebuildPublishedList() {
-        discovered = Array(resolvedByServiceKey.values).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let next = Array(resolvedByServiceKey.values).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if discovered != next {
+            discovered = next
+        }
     }
 
     nonisolated private func resolveEndpoint(

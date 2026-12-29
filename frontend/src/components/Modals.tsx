@@ -314,6 +314,7 @@ export const DeleteConfirmModal: React.FC<{
   const handleConfirm = async () => {
     setBusy(true);
     setError('');
+    let deletedCount = 0;
     try {
       if (target.kind === 'video') {
         const ids = (target.videoIds && target.videoIds.length > 0)
@@ -329,6 +330,7 @@ export const DeleteConfirmModal: React.FC<{
               confirmed: confirmed || !needsCheck,
             }),
           });
+          deletedCount += 1;
         }
       } else {
         await apiRequest('/api/files/delete-folder', {
@@ -341,11 +343,17 @@ export const DeleteConfirmModal: React.FC<{
             confirmed,
           }),
         });
+        deletedCount += 1;
       }
       onDeleted();
       onClose();
     } catch (err: any) {
-      setError(err?.message || 'Delete failed');
+      if (deletedCount > 0) onDeleted();
+      setError(
+        deletedCount > 0
+          ? `Deleted ${deletedCount} item(s) before an error occurred: ${err?.message || 'Delete failed'}`
+          : (err?.message || 'Delete failed'),
+      );
     } finally {
       setBusy(false);
     }
@@ -420,9 +428,11 @@ export const DeleteConfirmModal: React.FC<{
 
 export const SaveCollectionModal: React.FC<{
   filters: CatalogueFilterState;
+  folderName?: string;
+  actressName?: string;
   onClose: () => void;
   onSaved: (name: string) => void;
-}> = ({ filters, onClose, onSaved }) => {
+}> = ({ filters, folderName, actressName, onClose, onSaved }) => {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -441,14 +451,16 @@ export const SaveCollectionModal: React.FC<{
 
   const activeSummary: string[] = [];
   if (filters.q.trim()) activeSummary.push(`Search: "${filters.q.trim()}"`);
-  if (filters.source_id !== null) activeSummary.push(`Folder #${filters.source_id}`);
+  if (filters.source_id !== null) activeSummary.push(`Folder: ${folderName || `#${filters.source_id}`}`);
   if (filters.keyword) activeSummary.push(`Keyword: ${filters.keyword}`);
   if (filters.ext) activeSummary.push(`Format: ${filters.ext.toUpperCase()}`);
   if (filters.resolution) activeSummary.push(`Resolution: ${filters.resolution.toUpperCase()}`);
   if (filters.uncredited) activeSummary.push('Uncredited only');
-  else if (filters.actress_id !== null) activeSummary.push(`Actress #${filters.actress_id}`);
+  else if (filters.actress_id !== null) activeSummary.push(`Actress: ${actressName || `#${filters.actress_id}`}`);
   if (filters.watched) activeSummary.push(filters.watched);
   if (filters.rating) activeSummary.push(`Rating: ${filters.rating}`);
+  if (filters.continue_watching) activeSummary.push('Continue Watching');
+  if (filters.group_by_actress) activeSummary.push('Grouped by actress');
   if (filters.duration_min || filters.duration_max) {
     activeSummary.push(`Duration: ${filters.duration_min || '0'}s–${filters.duration_max || '∞'}s`);
   }

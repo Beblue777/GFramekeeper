@@ -29,11 +29,39 @@ private final class ActiveProxyTransfer: @unchecked Sendable {
     private let lock = NSLock()
     var headersSent = false
     var closed = false
+    private var inFlightBytes: Int = 0
+    private var isTaskSuspended: Bool = false
+    private static let highWaterBytes: Int = 2 * 1024 * 1024
+    private static let lowWaterBytes: Int = 1 * 1024 * 1024
 
     init(conn: NWConnection, cid: ObjectIdentifier, method: String) {
         self.conn = conn
         self.cid = cid
         self.method = method
+    }
+
+    func noteChunkQueued(_ byteCount: Int) {
+        var toSuspend: URLSessionDataTask?
+        lock.lock()
+        inFlightBytes += byteCount
+        if !closed && !isTaskSuspended && inFlightBytes >= Self.highWaterBytes {
+            isTaskSuspended = true
+            toSuspend = _task
+        }
+        lock.unlock()
+        toSuspend?.suspend()
+    }
+
+    func noteChunkSent(_ byteCount: Int) {
+        var toResume: URLSessionDataTask?
+        lock.lock()
+        inFlightBytes = max(0, inFlightBytes - byteCount)
+        if !closed && isTaskSuspended && inFlightBytes <= Self.lowWaterBytes {
+            isTaskSuspended = false
+            toResume = _task
+        }
+        lock.unlock()
+        toResume?.resume()
     }
 
     var task: URLSessionDataTask? {
@@ -120,6 +148,7 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
         stateLock.unlock()
         self.listener = listener
 
+        try Task.checkCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 let once = OnceFlag()
@@ -151,6 +180,9 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
                     self?.handleConnection(conn)
                 }
                 listener.start(queue: queue)
+                if Task.isCancelled {
+                    listener.cancel()
+                }
             }
         } onCancel: {
             listener.cancel()
@@ -245,7 +277,9 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
         }
         let resolvedURL: URL?
         if let absURL = URL(string: rawTarget), absURL.scheme != nil {
-            resolvedURL = URL(string: absURL.path + (absURL.query.map { "?\($0)" } ?? ""), relativeTo: base)?.standardized.absoluteURL
+            let encodedPath = absURL.path(percentEncoded: true)
+            let encodedQuery = absURL.query(percentEncoded: true).map { "?\($0)" } ?? ""
+            resolvedURL = URL(string: encodedPath + encodedQuery, relativeTo: base)?.standardized.absoluteURL
         } else {
             resolvedURL = URL(string: rawTarget, relativeTo: base)?.standardized.absoluteURL
         }
@@ -363,13 +397,18 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
         guard let transfer, !transfer.isClosed, transfer.method != "HEAD", !data.isEmpty else {
             return
         }
+        let byteCount = data.count
+        transfer.noteChunkQueued(byteCount)
         queue.async {
             if !transfer.isClosed {
                 transfer.conn.send(content: data, isComplete: false, completion: .contentProcessed { err in
+                    transfer.noteChunkSent(byteCount)
                     if err != nil, transfer.markClosed() {
                         transfer.task?.cancel()
                     }
                 })
+            } else {
+                transfer.noteChunkSent(byteCount)
             }
         }
     }

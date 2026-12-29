@@ -71,7 +71,11 @@ def face_quality_score(obs: dict[str, Any]) -> float:
     )
     fiqa = obs.get("fiqa_quality")
     if fiqa is not None and float(fiqa) > 0.0:
-        return round(0.65 * max(0.0, min(1.0, float(fiqa))) + 0.35 * heuristic, 4)
+        fiqa_val = float(fiqa)
+        # Single smooth strictly-monotonic mapping for both unit-range and unbounded (~0.5–6.0) FIQA scores.
+        # Avoids any discontinuity cliff at fiqa == 1.0 while keeping real crops well-separated in (0, 1).
+        fiqa_n = fiqa_val / (fiqa_val + 2.0)
+        return round(0.65 * fiqa_n + 0.35 * heuristic, 4)
     return round(max(0.0, min(1.0, heuristic)), 4)
 
 

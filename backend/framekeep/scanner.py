@@ -312,7 +312,9 @@ def scan_sources(
                         f"Skipped overlapping file owned by another source (source_id={other['source_id']}): {fpath}"
                     )
                     continue
+            was_relinked = False
             if existing is None and norm_key in planned_relink:
+                was_relinked = True
                 old_key, existing = planned_relink[norm_key]
                 old_title = derive_readable_title(str(existing["filename"]))
                 derived_title = derive_readable_title(fpath.name)
@@ -353,23 +355,53 @@ def scan_sources(
 
             # Incremental fast path for unchanged videos:
             # - If previously marked missing, restore it.
-            # - ALWAYS check for newly added/changed sidecar images OUTSIDE db.tx()!
+            # - Check for newly added/changed sidecar images and missing metadata tags via read
+            #   FIRST so unchanged videos avoid unnecessary write transactions (db.tx()).
             if mode == "incremental" and same_sig and existing is not None:
                 vid = int(existing["id"])
                 found_sc = None
+                needs_write = was_relinked or int(existing["is_missing"]) == 1
+                need_thumb = False
                 if existing["probe_status"] == "ok":
                     found_sc = discover_sidecars_for_video(fpath, dir_index=_get_dir_index(fpath.parent))
-                need_thumb = False
-                with db.tx() as conn:
-                    if int(existing["is_missing"]) == 1:
-                        conn.execute("UPDATE videos SET is_missing = 0, updated_at = ? WHERE id = ?", (time.time(), vid))
-                        summary["restored_present"] += 1
-                    if existing["probe_status"] == "ok":
-                        sc = sync_video_sidecars(conn, vid, fpath, prefound=found_sc)
-                        summary["sidecars_added"] += sc["added"]
-                        summary["sidecars_updated"] += sc["updated"]
-                        _apply_metadata_tags(conn, vid, str(fpath), root_str)
-                        need_thumb = bool(generate_thumbs and not existing.get("thumbnail_rel"))
+                    need_thumb = bool(generate_thumbs and not existing.get("thumbnail_rel"))
+                    if not needs_write:
+                        inferred_meta = extract_metadata_tags(str(fpath), root_str)
+                        wanted_meta = {str(m["tag"]) for m in inferred_meta if m.get("tag")}
+                        new_sc_tuples = {
+                            (str(sc_info["path"]), int(sc_info.get("size_bytes") or 0), int(sc_info.get("mtime_ns") or 0), str(sc_info.get("kind") or ""))
+                            for sc_info in found_sc
+                        }
+                        with db.read() as conn:
+                            cur_sc_rows = conn.execute(
+                                "SELECT path, size_bytes, mtime_ns, kind FROM video_sidecars WHERE video_id = ?",
+                                (vid,),
+                            ).fetchall()
+                            cur_sc_tuples = {
+                                (str(r["path"]), int(r["size_bytes"] or 0), int(r["mtime_ns"] or 0), str(r["kind"] or ""))
+                                for r in cur_sc_rows
+                            }
+                            if cur_sc_tuples != new_sc_tuples:
+                                needs_write = True
+                            else:
+                                meta_rows = conn.execute(
+                                    "SELECT tag, source, status FROM video_tags WHERE video_id = ? AND (source = 'metadata' OR status = 'rejected')",
+                                    (vid,),
+                                ).fetchall()
+                                applied_meta = {str(r["tag"]) for r in meta_rows if r["source"] == "metadata" and r["status"] == "applied"}
+                                rejected_tags = {str(r["tag"]) for r in meta_rows if r["status"] == "rejected"}
+                                if applied_meta != (wanted_meta - rejected_tags):
+                                    needs_write = True
+                if needs_write:
+                    with db.tx() as conn:
+                        if int(existing["is_missing"]) == 1:
+                            conn.execute("UPDATE videos SET is_missing = 0, updated_at = ? WHERE id = ?", (time.time(), vid))
+                            summary["restored_present"] += 1
+                        if existing["probe_status"] == "ok":
+                            sc = sync_video_sidecars(conn, vid, fpath, prefound=found_sc)
+                            summary["sidecars_added"] += sc["added"]
+                            summary["sidecars_updated"] += sc["updated"]
+                            _apply_metadata_tags(conn, vid, str(fpath), root_str)
                 if need_thumb:
                     generate_thumbnails_for_video(
                         db=db,

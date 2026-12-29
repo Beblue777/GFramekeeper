@@ -53,7 +53,68 @@ describe('Videos tab catalogue UX', () => {
     window.history.pushState({}, '', '/');
   });
 
-  it('shows result count, multi-select bar, hover actions, and quick view', async () => {
+  function mockCatalogue() {
+    let watched = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname, searchParams } = new URL(String(input), 'http://localhost');
+      if (pathname === '/api/health') return jsonResp({ pc_session: { profile: 'default', epoch: 1 } });
+      if (pathname === '/api/videos/42' && init?.method === 'PATCH') {
+        watched = JSON.parse(String(init.body)).watched;
+        return jsonResp({ ok: true });
+      }
+      if (pathname === '/api/videos') {
+        const items = [
+          { ...sampleVideo, watched, has_sheet: false, sheet_preview_rel: null, sheet_path: null },
+          { ...sampleVideo, id: 43, title: 'Second clip' },
+          { ...sampleVideo, id: 44, title: 'Third clip' },
+        ].filter((v) => searchParams.get('watched') !== 'unwatched' || !v.watched);
+        return jsonResp({ profile: 'default', epoch: 1, page: 1, page_size: 48, total: items.length, total_pages: 1,
+          items, facets: { formats: [], keywords: [], actresses: [], pending_tag_count: 0 } });
+      }
+      return jsonResp({ sources: [], jobs: [], collections: [] });
+    });
+  }
+
+  it('uses the full preview when there is no sheet and keeps the chosen sort after filtering', async () => {
+    mockCatalogue();
+    render(<App />);
+    const card = await screen.findByTestId('video-card-42');
+    expect(card.querySelector('.video-card-still-btn')).toBeNull();
+    expect(card.querySelector('.video-card-media')).toHaveClass('is-single');
+    fireEvent.change(screen.getByLabelText('Sort by'), { target: { value: 'name' } });
+    fireEvent.click(screen.getByTestId('continue-watching-toggle'));
+    expect(screen.getByLabelText('Sort by')).toHaveValue('continue_watching');
+    fireEvent.click(screen.getByTestId('continue-watching-toggle'));
+    expect(screen.getByLabelText('Sort by')).toHaveValue('name');
+    fireEvent.click(screen.getByRole('button', { name: 'Unwatched' }));
+    const first = await screen.findByTestId('video-card-42');
+    fireEvent.click(screen.getByLabelText('Select Sample Clip'));
+    fireEvent.click(first.querySelector('button[aria-label="Mark watched"]')!);
+    await waitFor(() => expect(screen.getByTestId('filter-result-count')).toHaveTextContent('2 results'));
+    expect(screen.queryByTestId('video-card-42')).toBeNull();
+    expect(screen.queryByTestId('batch-action-bar')).toBeNull();
+    fireEvent.click(screen.getByText('Clear all'));
+    expect(screen.getByLabelText('Sort by')).toHaveValue('name');
+    expect(await screen.findByText('Sample Clip')).toBeInTheDocument();
+  });
+
+  it('keeps Ctrl+A local to the page and supports removing a range with Shift', async () => {
+    mockCatalogue();
+    render(<App />);
+    await screen.findByText('Third clip');
+    fireEvent.keyDown(screen.getByLabelText('Search videos'), { key: 'a', ctrlKey: true });
+    expect(screen.queryByTestId('batch-action-bar')).toBeNull();
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(screen.getByTestId('batch-action-bar')).toHaveTextContent('3 selected');
+    fireEvent.click(screen.getByLabelText('Select Sample Clip'));
+    fireEvent.click(screen.getByLabelText('Select Third clip'), { shiftKey: true });
+    expect(screen.queryByTestId('batch-action-bar')).toBeNull();
+    fireEvent.click(screen.getByLabelText('Select all on page'));
+    fireEvent.click(screen.getByLabelText('Clear selection'));
+    expect(screen.queryByTestId('batch-action-bar')).toBeNull();
+  });
+
+  it('shows result count, multi-select bar, card actions, and quick view', async () => {
     const bulkBodies: any[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
