@@ -4,6 +4,22 @@ Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Video Details Screenshot Sheet full resolution
+
+**Completed** — Video Details now shows the native Screenshot Sheet instead of the capped preview JPEG. Version pins stay 1.0.8 / companion build 1008. Schema stays 15. No installer, patch, or Xcode package was built.
+
+- Root cause: PC Video Details loaded `sheet_preview_rel` / `sheet-image?preview=1` (max 960×3200, JPEG quality 78) and cropped it into a 260px `object-fit: cover` card. On a 2× display that preview was upscaled. iOS Video Details requested `preview=1` and `AuthenticatedRemoteImage` then decoded with the default `maxPixelSize` 420, which shrinks a tall sheet’s longest side to 420px.
+- PC Video Details now paints the preview first, then swaps to `/api/videos/{id}/sheet-image` at native pixels. The card is a scrollable full-width sheet. Clicking it or **Viewer (Fit / 100%)** still opens the existing full-size viewer. Videos/Actresses grids keep the lightweight preview.
+- iOS Video Details loads `/api/videos/{id}/sheet-image` with `maxPixelSize: nil` and fit layout. Grid cards still use the preview path and 420px decode. No `.swift` file was added.
+
+Touched: `frontend/src/components/VideoDetailView.tsx`, `frontend/src/styles/theme.css`, `frontend/src/test/sheet-details.test.tsx`, `companion/GFramekeep/GFramekeep/Views/CatalogueViews.swift`, `backend/tests/test_ingestion_and_sheets.py`, `backend/tests/test_v112_sheet_details_resolution.py`, `HANDOFF.md`.
+
+**Current state** — New backend test in `test_v112_sheet_details_resolution.py` passed, along with the sheet ingestion checks. Frontend Vitest passed 39 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 216 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Live preview confirmed the Videos grid still loads the 960×607 preview, Video Details loads the 1952×1234 sheet at `devicePixelRatio` 2, and the Fit/100% viewer reports `1952×1234px`. iOS was not compiled on this VM.
+
+**Next step** — On Windows, open a long video’s Details page and confirm the sheet is sharp, scrollable, and opens in the Fit/100% viewer. Confirm Videos grid cards still load quickly from the preview. Compile the iOS companion and open Video Details on a Retina device. Package only if the user asks.
+
+**Watchouts** — Keep serving and requesting `preview=1` in list/grid views. Video Details must request `/sheet-image` with no preview flag. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### Face Scan exemplars, 512-D backbone, global graph, and calibration
 
 **Completed** — Added cleaner Face Scan exemplars, 512-D primary scoring, optional global graph clustering, and in-app threshold calibration. Version pins stay 1.0.8 / companion build 1008. Schema is 15. No installer, patch, or Xcode package was built.

@@ -1506,13 +1506,14 @@ struct CompanionVideoDetailView: View {
             if video.has_sheet {
                 Button { showSheetViewer = true } label: {
                     AuthenticatedRemoteImage(
-                        path: "/api/videos/\(video.id)/sheet-image?preview=1",
-                        contentMode: .fill,
+                        path: "/api/videos/\(video.id)/sheet-image",
+                        contentMode: .fit,
                         alignment: .top,
+                        maxPixelSize: nil,
                         cacheVersion: video.updated_at
                     )
-                    .frame(height: 168)
                     .frame(maxWidth: .infinity)
+                    .frame(maxHeight: 420)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 if let sp = video.sheet_path, isFolderSheet {

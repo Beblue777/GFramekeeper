@@ -11,6 +11,44 @@ import { RATING_OPTIONS, type ActressItem, type ProfileId, type RatingValue, typ
 import type { DeleteTarget } from './Modals';
 import { VideoPlayerModal } from './VideoPlayerModal';
 
+const DetailSheetImage: React.FC<{
+  video: VideoDetail;
+  profile: ProfileId;
+}> = ({ video, profile }) => {
+  const previewSrc = video.sheet_preview_rel
+    ? assetUrl(profile, video.sheet_preview_rel, video.updated_at)
+    : sheetImageUrl(video.id, true, false, video.updated_at);
+  const fullSrc = sheetImageUrl(video.id, false, false, video.updated_at);
+  const [fullReady, setFullReady] = useState(false);
+
+  useEffect(() => {
+    setFullReady(false);
+  }, [fullSrc, previewSrc]);
+
+  return (
+    <>
+      <img
+        src={previewSrc}
+        alt=""
+        aria-hidden="true"
+        className={`sheet-detail-preview${fullReady ? ' is-sheet-ready' : ''}`}
+        decoding="async"
+      />
+      <img
+        src={fullSrc}
+        alt="Screenshot sheet"
+        className={`sheet-detail-full${fullReady ? ' is-sheet-ready' : ''}`}
+        data-testid="detail-sheet-image"
+        data-sheet-resolution={fullReady ? 'full' : 'loading'}
+        decoding="async"
+        onLoad={(e) => {
+          if (e.currentTarget.naturalWidth > 0) setFullReady(true);
+        }}
+      />
+    </>
+  );
+};
+
 interface VideoDetailProps {
   videoId: number;
   profile: ProfileId;
@@ -432,17 +470,14 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                     <div style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>{sheetBasename}</div>
                   )}
                   <div
-                    className="detail-secondary-frame"
+                    className="detail-secondary-frame detail-sheet-frame"
                     onClick={() => video.has_sheet && handleOpenSheet()}
-                    style={{ cursor: video.has_sheet ? 'pointer' : 'default', height: 260 }}
+                    style={{ cursor: video.has_sheet ? 'pointer' : 'default' }}
                     data-testid="detail-sheet-card"
+                    title={video.has_sheet ? 'Open full-size Screenshot Sheet viewer' : undefined}
                   >
                     {video.has_sheet ? (
-                      <img
-                        src={video.sheet_preview_rel ? assetUrl(profile, video.sheet_preview_rel, video.updated_at) : sheetImageUrl(video.id, true, false, video.updated_at)}
-                        alt="Screenshot sheet preview"
-                        className="sheet-contain-top"
-                      />
+                      <DetailSheetImage video={video} profile={profile} />
                     ) : (
                       <div className="media-placeholder">No screenshot sheet yet</div>
                     )}

@@ -1609,6 +1609,39 @@ button.chip-dismiss {
   object-position: top center;
 }
 
+.detail-sheet-frame {
+  position: relative;
+  height: auto;
+  min-height: 220px;
+  max-height: min(72vh, 760px);
+  overflow: auto;
+  align-items: flex-start;
+}
+
+.detail-secondary-frame.detail-sheet-frame img,
+.detail-sheet-frame img.sheet-detail-preview,
+.detail-sheet-frame img.sheet-detail-full {
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  object-fit: contain;
+  object-position: top center;
+  image-rendering: auto;
+}
+
+.detail-sheet-frame img.sheet-detail-full:not(.is-sheet-ready) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: auto;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.detail-sheet-frame img.sheet-detail-preview.is-sheet-ready {
+  display: none;
+}
+
 /* Technical Spec Glass Metric Grid */
 .spec-grid {
   display: grid;
