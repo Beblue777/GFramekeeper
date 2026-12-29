@@ -120,6 +120,12 @@ class AISettingsConfig:
     enable_temporal_tracklets: bool = True
     enable_asnorm_graph_clustering: bool = True
     enable_folder_assisted_grouping: bool = True
+    enable_exemplar_quality_gate: bool = True
+    enable_scene_aware_sampling: bool = True
+    enable_costar_dense_sampling: bool = True
+    prefer_512d_backbone: bool = True
+    clustering_mode: str = "legacy_pairwise"  # global_graph | legacy_pairwise
+    grouping_thresholds_json: str = ""
 
 
 @dataclass
@@ -193,6 +199,16 @@ class AppConfig:
             enable_temporal_tracklets=bool(ai_raw.get("enable_temporal_tracklets", True)),
             enable_asnorm_graph_clustering=bool(ai_raw.get("enable_asnorm_graph_clustering", True)),
             enable_folder_assisted_grouping=bool(ai_raw.get("enable_folder_assisted_grouping", True)),
+            enable_exemplar_quality_gate=bool(ai_raw.get("enable_exemplar_quality_gate", True)),
+            enable_scene_aware_sampling=bool(ai_raw.get("enable_scene_aware_sampling", True)),
+            enable_costar_dense_sampling=bool(ai_raw.get("enable_costar_dense_sampling", True)),
+            prefer_512d_backbone=bool(ai_raw.get("prefer_512d_backbone", True)),
+            clustering_mode=(
+                str(ai_raw.get("clustering_mode", "legacy_pairwise") or "legacy_pairwise")
+                if str(ai_raw.get("clustering_mode", "legacy_pairwise") or "legacy_pairwise") in ("global_graph", "legacy_pairwise")
+                else "legacy_pairwise"
+            ),
+            grouping_thresholds_json=str(ai_raw.get("grouping_thresholds_json", "") or ""),
         )
 
         su_raw = data.get("superuser") or {}
@@ -333,6 +349,12 @@ class ConfigStore:
         enable_temporal_tracklets: Optional[bool] = None,
         enable_asnorm_graph_clustering: Optional[bool] = None,
         enable_folder_assisted_grouping: Optional[bool] = None,
+        enable_exemplar_quality_gate: Optional[bool] = None,
+        enable_scene_aware_sampling: Optional[bool] = None,
+        enable_costar_dense_sampling: Optional[bool] = None,
+        prefer_512d_backbone: Optional[bool] = None,
+        clustering_mode: Optional[str] = None,
+        grouping_thresholds_json: Optional[str] = None,
     ) -> AISettingsConfig:
         with self._lock:
             ai = self._config.ai
@@ -390,6 +412,20 @@ class ConfigStore:
                 ai.enable_asnorm_graph_clustering = bool(enable_asnorm_graph_clustering)
             if enable_folder_assisted_grouping is not None:
                 ai.enable_folder_assisted_grouping = bool(enable_folder_assisted_grouping)
+            if enable_exemplar_quality_gate is not None:
+                ai.enable_exemplar_quality_gate = bool(enable_exemplar_quality_gate)
+            if enable_scene_aware_sampling is not None:
+                ai.enable_scene_aware_sampling = bool(enable_scene_aware_sampling)
+            if enable_costar_dense_sampling is not None:
+                ai.enable_costar_dense_sampling = bool(enable_costar_dense_sampling)
+            if prefer_512d_backbone is not None:
+                ai.prefer_512d_backbone = bool(prefer_512d_backbone)
+            if clustering_mode is not None:
+                if clustering_mode not in ("global_graph", "legacy_pairwise"):
+                    raise ValueError(f"Unsupported clustering_mode: {clustering_mode}")
+                ai.clustering_mode = clustering_mode
+            if grouping_thresholds_json is not None:
+                ai.grouping_thresholds_json = str(grouping_thresholds_json)
             self.save()
             return ai
 

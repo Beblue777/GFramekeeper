@@ -3,7 +3,7 @@ import {
   AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Cpu, Download, Folder, FolderOpen,
   HardDrive, Info, Pause, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2,
 } from 'lucide-react';
-import { apiRequest, formatBytes, pickFolderNative } from '../api/client';
+import { apiRequest, assetUrl, formatBytes, pickFolderNative } from '../api/client';
 import { invalidateProfileCache } from '../api/cache';
 import type { DownloadStatus, FaceEnsembleStack, ModelPack, ProfileId, SourceFolder } from '../types';
 
@@ -122,6 +122,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [enableTemporalTracklets, setEnableTemporalTracklets] = useState(true);
   const [enableAsnormGraph, setEnableAsnormGraph] = useState(true);
   const [enableFolderAssisted, setEnableFolderAssisted] = useState(true);
+  const [clusteringMode, setClusteringMode] = useState<'legacy_pairwise' | 'global_graph'>('legacy_pairwise');
+  const [prefer512d, setPrefer512d] = useState(true);
+  const [calPairs, setCalPairs] = useState<any[]>([]);
+  const [calIndex, setCalIndex] = useState(0);
+  const [calSweep, setCalSweep] = useState<any>(null);
+  const [calBusy, setCalBusy] = useState(false);
+  const [calNotice, setCalNotice] = useState('');
   const [faceStack, setFaceStack] = useState<FaceEnsembleStack | null>(null);
   const [packs, setPacks] = useState<ModelPack[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadStatus>>({});
@@ -175,6 +182,8 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     setEnableTemporalTracklets(res.settings.enable_temporal_tracklets !== false);
     setEnableAsnormGraph(res.settings.enable_asnorm_graph_clustering !== false);
     setEnableFolderAssisted(res.settings.enable_folder_assisted_grouping !== false);
+    setClusteringMode(res.settings.clustering_mode === 'global_graph' ? 'global_graph' : 'legacy_pairwise');
+    setPrefer512d(res.settings.prefer_512d_backbone !== false);
     setFaceStack(res.face_ensemble_stack || null);
     setAutoCheckUpdates(res.settings.auto_check_model_updates !== false);
     setLastUpdateCheckAt(res.settings.last_model_update_check_at ?? null);
@@ -854,7 +863,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
             <div className="glass-well ai-grouping-note">
               <strong>How grouping works:</strong> Detect faces, keep the female lead, extract embeddings
-              ({faceStack ? faceStack.backbones.join(' + ') : 'ArcFace W600K + SFace'}), then cluster with AS-Norm
+              ({faceStack ? faceStack.backbones.join(' + ') : 'ArcFace W600K + SFace'}), then cluster with the selected grouping mode
               {useVisionForFaces ? ' and optional Multi-model Vision Review on borderline pairs.' : '.'}
             </div>
 
@@ -887,6 +896,169 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   saveSettings({ enable_folder_assisted_grouping: next });
                 }}
               />
+              <ToggleRow
+                checked={prefer512d}
+                testId="ai-prefer-512d-toggle"
+                title="512-D primary backbone"
+                subtitle="Uses ArcFace W600K, and AdaFace IR-101 when Ready, for merge scoring. SFace stays the fallback."
+                onChange={(next) => {
+                  setPrefer512d(next);
+                  saveSettings({ prefer_512d_backbone: next });
+                }}
+              />
+              <div className="ai-field-label">Clustering mode</div>
+              <div
+                className="ai-review-presets"
+                role="radiogroup"
+                aria-label="Clustering mode"
+                data-testid="ai-clustering-mode"
+              >
+                {([
+                  ['legacy_pairwise', 'Legacy pairwise', 'Current multi-pass grouping with folder and filename corroboration'],
+                  ['global_graph', 'Global graph', 'Mutual-kNN communities with must-link and cannot-link constraints'],
+                ] as const).map(([id, title, subtitle]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={clusteringMode === id}
+                    data-testid={`ai-clustering-${id}`}
+                    className={`glass-choice-card ai-review-preset ${clusteringMode === id ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      setClusteringMode(id);
+                      saveSettings({ clustering_mode: id });
+                    }}
+                  >
+                    <strong>{title}</strong>
+                    <span>{subtitle}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="ai-review-block" data-testid="ai-calibration-panel">
+                <div className="ai-field-label">Threshold calibration</div>
+                <p className="ai-muted">Label face pairs as Same, Different, or Skip. GFramekeep then sweeps thresholds on a copy of the catalogue and prefers zero false merges.</p>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="ai-calibration-load"
+                    disabled={!initialized || calBusy}
+                    onClick={async () => {
+                      if (!initialized) return;
+                      setCalBusy(true);
+                      try {
+                        const res = await apiRequest<any>('/api/grouping/calibration/pairs');
+                        setCalPairs(res.pairs || []);
+                        setCalIndex(0);
+                        setCalSweep(null);
+                      } finally {
+                        setCalBusy(false);
+                      }
+                    }}
+                  >
+                    Load pairs
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="ai-calibration-sweep"
+                    disabled={!initialized || calBusy}
+                    onClick={async () => {
+                      if (!initialized) return;
+                      setCalBusy(true);
+                      try {
+                        const res = await apiRequest<any>('/api/grouping/calibration/sweep', { method: 'POST' });
+                        setCalSweep(res);
+                      } finally {
+                        setCalBusy(false);
+                      }
+                    }}
+                  >
+                    Run sweep
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="ai-calibration-apply"
+                    disabled={!initialized || !calSweep?.recommended}
+                    onClick={async () => {
+                      if (!initialized || !calSweep?.recommended) return;
+                      await apiRequest('/api/grouping/calibration/apply', {
+                        method: 'POST',
+                        body: JSON.stringify({ thresholds: calSweep.recommended.thresholds }),
+                      });
+                      setCalNotice('Recommended grouping thresholds applied.');
+                    }}
+                  >
+                    Apply recommended thresholds
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="ai-calibration-revert"
+                    disabled={!initialized}
+                    onClick={async () => {
+                      if (!initialized) return;
+                      await apiRequest('/api/grouping/calibration/revert', { method: 'POST' });
+                      setCalSweep(null);
+                      setCalNotice('Grouping thresholds reverted to defaults.');
+                    }}
+                  >
+                    Revert to defaults
+                  </button>
+                </div>
+                {calPairs[calIndex] && (
+                  <div data-testid="ai-calibration-pair" style={{ marginTop: 12 }}>
+                    <div>Similarity {calPairs[calIndex].score} · {calPairs[calIndex].filename_a} vs {calPairs[calIndex].filename_b}</div>
+                    <div style={{ display: 'flex', gap: 12, marginTop: 8 }}>
+                      {calPairs[calIndex].crop_a && (
+                        <img data-testid="ai-calibration-crop-a" src={assetUrl(profile, calPairs[calIndex].crop_a)} alt={calPairs[calIndex].filename_a} style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 8 }} />
+                      )}
+                      {calPairs[calIndex].crop_b && (
+                        <img data-testid="ai-calibration-crop-b" src={assetUrl(profile, calPairs[calIndex].crop_b)} alt={calPairs[calIndex].filename_b} style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 8 }} />
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                      {(['same', 'different', 'skip'] as const).map((label) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className="btn"
+                          data-testid={`ai-calibration-${label}`}
+                          onClick={async () => {
+                            const pair = calPairs[calIndex];
+                            await apiRequest('/api/grouping/calibration/label', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                video_a: pair.video_a,
+                                video_b: pair.video_b,
+                                actress_a: pair.actress_a,
+                                actress_b: pair.actress_b,
+                                score: pair.score,
+                                crop_a: pair.crop_a,
+                                crop_b: pair.crop_b,
+                                label,
+                              }),
+                            });
+                            setCalIndex((idx) => idx + 1);
+                          }}
+                        >
+                          {label === 'same' ? 'Same' : label === 'different' ? 'Different' : 'Skip'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {calNotice && (
+                  <div data-testid="ai-calibration-notice" style={{ marginTop: 8 }}>{calNotice}</div>
+                )}
+                {calSweep?.recommended && (
+                  <div data-testid="ai-calibration-metrics" style={{ marginTop: 12 }}>
+                    Precision {calSweep.recommended.precision} · Recall {calSweep.recommended.recall} · F1 {calSweep.recommended.f1}
+                    {' · '}False merges {calSweep.recommended.false_merges} · Missed pairs {calSweep.recommended.missed_pairs}
+                  </div>
+                )}
+              </div>
               <ToggleRow
                 checked={useVisionForFaces}
                 testId="ai-face-review-checkbox"
