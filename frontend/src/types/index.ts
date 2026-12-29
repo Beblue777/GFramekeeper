@@ -95,6 +95,9 @@ export interface VideoItem {
   tags: VideoTag[];
   added_at: number;
   updated_at: number;
+  centroid_sim?: number | null;
+  is_outlier?: boolean;
+  centroid_crop_rel?: string | null;
 }
 
 export interface ThumbnailCandidate {
@@ -164,6 +167,28 @@ export interface AnchorFace {
   crop_asset_rel: string | null;
   pose_hint: string | null;
   created_at: number;
+}
+
+export interface MergeProvenance {
+  winner_id: number;
+  absorbed_id: number;
+  rule: string;
+  score: number;
+  max_sim: number;
+  anchor_sim: number;
+  consensus_sim: number;
+  created_at: number;
+}
+
+export interface SplitClusterPreview {
+  video_ids: number[];
+  video_count: number;
+  intra_similarity: number;
+  sample_crops: string[];
+  contains_locked: boolean;
+  contains_cover: boolean;
+  keep_primary: boolean;
+  label: string;
 }
 
 export interface SuggestedMerge {

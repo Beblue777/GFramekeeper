@@ -119,6 +119,7 @@ class AISettingsConfig:
     enable_rotated_face_detection: bool = True
     enable_temporal_tracklets: bool = True
     enable_asnorm_graph_clustering: bool = True
+    enable_folder_assisted_grouping: bool = True
 
 
 @dataclass
@@ -191,6 +192,7 @@ class AppConfig:
             enable_rotated_face_detection=bool(ai_raw.get("enable_rotated_face_detection", True)),
             enable_temporal_tracklets=bool(ai_raw.get("enable_temporal_tracklets", True)),
             enable_asnorm_graph_clustering=bool(ai_raw.get("enable_asnorm_graph_clustering", True)),
+            enable_folder_assisted_grouping=bool(ai_raw.get("enable_folder_assisted_grouping", True)),
         )
 
         su_raw = data.get("superuser") or {}
@@ -330,6 +332,7 @@ class ConfigStore:
         enable_rotated_face_detection: Optional[bool] = None,
         enable_temporal_tracklets: Optional[bool] = None,
         enable_asnorm_graph_clustering: Optional[bool] = None,
+        enable_folder_assisted_grouping: Optional[bool] = None,
     ) -> AISettingsConfig:
         with self._lock:
             ai = self._config.ai
@@ -385,6 +388,8 @@ class ConfigStore:
                 ai.enable_temporal_tracklets = bool(enable_temporal_tracklets)
             if enable_asnorm_graph_clustering is not None:
                 ai.enable_asnorm_graph_clustering = bool(enable_asnorm_graph_clustering)
+            if enable_folder_assisted_grouping is not None:
+                ai.enable_folder_assisted_grouping = bool(enable_folder_assisted_grouping)
             self.save()
             return ai
 

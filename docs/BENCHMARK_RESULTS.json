@@ -1,17 +1,17 @@
 {
-  "measured_at": "2026-12-28 12:53:31",
+  "measured_at": "2026-12-29 02:18:27",
   "benchmark_400_labeled_multi_pose": {
     "total_true_pairs": 1800,
-    "baseline_single_anchor_recovered": 813,
+    "baseline_single_anchor_recovered": 798,
     "baseline_false_pairs": 0,
     "v0153_recovered": 1800,
     "v0153_false_pairs": 0
   },
   "benchmark_160_videos_sheet_lift": {
     "total_true_pairs": 240,
-    "without_sheets_recovered": 144,
+    "without_sheets_recovered": 129,
     "without_sheets_false_pairs": 0,
-    "with_sheets_0153_recovered": 240,
+    "with_sheets_0153_recovered": 225,
     "with_sheets_0153_false_pairs": 0
   },
   "benchmark_15024_groups_scale": {
@@ -19,7 +19,7 @@
     "planted_pairs": 4000,
     "recovered_pairs": 4000,
     "false_pairs": 0,
-    "elapsed_seconds": 10.055,
-    "peak_traced_mb": 101.25
+    "elapsed_seconds": 12.14,
+    "peak_traced_mb": 105.13
   }
 }

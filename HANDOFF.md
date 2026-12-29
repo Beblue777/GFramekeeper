@@ -1,8 +1,25 @@
 # GFramekeep handoff
 
-Updated 29 December 2026, 01:10 UTC+7. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### Stricter Auto Grouping, Vision veto, and lumped-actress cleanup
+
+**Completed** — Tightened Face Scan grouping so distinct actresses are less likely to be lumped together, and added cleanup tools for already-contaminated actress cards. Version pins stay 1.0.8 / companion build 1008. Schema is 14. No installer, patch, or Xcode package was built.
+
+- Folder/filename corroboration now requires unboosted visual agreement (folder/pattern max ≥ 0.55 / anchor ≥ 0.50, sequence max ≥ 0.52). Folder homogeneity is stricter, and AI Settings → Face & Grouping has a **Folder-assisted grouping** toggle for studio/series libraries.
+- 512-D contradiction vetoes fire on lookalike disagreements. Multi-view merges use consensus instead of a single best frame. Anti-chaining, AS-Norm rescue, within-video tracks, and clean-crop gating are stricter. Groups with no clean crops stay unmerged.
+- Vision Review can veto borderline accepted geometric/folder merges and persist `vision_veto` exclusions.
+- Actress detail adds **Split actress** preview/confirm, per-video centroid similarity with outlier badges, **Not this person**, and merge provenance. Schema 14 stores `grouping_merge_events`.
+
+Touched: `backend/framekeep/grouping.py`, `backend/framekeep/actress_cleanup.py`, `backend/framekeep/db.py`, `backend/framekeep/config.py`, `backend/framekeep/api.py`, `backend/framekeep/__init__.py`, grouping tests, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/AISettingsView.tsx`, `frontend/src/types/index.ts`, frontend tests, `README.md`, `HANDOFF.md`.
+
+**Current state** — New backend tests in `test_v110_grouping_precision_and_split.py` passed. Frontend Vitest passed 37 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 206 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Live preview confirmed Split actress, outlier badges, Not this person, and the folder-assisted toggle.
+
+**Next step** — On Windows with the real catalogue, turn off Folder-assisted grouping if folders are by studio, rerun Auto-group saved faces, then use Split actress / Not this person on any remaining lumped cards. Package only if the user asks.
+
+**Watchouts** — Existing schema-13 databases migrate to 14 on open. Folder-assisted grouping defaults ON so one-folder-per-actress libraries keep the old helper, but the visual floors are higher. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
 
 ### GFramekeep 1.0.8 release
 

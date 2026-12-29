@@ -68,25 +68,32 @@ from .thumbnails import (
 
 # ---- Tuned 0.23.0 Precision-First SFace + ArcFace thresholds & constituent anti-chaining ----
 DEDUP_SHOT_COSINE = 0.96          # Repeated copies of the same shot count as one view
-WITHIN_VIDEO_MATCH_COS = 0.46     # Link multi-angle observations inside one video without cross-costar drift
-SHEET_ANCHOR_MIN_COS = 0.46       # Sheet face must match an in-video group at least this well
+WITHIN_VIDEO_MATCH_COS = 0.52     # Link multi-angle observations inside one video without cross-costar drift
+SHEET_ANCHOR_MIN_COS = 0.50       # Sheet face must match an in-video group at least this well
 SHEET_ANCHOR_LEAD_MARGIN = 0.08   # Lead over competing in-video group before cross-video promotion
+TRACKLET_ATTACH_MIN_COS = 0.42    # Temporal tracklets must agree with the track centroid
+WITHIN_VIDEO_CONSOLIDATE_MIN = 0.54
+WITHIN_VIDEO_CONSOLIDATE_CENT = 0.50
+STEP_A_KEEP_COS = 0.48            # Saved-track decontamination keep floor
 
 CANDIDATE_FLOOR_COS = 0.42        # Shortlist retrieval floor
 STRONG_SINGLE_MERGE_COS = 0.62    # Unambiguous verified single-pair SFace agreement (0 FP on Olivetti & 15k)
 MULTI_POSE_MIN_BEST = 0.53        # Multi-pose agreement: best view cosine
-MULTI_POSE_MIN_SECOND = 0.48      # Multi-pose agreement: distinct disjoint second pose cosine
+MULTI_POSE_MIN_SECOND = 0.50      # Multi-pose agreement: distinct disjoint second pose cosine
+CONSENSUS_MULTI_VIEW_MIN = 0.50   # Second-best / median consensus when both groups have >=2 views
 SHEET_THUMB_BOOST_BONUS = 0.02    # Modest boost only when strong verified thumbnail/sheet evidence agrees
 RIVAL_LEAD_MARGIN = 0.08          # Required lead over best non-compatible rival
 BORDERLINE_VISION_LOW = 0.44      # Band where optional Vision Review can adjudicate
 BORDERLINE_VISION_HIGH = 0.56
 CHAIN_FLOOR_COS = 0.45            # Minimum pairwise compatibility across merged clusters (prevents weak A-B-C)
 CHAIN_MEAN_COS = 0.50             # Minimum mean cross-cluster support for >2-member merges
-CHAIN_ORIG_ANCHOR_HARD_MIN = 0.36 # Hard minimum similarity between any two constituent original anchors
-CHAIN_ORIG_ANCHOR_P10 = 0.42      # 10th-percentile constituent anchor similarity floor
-CHAIN_ORIG_ANCHOR_MEAN = 0.49     # Mean constituent anchor similarity floor across clusters
-CHAIN_CLUSTER_ANCHOR_MIN = 0.49   # Cluster centroid-to-centroid minimum
-OUTLIER_VIEW_ANCHOR_MIN = 0.38    # Trim outlier frames when rebuilding merged group exemplars
+CHAIN_ORIG_ANCHOR_HARD_MIN = 0.45 # Hard minimum similarity between any two constituent original anchors
+CHAIN_ORIG_ANCHOR_P10 = 0.48      # 10th-percentile constituent anchor similarity floor
+CHAIN_ORIG_ANCHOR_MEAN = 0.52     # Mean constituent anchor similarity floor across clusters
+CHAIN_CLUSTER_ANCHOR_MIN = 0.52   # Cluster centroid-to-centroid minimum
+OUTLIER_VIEW_ANCHOR_MIN = 0.46    # Trim outlier frames when rebuilding merged group exemplars
+GRAPH_SINGLETON_DENSITY_MIN = 0.34  # Cross-edge density when merging a singleton into a cluster
+VIDEO_CENTROID_OUTLIER_COS = 0.48  # Actress-detail outlier flag vs actress centroid
 MAX_EXEMPLARS_PER_GROUP = 16      # Diverse views retained across combined video frames + screenshot sheet
 
 # 0.25.0 Centroid-MNN, Gallery-Centroid, and Corroborated Filename/Sequence thresholds
@@ -98,25 +105,26 @@ CENTROID_MNN_LEAD_MIN = 0.035
 CENTROID_MNN_ANCHOR_LEAD_MIN = 0.055
 GALLERY_CENTROID_ANCHOR_MIN = 0.58
 
-SEQ_EXACT_MAX_MIN = 0.40
-SEQ_EXACT_ANCHOR_MIN = 0.36
-SEQ_SIMILAR_MAX_MIN = 0.44
-SEQ_SIMILAR_ANCHOR_MIN = 0.40
-NAME_MATCH_MAX_MIN = 0.42
-NAME_MATCH_ANCHOR_MIN = 0.38
+SEQ_EXACT_MAX_MIN = 0.52
+SEQ_EXACT_ANCHOR_MIN = 0.48
+SEQ_SIMILAR_MAX_MIN = 0.54
+SEQ_SIMILAR_ANCHOR_MIN = 0.50
+NAME_MATCH_MAX_MIN = 0.52
+NAME_MATCH_ANCHOR_MIN = 0.48
 FILENAME_RIVAL_CEILING = 0.56
 
-# 0.26.0 Folder-structure & structured filename-pattern thresholds (self-calibrated by empirical homogeneity)
-FOLDER_COHERENT_MAX_MIN = 0.43
-FOLDER_COHERENT_ANCHOR_MIN = 0.39
-PATTERN_SLOT_SAME_DIR_MAX_MIN = 0.43
-PATTERN_SLOT_SAME_DIR_ANCHOR_MIN = 0.39
-PATTERN_SLOT_CROSS_DIR_MAX_MIN = 0.45
-PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN = 0.41
-CROSS_FOLDER_LABEL_MAX_MIN = 0.44
-CROSS_FOLDER_LABEL_ANCHOR_MIN = 0.40
-BUCKET_COHESION_MIN_RATIO = 0.55
-BUCKET_COHESION_EDGE_COS = 0.42
+# Folder-structure & structured filename-pattern thresholds (unboosted visual agreement)
+FOLDER_COHERENT_MAX_MIN = 0.55
+FOLDER_COHERENT_ANCHOR_MIN = 0.50
+PATTERN_SLOT_SAME_DIR_MAX_MIN = 0.55
+PATTERN_SLOT_SAME_DIR_ANCHOR_MIN = 0.50
+PATTERN_SLOT_CROSS_DIR_MAX_MIN = 0.56
+PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN = 0.51
+CROSS_FOLDER_LABEL_MAX_MIN = 0.55
+CROSS_FOLDER_LABEL_ANCHOR_MIN = 0.50
+BUCKET_COHESION_MIN_RATIO = 0.75
+BUCKET_COHESION_EDGE_COS = 0.50
+BUCKET_TWO_VIDEO_COHERENCE = 0.50
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -225,6 +233,53 @@ def _table_exists(conn: Any, name: str) -> bool:
         (name,),
     ).fetchone()
     return row is not None
+
+
+def persist_vision_vetoes(conn: Any, vetoes: list[dict[str, Any]]) -> int:
+    """Persist Vision Review no_match pairs so later Auto Grouping runs cannot re-merge them."""
+    if not vetoes:
+        return 0
+    now = time.time()
+    written = 0
+    for item in vetoes:
+        a, b = _canon_pair(int(item["actress_a"]), int(item["actress_b"]))
+        if a == b:
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'vision_veto', 0, ?)",
+            (a, b, now),
+        )
+        written += 1
+    return written
+
+
+def persist_merge_provenance(conn: Any, events: list[dict[str, Any]]) -> int:
+    """Record why two actress groups were merged."""
+    if not events or not _table_exists(conn, "grouping_merge_events"):
+        return 0
+    now = time.time()
+    written = 0
+    for ev in events:
+        conn.execute(
+            """
+            INSERT INTO grouping_merge_events (
+                winner_id, absorbed_id, rule, score, max_sim, anchor_sim, consensus_sim, details_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(ev["winner_id"]),
+                int(ev["absorbed_id"]),
+                str(ev.get("rule") or "visual"),
+                float(ev.get("score") or 0.0),
+                float(ev.get("max_sim") or 0.0),
+                float(ev.get("anchor_sim") or 0.0),
+                float(ev.get("consensus_sim") or 0.0),
+                json.dumps({k: ev[k] for k in ev if k not in {"winner_id", "absorbed_id"}}, default=str),
+                now,
+            ),
+        )
+        written += 1
+    return written
 
 
 def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> int:
@@ -1063,36 +1118,36 @@ def _compute_coherent_buckets(
             return False
 
         def _fused_pair_anchor_sim(ga: GroupProfile, gb: GroupProfile) -> float:
-            best = float(np.dot(ga.anchor, gb.anchor))
+            scores = [float(np.dot(ga.anchor, gb.anchor))]
             wa, wb = ga.w600k_anchor, gb.w600k_anchor
             if wa is not None and wb is not None:
-                best = max(best, float(np.dot(wa, wb)) + 0.06)
+                scores.append(float(np.dot(wa, wb)))
             aa, ab = ga.adaface_anchor, gb.adaface_anchor
             if aa is not None and ab is not None:
-                best = max(best, float(np.dot(aa, ab)) + 0.06)
-            return best
+                scores.append(float(np.dot(aa, ab)))
+            return min(scores) if len(scores) > 1 else scores[0]
 
         if k == 2:
             ga, gb = groups[idxs[0]], groups[idxs[1]]
             if is_forbidden_fn(ga, gb):
                 return False
-            return _fused_pair_anchor_sim(ga, gb) >= 0.34
+            return _fused_pair_anchor_sim(ga, gb) >= BUCKET_TWO_VIDEO_COHERENCE
         A = np.stack([groups[i].anchor for i in idxs], axis=0).astype(np.float32)
         M = A @ A.T
         w_ancs = [groups[i].w600k_anchor for i in idxs]
         w_pos = [pos for pos, vec in enumerate(w_ancs) if vec is not None]
         if len(w_pos) >= 2:
             MW = np.stack([w_ancs[pos] for pos in w_pos], axis=0).astype(np.float32)  # type: ignore[misc]
-            MW = MW @ MW.T + 0.06
+            MW = MW @ MW.T
             idx_w = np.array(w_pos, dtype=np.int32)
-            M[np.ix_(idx_w, idx_w)] = np.maximum(M[np.ix_(idx_w, idx_w)], MW)
+            M[np.ix_(idx_w, idx_w)] = np.minimum(M[np.ix_(idx_w, idx_w)], MW)
         a_ancs = [groups[i].adaface_anchor for i in idxs]
         a_pos = [pos for pos, vec in enumerate(a_ancs) if vec is not None]
         if len(a_pos) >= 2:
             MA = np.stack([a_ancs[pos] for pos in a_pos], axis=0).astype(np.float32)  # type: ignore[misc]
-            MA = MA @ MA.T + 0.06
+            MA = MA @ MA.T
             idx_a = np.array(a_pos, dtype=np.int32)
-            M[np.ix_(idx_a, idx_a)] = np.maximum(M[np.ix_(idx_a, idx_a)], MA)
+            M[np.ix_(idx_a, idx_a)] = np.minimum(M[np.ix_(idx_a, idx_a)], MA)
         np.fill_diagonal(M, -2.0)
         excl_pairs = 0
         for a_i in range(k):
@@ -1126,8 +1181,10 @@ def _compute_coherent_buckets(
         for i_c in range(k):
             comp_sizes[_find_c(i_c)] += 1
         largest_comp = max(comp_sizes.values()) if comp_sizes else 0
-        non_trivial_comps = sum(1 for sz in comp_sizes.values() if sz >= 2)
-        if non_trivial_comps >= 2 and (largest_comp / float(k)) < 0.70:
+        nontrivial = sorted((sz for sz in comp_sizes.values() if sz >= 2), reverse=True)
+        if len(nontrivial) >= 2 and nontrivial[1] >= 2 and (nontrivial[1] / float(k)) >= 0.25:
+            return False
+        if len(nontrivial) >= 2 and (largest_comp / float(k)) < BUCKET_COHESION_MIN_RATIO:
             return False
         return (largest_comp / float(k)) >= BUCKET_COHESION_MIN_RATIO
 
@@ -1465,13 +1522,16 @@ def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any
         anc = float(np.dot(a, b))
         k1, k2 = len(left), len(right)
         sec = 0.0
+        median_sim = 0.0
         if k1 == k2 == 1:
             mx = sym = float(np.dot(left[0], right[0]))
+            median_sim = mx
             if sface and g1.sources and g2.sources and (g1.sources[0] in hi_tags or g2.sources[0] in hi_tags):
                 strong_sheet_or_thumb = mx
         else:
             sims = left @ right.T
             mx = float(sims.max())
+            median_sim = float(np.median(sims))
             sym = 0.5 * (float(sims.max(axis=1).mean()) + float(sims.max(axis=0).mean()))
             if sface and g1.sources and g2.sources:
                 rows = [i for i, src in enumerate(g1.sources) if src in hi_tags]
@@ -1495,7 +1555,23 @@ def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any
             comp = 0.42 * mx + 0.34 * sec + 0.24 * max(anc, sym) + bonus
         else:
             comp = 0.50 * mx + 0.35 * anc + 0.15 * sym + bonus * 0.5
-        return {"anchor_sim": anc, "max_sim": mx, "second_disjoint": sec, "sym_mean": sym, "composite": comp}
+        if k1 >= 2 and k2 >= 2:
+            # Multi-view consensus: second-best disjoint view, backed by the pairwise median.
+            consensus = min(float(mx), max(float(sec), float(median_sim)))
+        else:
+            consensus = float(mx)
+            if sface and strong_sheet_or_thumb >= mx - 1e-9 and anc + 0.04 < mx:
+                # A single sheet/thumbnail hit cannot outrank a weak centroid.
+                consensus = float(anc)
+        return {
+            "anchor_sim": anc,
+            "max_sim": mx,
+            "second_disjoint": sec,
+            "sym_mean": sym,
+            "median_sim": median_sim,
+            "consensus_sim": consensus,
+            "composite": comp,
+        }
 
     hi_tags = ("thumbnail", "sheet_tile", "reference", "anchor")
     strong_sheet_or_thumb = bonus = second_any = 0.0
@@ -1553,7 +1629,16 @@ def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any
         "adaface_max_sim": ada_stats["max_sim"] if ada_stats else None,
         "adaface_second_disjoint": ada_stats["second_disjoint"] if ada_stats else None,
         "adaface_sym_mean": ada_stats["sym_mean"] if ada_stats else None,
+        "consensus_sim": float(sf.get("consensus_sim", max_sim)),
+        "median_sim": float(sf.get("median_sim", max_sim)),
     }
+
+
+def _visual_merge_sim(ev: dict[str, Any], both_multi: bool) -> float:
+    """Consensus visual score used for merge gates; falls back to max_sim for legacy evidence."""
+    if both_multi:
+        return float(ev.get("consensus_sim", ev.get("second_disjoint") or ev["max_sim"]))
+    return float(ev.get("consensus_sim", ev["max_sim"]))
 
 
 def _model_conflict(ev: dict[str, Any]) -> bool:
@@ -1561,11 +1646,11 @@ def _model_conflict(ev: dict[str, Any]) -> bool:
     sf = ev["max_sim"]
     return (
         (sf < 0.72 and ev["adaface_anchor_sim"] is not None
-         and ev["adaface_anchor_sim"] < 0.22 and ev["adaface_max_sim"] < 0.30)
+         and ev["adaface_anchor_sim"] < 0.32 and ev["adaface_max_sim"] < 0.38)
         or (sf < 0.72 and ev["w600k_anchor_sim"] is not None
-            and ev["w600k_anchor_sim"] < 0.24 and ev["w600k_max_sim"] < 0.32)
+            and ev["w600k_anchor_sim"] < 0.34 and ev["w600k_max_sim"] < 0.40)
         or (sf < 0.68 and ev["aux_mode"] == "arcface-r100"
-            and ev["aux_anchor_sim"] < 0.28 and ev["aux_max_sim"] < 0.36)
+            and ev["aux_anchor_sim"] < 0.36 and ev["aux_max_sim"] < 0.42)
         or (sf < 0.65 and ev["aux_mode"] == "clip-vit-b32"
             and ev["aux_anchor_sim"] < 0.68 and ev["aux_max_sim"] < 0.72)
     )
@@ -1574,21 +1659,26 @@ def _model_conflict(ev: dict[str, Any]) -> bool:
 def _ensemble_match(ev: dict[str, Any], both_multi: bool) -> bool:
     aa, am = ev["adaface_anchor_sim"], ev["adaface_max_sim"]
     wa, wm = ev["w600k_anchor_sim"], ev["w600k_max_sim"]
+    vis = _visual_merge_sim(ev, both_multi)
     if aa is not None and wa is not None:
-        return (
-            (am >= 0.44 and wm >= 0.44 and aa >= 0.38 and wa >= 0.38)
-            or (am >= 0.56 and aa >= 0.48 and wm >= 0.34)
-            or (wm >= 0.58 and wa >= 0.50 and am >= 0.32)
-            or (both_multi and ev["adaface_second_disjoint"] >= 0.34
-                and ev["w600k_second_disjoint"] >= 0.36 and aa >= 0.34 and wa >= 0.35)
+        ada_second = float(ev.get("adaface_second_disjoint") or 0.0)
+        w_second = float(ev.get("w600k_second_disjoint") or 0.0)
+        both_strong = am >= 0.50 and wm >= 0.50 and aa >= 0.44 and wa >= 0.44
+        both_multi_ok = (
+            both_multi
+            and ada_second >= 0.42
+            and w_second >= 0.42
+            and aa >= 0.42
+            and wa >= 0.42
         )
+        return bool((both_strong or both_multi_ok) and vis >= 0.46)
     if aa is not None:
-        return (am >= 0.52 and aa >= 0.44 and ev["max_sim"] >= 0.36) or (am >= 0.60 and aa >= 0.52)
+        return (am >= 0.56 and aa >= 0.48 and vis >= 0.46) or (am >= 0.62 and aa >= 0.54)
     if wa is not None:
         return (
-            (wm >= 0.48 and wa >= 0.42 and ev["max_sim"] >= 0.38)
-            or (wm >= 0.58 and wa >= 0.50)
-            or (both_multi and ev["w600k_second_disjoint"] >= 0.38 and wa >= 0.40 and ev["anchor_sim"] >= 0.34)
+            (wm >= 0.54 and wa >= 0.46 and vis >= 0.46)
+            or (wm >= 0.60 and wa >= 0.52)
+            or (both_multi and ev["w600k_second_disjoint"] >= 0.44 and wa >= 0.44 and ev["anchor_sim"] >= 0.42)
         )
     return False
 
@@ -1606,6 +1696,7 @@ def _retrieve_candidates_0153(
     coherent_slots: Optional[set[str]] = None,
     rejected_slots: Optional[set[str]] = None,
     sig_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
+    enable_folder_assisted_grouping: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[int, dict[int, float]]:
     """0.15.3 two-stage scalable retrieval for 15,000+ groups in bounded memory:
@@ -1831,10 +1922,11 @@ def _retrieve_candidates_0153(
 
         for idxs in seq_buckets.values():
             _inject_bucket_pairs(idxs)
-        for idxs in folder_buckets.values():
-            _inject_bucket_pairs(idxs)
-        for idxs in slot_buckets.values():
-            _inject_bucket_pairs(idxs)
+        if enable_folder_assisted_grouping:
+            for idxs in folder_buckets.values():
+                _inject_bucket_pairs(idxs)
+            for idxs in slot_buckets.values():
+                _inject_bucket_pairs(idxs)
 
         for idx, lbls_g in group_folder_labels.items():
             matched_cross: set[int] = set()
@@ -1897,6 +1989,7 @@ def cluster_face_groups_0153(
     enable_asnorm: bool = True,
     enable_graph_community: bool = True,
     max_vision_pairs: int = 40,
+    enable_folder_assisted_grouping: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     """Run iterative multi-pass 0.15.3 / 0.29.0 grouping with multi-backbone 512-D fusion,
@@ -1935,6 +2028,9 @@ def cluster_face_groups_0153(
     vision_pair_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], dict[str, Any]] = {}
     filename_assisted_ids: list[int] = []
     folder_assisted_ids: list[int] = []
+    edge_rules: dict[tuple[int, int], dict[str, Any]] = {}
+    vision_vetoes: list[dict[str, Any]] = []
+    merge_provenance: list[dict[str, Any]] = []
     asnorm_rescued = 0
     asnorm_suppressed = 0
     passes_run = 0
@@ -2006,11 +2102,12 @@ def cluster_face_groups_0153(
             active,
             cand_floor=cand_floor,
             source_roots=source_roots,
-            coherent_folders=coherent_folders,
-            rejected_folders=rejected_folders,
-            coherent_slots=coherent_slots,
-            rejected_slots=rejected_slots,
+            coherent_folders=coherent_folders if enable_folder_assisted_grouping else set(),
+            rejected_folders=rejected_folders if enable_folder_assisted_grouping else set(rejected_folders) | set(coherent_folders),
+            coherent_slots=coherent_slots if enable_folder_assisted_grouping else set(),
+            rejected_slots=rejected_slots if enable_folder_assisted_grouping else set(rejected_slots) | set(coherent_slots),
             sig_cache=sig_cache,
+            enable_folder_assisted_grouping=enable_folder_assisted_grouping,
             cancel_check=cancel_check,
         )
         if not cand_map:
@@ -2168,16 +2265,16 @@ def cluster_face_groups_0153(
                 return True
             if not ga.video_entries or not gb.video_entries:
                 return False
-            for model, boost in (("w600k", 0.04), ("adaface", 0.05)):
-                if ev[model + "_max_sim"] is not None:
-                    mx = max(mx, ev[model + "_max_sim"] + boost)
-                    anc = max(anc, ev[model + "_anchor_sim"] + boost)
+            vis = _visual_merge_sim(ev, len(ga.embeddings) >= 2 and len(gb.embeddings) >= 2)
+            mx = min(float(mx), vis) if vis else mx
             if mx < SEQ_EXACT_MAX_MIN or anc < SEQ_EXACT_ANCHOR_MIN:
                 return False
             clue = _clue(a, b)
+            folder_ok = enable_folder_assisted_grouping and (
+                clue["folder_score"] >= 0.90 or clue["pattern_score"] >= 0.85
+            )
             return (clue["seq_score"] >= 0.85
-                    or ((clue["folder_score"] >= 0.90 or clue["pattern_score"] >= 0.85)
-                        and mx >= FOLDER_COHERENT_MAX_MIN and anc >= FOLDER_COHERENT_ANCHOR_MIN))
+                    or (folder_ok and mx >= FOLDER_COHERENT_MAX_MIN and anc >= FOLDER_COHERENT_ANCHOR_MIN))
 
         def _best_rival_score(node: int, partner: int) -> tuple[float, float]:
             for rival, score, anchor_score in neighbors_scored[node]:
@@ -2263,10 +2360,15 @@ def cluster_face_groups_0153(
                     s_ref = float(ev["anchor_sim"])
                     z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
 
-            is_strong = (ev["max_sim"] >= strong_single_cos and ev["anchor_sim"] >= (strong_single_cos - 0.06))
+            vis = _visual_merge_sim(ev, both_multi)
+            is_strong = (
+                vis >= strong_single_cos
+                and ev["anchor_sim"] >= (strong_single_cos - 0.06)
+                and (not both_multi or ev["second_disjoint"] >= CONSENSUS_MULTI_VIEW_MIN)
+            )
             is_multipose = (
                 both_multi
-                and ev["max_sim"] >= multi_pose_best
+                and vis >= multi_pose_best
                 and ev["second_disjoint"] >= multi_pose_second
                 and ev["anchor_sim"] >= max(0.50, multi_pose_second + 0.02)
                 and ev["sym_mean"] >= 0.45
@@ -2274,7 +2376,7 @@ def cluster_face_groups_0153(
             is_gallery_supported = (
                 (not both_multi)
                 and max(len(gu.embeddings), len(gv.embeddings)) >= 2
-                and ev["max_sim"] >= 0.59
+                and vis >= 0.59
                 and ev["second_any"] >= 0.53
                 and ev["anchor_sim"] >= 0.55
                 and ev["sym_mean"] >= 0.50
@@ -2283,7 +2385,7 @@ def cluster_face_groups_0153(
                 (not both_multi)
                 and max(len(gu.embeddings), len(gv.embeddings)) >= 2
                 and ev["anchor_sim"] >= GALLERY_CENTROID_ANCHOR_MIN
-                and ev["max_sim"] >= 0.57
+                and vis >= 0.57
                 and ev["second_any"] >= 0.53
                 and ev["sym_mean"] >= 0.52
             )
@@ -2292,6 +2394,7 @@ def cluster_face_groups_0153(
                 both_multi
                 and ev["sheet_thumb_sim"] >= (multi_pose_best + 0.02)
                 and ev["second_disjoint"] >= multi_pose_second
+                and vis >= multi_pose_best
                 and ev["anchor_sim"] >= max(0.51, multi_pose_second + 0.03)
                 and ev["sym_mean"] >= 0.46
             )
@@ -2302,7 +2405,7 @@ def cluster_face_groups_0153(
                 and ev["sym_mean"] >= CENTROID_MNN_SYM_MIN
                 and ev["second_any"] >= 0.50
                 and ((not both_multi) or ev["second_disjoint"] >= CENTROID_MNN_SECOND_MIN)
-                and ev["max_sim"] >= CENTROID_MNN_MAX_MIN
+                and vis >= CENTROID_MNN_MAX_MIN
                 and lead >= CENTROID_MNN_LEAD_MIN
                 and anchor_lead >= CENTROID_MNN_ANCHOR_LEAD_MIN
             )
@@ -2313,71 +2416,79 @@ def cluster_face_groups_0153(
                     or (aux_max_sim >= 0.62 and aux_anchor_sim >= 0.55 and ev["max_sim"] >= 0.38)
                 )
             )
-            # Effective visual similarity for filename/folder corroboration (boosted by non-vetoed 512-D backbones)
-            eff_fn_max = float(ev["max_sim"])
-            eff_fn_anc = float(ev["anchor_sim"])
-            eff_fn_sym = float(ev["sym_mean"])
+            # Unboosted visual similarity for filename/folder corroboration.
+            fn_max_scores = [float(vis)]
+            fn_anc_scores = [float(ev["anchor_sim"])]
             if w_max is not None and w_anc is not None:
-                eff_fn_max = max(eff_fn_max, float(w_max) + 0.04)
-                eff_fn_anc = max(eff_fn_anc, float(w_anc) + 0.04)
-                if ev.get("w600k_sym_mean") is not None:
-                    eff_fn_sym = max(eff_fn_sym, float(ev["w600k_sym_mean"]) + 0.04)
+                fn_max_scores.append(float(w_max))
+                fn_anc_scores.append(float(w_anc))
             if ada_max is not None and ada_anc is not None:
-                eff_fn_max = max(eff_fn_max, float(ada_max) + 0.05)
-                eff_fn_anc = max(eff_fn_anc, float(ada_anc) + 0.05)
-                if ev.get("adaface_sym_mean") is not None:
-                    eff_fn_sym = max(eff_fn_sym, float(ev["adaface_sym_mean"]) + 0.05)
+                fn_max_scores.append(float(ada_max))
+                fn_anc_scores.append(float(ada_anc))
+            models_agree = len(fn_max_scores) == 1 or (min(fn_max_scores[1:]) >= 0.46 and min(fn_anc_scores[1:]) >= 0.42)
+            eff_fn_max = min(fn_max_scores)
+            eff_fn_anc = min(fn_anc_scores)
+            eff_fn_sym = float(ev["sym_mean"])
 
             is_exact_seq_corroborated = (
-                clue["seq_score"] >= 0.95
+                models_agree
+                and clue["seq_score"] >= 0.95
                 and eff_fn_max >= SEQ_EXACT_MAX_MIN
                 and eff_fn_anc >= SEQ_EXACT_ANCHOR_MIN
-                and ((not both_multi) or eff_fn_sym >= 0.34)
+                and ((not both_multi) or eff_fn_sym >= 0.42)
                 and worst_rival < FILENAME_RIVAL_CEILING
             )
             is_similar_seq_corroborated = (
-                0.85 <= clue["seq_score"] < 0.95
+                models_agree
+                and 0.85 <= clue["seq_score"] < 0.95
                 and eff_fn_max >= SEQ_SIMILAR_MAX_MIN
                 and eff_fn_anc >= SEQ_SIMILAR_ANCHOR_MIN
-                and ((not both_multi) or eff_fn_sym >= 0.38)
+                and ((not both_multi) or eff_fn_sym >= 0.44)
                 and (worst_rival < 0.55 or lead >= 0.02)
             )
             is_name_corroborated = (
-                clue["name_match"]
+                models_agree
+                and clue["name_match"]
                 and eff_fn_max >= NAME_MATCH_MAX_MIN
                 and eff_fn_anc >= NAME_MATCH_ANCHOR_MIN
                 and worst_rival < FILENAME_RIVAL_CEILING
             )
             is_folder_corroborated = (
-                clue["folder_score"] >= 0.90
+                enable_folder_assisted_grouping
+                and models_agree
+                and clue["folder_score"] >= 0.90
                 and eff_fn_max >= FOLDER_COHERENT_MAX_MIN
                 and eff_fn_anc >= FOLDER_COHERENT_ANCHOR_MIN
-                and ((not both_multi) or eff_fn_sym >= 0.36)
+                and ((not both_multi) or eff_fn_sym >= 0.44)
                 and worst_rival < FILENAME_RIVAL_CEILING
             )
             is_pattern_slot_corroborated = (
-                clue["pattern_score"] >= 0.85
+                enable_folder_assisted_grouping
+                and models_agree
+                and clue["pattern_score"] >= 0.85
                 and worst_rival < FILENAME_RIVAL_CEILING
                 and (
                     (
                         clue["pattern_same_dir"]
                         and eff_fn_max >= PATTERN_SLOT_SAME_DIR_MAX_MIN
                         and eff_fn_anc >= PATTERN_SLOT_SAME_DIR_ANCHOR_MIN
-                        and ((not both_multi) or eff_fn_sym >= 0.36)
+                        and ((not both_multi) or eff_fn_sym >= 0.44)
                     )
                     or (
                         (not clue["pattern_same_dir"])
                         and eff_fn_max >= PATTERN_SLOT_CROSS_DIR_MAX_MIN
                         and eff_fn_anc >= PATTERN_SLOT_CROSS_DIR_ANCHOR_MIN
-                        and ((not both_multi) or eff_fn_sym >= 0.38)
+                        and ((not both_multi) or eff_fn_sym >= 0.46)
                     )
                 )
             )
             is_cross_folder_label_corroborated = (
-                clue["cross_folder_label"]
+                enable_folder_assisted_grouping
+                and models_agree
+                and clue["cross_folder_label"]
                 and eff_fn_max >= CROSS_FOLDER_LABEL_MAX_MIN
                 and eff_fn_anc >= CROSS_FOLDER_LABEL_ANCHOR_MIN
-                and ((not both_multi) or eff_fn_sym >= 0.38)
+                and ((not both_multi) or eff_fn_sym >= 0.46)
                 and worst_rival < FILENAME_RIVAL_CEILING
             )
 
@@ -2387,20 +2498,20 @@ def cluster_face_groups_0153(
                 and (
                     (
                         z_asnorm >= 4.00
-                        and ev["anchor_sim"] >= 0.46
-                        and ev["max_sim"] >= 0.50
+                        and ev["anchor_sim"] >= 0.50
+                        and vis >= 0.54
                         and lead >= 0.05
                         and worst_rival < 0.52
-                        and (w_anc is None or float(w_anc) >= 0.38)
-                        and (ada_anc is None or float(ada_anc) >= 0.36)
+                        and (w_anc is None or float(w_anc) >= 0.44)
+                        and (ada_anc is None or float(ada_anc) >= 0.42)
                     )
                     or (
                         w_anc is not None
                         and w_max is not None
                         and z_asnorm >= 3.80
-                        and float(w_max) >= 0.42
-                        and float(w_anc) >= 0.38
-                        and ev["max_sim"] >= 0.28
+                        and float(w_max) >= 0.50
+                        and float(w_anc) >= 0.44
+                        and vis >= 0.46
                         and lead >= 0.05
                         and worst_rival < 0.46
                     )
@@ -2408,9 +2519,9 @@ def cluster_face_groups_0153(
                         ada_anc is not None
                         and ada_max is not None
                         and z_asnorm >= 3.80
-                        and float(ada_max) >= 0.44
-                        and float(ada_anc) >= 0.39
-                        and ev["max_sim"] >= 0.28
+                        and float(ada_max) >= 0.50
+                        and float(ada_anc) >= 0.44
+                        and vis >= 0.46
                         and lead >= 0.05
                         and worst_rival < 0.46
                     )
@@ -2422,23 +2533,32 @@ def cluster_face_groups_0153(
             via_folder = False
             via_vlm = False
             held_by_asnorm = False
+            merge_rule = "visual"
             if is_strong and lead >= (rival_margin * 0.5):
                 accepted = True
+                merge_rule = "strong_visual"
             elif is_ensemble_512d and lead >= (rival_margin * 0.6):
                 accepted = True
+                merge_rule = "ensemble"
             elif (is_multipose or is_sheet_supported) and lead >= rival_margin:
                 accepted = True
+                merge_rule = "multipose" if is_multipose else "sheet_supported"
             elif is_gallery_supported and lead >= (rival_margin + 0.01):
                 accepted = True
+                merge_rule = "gallery"
             elif is_gallery_centroid and lead >= rival_margin:
                 accepted = True
+                merge_rule = "gallery_centroid"
             elif is_centroid_mnn:
                 accepted = True
+                merge_rule = "centroid_mnn"
             elif is_dual_arcface and lead >= (rival_margin * 0.75):
                 accepted = True
+                merge_rule = "dual_arcface"
             elif is_asnorm_mnn_rescue:
                 accepted = True
                 asnorm_rescued += 1
+                merge_rule = "asnorm"
             elif (
                 is_exact_seq_corroborated
                 or is_similar_seq_corroborated
@@ -2450,6 +2570,12 @@ def cluster_face_groups_0153(
                 accepted = True
                 via_filename = True
                 via_folder = bool(is_folder_corroborated or is_cross_folder_label_corroborated)
+                if via_folder:
+                    merge_rule = "folder_assisted"
+                elif is_name_corroborated:
+                    merge_rule = "filename_assisted"
+                else:
+                    merge_rule = "filename_assisted"
             elif (
                 has_vlm
                 and lead >= 0.04
@@ -2473,6 +2599,7 @@ def cluster_face_groups_0153(
                     if vres.get("verdict") == "match" and float(vres.get("confidence", 0.0)) >= 0.72:
                         accepted = True
                         via_vlm = True
+                        merge_rule = "vision_review"
                 elif vision_pairs_used < max_vision_pairs:
                     vlm_queue.append((
                         ev["composite"],
@@ -2506,6 +2633,15 @@ def cluster_face_groups_0153(
             if accepted:
                 edge_score = ev["composite"] + (0.04 if via_filename else 0.0)
                 supported_edges.append((edge_score, u, v, via_filename, via_folder))
+                edge_rules[_canon_pair(u, v)] = {
+                    "rule": merge_rule,
+                    "score": float(ev["composite"]),
+                    "max_sim": float(ev["max_sim"]),
+                    "anchor_sim": float(ev["anchor_sim"]),
+                    "consensus_sim": float(vis),
+                    "via_filename": via_filename,
+                    "via_folder": via_folder,
+                }
             else:
                 hold = _borderline_hold_reason(ev, lead=lead, suppressed=held_by_asnorm, both_multi=both_multi)
                 if hold:
@@ -2534,6 +2670,78 @@ def cluster_face_groups_0153(
                 vision_pair_cache[v_cache_key] = vres
                 if vres.get("verdict") == "match" and float(vres.get("confidence", 0.0)) >= 0.72:
                     supported_edges.append((ev_it["composite"], u, v, False, False))
+                    edge_rules[_canon_pair(u, v)] = {
+                        "rule": "vision_review",
+                        "score": float(ev_it["composite"]),
+                        "max_sim": float(ev_it["max_sim"]),
+                        "anchor_sim": float(ev_it["anchor_sim"]),
+                        "consensus_sim": float(ev_it.get("consensus_sim", ev_it["max_sim"])),
+                        "via_filename": False,
+                        "via_folder": False,
+                    }
+                elif vres.get("verdict") == "no_match" and float(vres.get("confidence", 0.0)) >= 0.72:
+                    vision_vetoes.append({
+                        "actress_a": int(active[u].group_id),
+                        "actress_b": int(active[v].group_id),
+                        "confidence": float(vres.get("confidence", 0.0)),
+                        "reason": "vision_veto",
+                    })
+
+        # Vision Review veto of borderline accepted geometric/folder merges.
+        if has_vlm and supported_edges and vision_pairs_used < max_vision_pairs:
+            veto_queue: list[tuple[int, float, int, int, dict[str, Any]]] = []
+            for score, u, v, via_filename, via_folder in supported_edges:
+                meta = edge_rules.get(_canon_pair(u, v), {})
+                consensus = float(meta.get("consensus_sim", score))
+                borderline = consensus < 0.60 or bool(via_filename) or bool(via_folder)
+                if not borderline:
+                    continue
+                orig_k_u = tuple(sorted(member_orig_ids[active[u].group_id]))
+                orig_k_v = tuple(sorted(member_orig_ids[active[v].group_id]))
+                v_cache_key = (orig_k_u, orig_k_v) if orig_k_u < orig_k_v else (orig_k_v, orig_k_u)
+                cached = vision_pair_cache.get(v_cache_key)
+                if cached is not None:
+                    if cached.get("verdict") == "no_match" and float(cached.get("confidence", 0.0)) >= 0.72:
+                        vision_vetoes.append({
+                            "actress_a": int(active[u].group_id),
+                            "actress_b": int(active[v].group_id),
+                            "confidence": float(cached.get("confidence", 0.0)),
+                            "reason": "vision_veto",
+                        })
+                    continue
+                priority = 0 if (via_folder or via_filename) else 1
+                veto_queue.append((priority, -float(score), u, v, {"key": v_cache_key, "score": score}))
+            veto_queue.sort()
+            budget = max(0, max_vision_pairs - vision_pairs_used)
+            selected = veto_queue[:budget]
+            if selected:
+                vision_pairs_used += len(selected)
+                if vision_batch_reviewer is not None:
+                    batch_inp = [(active[it[2]], active[it[3]], float(it[4]["score"])) for it in selected]
+                    batch_res = vision_batch_reviewer(batch_inp)
+                else:
+                    batch_res = [
+                        vision_pair_reviewer(active[it[2]], active[it[3]], float(it[4]["score"]))  # type: ignore[misc]
+                        for it in selected
+                    ]
+                veto_pairs: set[tuple[int, int]] = set()
+                for it, vres in zip(selected, batch_res):
+                    _prio, _neg, u, v, meta = it
+                    total_vision_calls += int(vres.get("vision_calls", 1))
+                    vision_pair_cache[meta["key"]] = vres
+                    if vres.get("verdict") == "no_match" and float(vres.get("confidence", 0.0)) >= 0.72:
+                        veto_pairs.add(_canon_pair(u, v))
+                        vision_vetoes.append({
+                            "actress_a": int(active[u].group_id),
+                            "actress_b": int(active[v].group_id),
+                            "confidence": float(vres.get("confidence", 0.0)),
+                            "reason": "vision_veto",
+                        })
+                if veto_pairs:
+                    supported_edges = [
+                        edge for edge in supported_edges
+                        if _canon_pair(edge[1], edge[2]) not in veto_pairs
+                    ]
 
         if not supported_edges or (cancel_check and cancel_check()):
             break
@@ -2565,10 +2773,12 @@ def cluster_face_groups_0153(
             #    When merging two multi-member communities (each >= 2 nodes), require meaningful
             #    cross-community supported edge density (>= 0.40) so two dense communities linked
             #    by one accidental bridge stay cleanly separated.
-            if enable_graph_community and len(m_u) >= 2 and len(m_v) >= 2:
+            if enable_graph_community and (len(m_u) + len(m_v) >= 3):
                 cross_possible = len(m_u) * len(m_v)
                 cross_edges = sum(1 for a_idx in m_u for b_idx in m_v if b_idx in supported_adj.get(a_idx, ()))
-                if (cross_edges / float(max(1, cross_possible))) < 0.40 and score < (strong_single_cos + 0.02):
+                density = cross_edges / float(max(1, cross_possible))
+                min_density = 0.40 if (len(m_u) >= 2 and len(m_v) >= 2) else GRAPH_SINGLETON_DENSITY_MIN
+                if density < min_density and score < (strong_single_cos + 0.02):
                     continue
 
             # 1. Re-verify hard constraints across EVERY pair between the two clusters
@@ -2623,7 +2833,7 @@ def cluster_face_groups_0153(
                     ada_p10_c = float(np.quantile(MD, 0.10))
                     ada_mean_c = float(np.mean(MD))
                     ada_cent_c = float(np.dot(_l2_normalize(np.mean(DA_u, axis=0)), _l2_normalize(np.mean(DA_v, axis=0))))
-                    if (ada_min_c < 0.15 or (ada_p10_c < 0.22 and ada_mean_c < 0.36)) and orig_min < 0.68:
+                    if (ada_min_c < 0.28 or (ada_p10_c < 0.34 and ada_mean_c < 0.42)) and orig_min < 0.68:
                         continue
 
                 ov_w_u = [x for x in su_ids if orig_w600k_anchors.get(x) is not None]
@@ -2763,9 +2973,9 @@ def cluster_face_groups_0153(
                     if not (arc_ok or ens_ok or fn_ok):
                         continue
                 else:
-                    if all_ada and cross_ada_max and min(cross_ada_max) < 0.22 and min_cross < 0.68:
+                    if all_ada and cross_ada_max and min(cross_ada_max) < 0.32 and min_cross < 0.68:
                         continue
-                    if all_w600k and cross_w600k_max and min(cross_w600k_max) < 0.24 and min_cross < 0.68:
+                    if all_w600k and cross_w600k_max and min(cross_w600k_max) < 0.34 and min_cross < 0.68:
                         continue
                     if all_arcface and cross_aux_max and min(cross_aux_max) < 0.28 and min_cross < 0.64:
                         continue
@@ -2786,6 +2996,16 @@ def cluster_face_groups_0153(
             sc_f = round(float(score), 4)
             pass_merges.append((active[cu].group_id, active[cv].group_id, sc_f))
             pass_merge_score[active[cv].group_id] = sc_f
+            meta = edge_rules.get(_canon_pair(u, v), {})
+            merge_provenance.append({
+                "winner_id": int(active[cu].group_id),
+                "absorbed_id": int(active[cv].group_id),
+                "rule": str(meta.get("rule") or ("folder_assisted" if via_folder else ("filename_assisted" if via_filename else "visual"))),
+                "score": float(meta.get("score", sc_f)),
+                "max_sim": float(meta.get("max_sim", sc_f)),
+                "anchor_sim": float(meta.get("anchor_sim", 0.0)),
+                "consensus_sim": float(meta.get("consensus_sim", sc_f)),
+            })
             if via_filename:
                 filename_assisted_ids.append(active[cv].group_id)
             if via_folder:
@@ -2972,6 +3192,8 @@ def cluster_face_groups_0153(
         "asnorm_suppressed": asnorm_suppressed,
         "vision_calls": total_vision_calls,
         "borderline_pairs": sorted(borderline_pairs.values(), key=lambda p: float(p["score"]), reverse=True)[:MAX_BORDERLINE_PAIRS],
+        "vision_vetoes": vision_vetoes,
+        "merge_provenance": merge_provenance,
     }
 
 
@@ -3065,19 +3287,19 @@ def _is_metric_512_model(mid: Optional[str]) -> bool:
 
 def _metric_512_veto_floor(mid: Optional[str]) -> float:
     if mid == "adaface-ir101":
-        return 0.22
+        return 0.32
     if mid == "arcface-w600k":
-        return 0.24
-    return 0.28
+        return 0.34
+    return 0.36
 
 
 def _fuse_metric_512_sim(sf_sim: float, aux_sim: float, mid: str) -> float:
     if mid == "adaface-ir101":
-        if aux_sim < 0.22 and sf_sim < 0.72:
+        if aux_sim < 0.32 and sf_sim < 0.72:
             return min(sf_sim, 0.20)
         return 0.65 * aux_sim + 0.35 * sf_sim
     if mid == "arcface-w600k":
-        if aux_sim < 0.24 and sf_sim < 0.72:
+        if aux_sim < 0.34 and sf_sim < 0.72:
             return min(sf_sim, 0.20)
         return 0.62 * aux_sim + 0.38 * sf_sim
     if aux_sim < 0.28 and sf_sim < 0.68:
@@ -3093,7 +3315,7 @@ def _obs_dual_sim(o1: dict[str, Any], o2: dict[str, Any]) -> float:
     if a1_ada is not None and a2_ada is not None and w1 is not None and w2 is not None:
         sa = float(np.dot(a1_ada, a2_ada))
         sw = float(np.dot(w1, w2))
-        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+        if (sa < 0.32 and s < 0.72) or (sw < 0.34 and s < 0.72):
             return min(s, 0.20)
         return 0.45 * sa + 0.35 * sw + 0.20 * s
     if a1_ada is not None and a2_ada is not None:
@@ -3148,7 +3370,7 @@ def _centroid_dual_sim(
     if oa is not None and ca is not None and ow is not None and cw is not None:
         sa = float(np.dot(oa, ca))
         sw = float(np.dot(ow, cw))
-        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+        if (sa < 0.32 and s < 0.72) or (sw < 0.34 and s < 0.72):
             return min(s, 0.20)
         return 0.45 * sa + 0.35 * sw + 0.20 * s
     if oa is not None and ca is not None:
@@ -3176,7 +3398,7 @@ def _centroid_pair_sim(
     if ci[2] is not None and cj[2] is not None and ci[1] is not None and cj[1] is not None:
         sa = float(np.dot(ci[2], cj[2]))
         sw = float(np.dot(ci[1], cj[1]))
-        if (sa < 0.22 and s < 0.72) or (sw < 0.24 and s < 0.72):
+        if (sa < 0.32 and s < 0.72) or (sw < 0.34 and s < 0.72):
             return min(s, 0.20), False
         fused = 0.45 * sa + 0.35 * sw + 0.20 * s
         return fused, (fused >= 0.46)
@@ -3288,8 +3510,8 @@ def _assign_within_video_groups(
         groups_list: list[list[dict[str, Any]]],
         cents_list: list[tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[str]]],
         limit_count: Optional[int] = None,
-        min_score: float = 0.48,
-        min_cent: float = 0.44,
+        min_score: float = WITHIN_VIDEO_CONSOLIDATE_MIN,
+        min_cent: float = WITHIN_VIDEO_CONSOLIDATE_CENT,
     ) -> None:
         while True:
             upper = len(groups_list) if limit_count is None else min(limit_count, len(groups_list))
@@ -3334,7 +3556,7 @@ def _assign_within_video_groups(
             if (not _different_owners(obs, local_groups[tgi][0])
                     and not _same_frame_conflict(obs["frame_key"], local_groups[tgi])
                     and not _roles_contradict(obs.get("female_prob"), _mean_role_prob(local_groups[tgi]))
-                    and _centroid_dual_sim(obs, core_centroids[tgi]) >= 0.25):
+                    and _centroid_dual_sim(obs, core_centroids[tgi]) >= TRACKLET_ATTACH_MIN_COS):
                 obs["local_group"] = tgi
                 local_groups[tgi].append(obs)
                 core_centroids[tgi] = _recompute_centroid(local_groups[tgi])
@@ -3364,7 +3586,7 @@ def _assign_within_video_groups(
                 tracklet_to_group.setdefault(tid, new_gi)
 
     # Iterative within-video core track consolidation (merges fragmented poses of one performer)
-    _consolidate_track_list(local_groups, core_centroids, min_score=0.48, min_cent=0.44)
+    _consolidate_track_list(local_groups, core_centroids, min_score=WITHIN_VIDEO_CONSOLIDATE_MIN, min_cent=WITHIN_VIDEO_CONSOLIDATE_CENT)
 
     # Re-index consolidated core groups contiguously
     for gi, members in enumerate(local_groups):
@@ -3442,7 +3664,7 @@ def _assign_within_video_groups(
     # With anchored sheet tiles now fused into core tracks, bridge any remaining same-performer tracks
     # across non-overlapping frames, then resolve deferred sheet tiles against unified pools!
     if num_core >= 2:
-        _consolidate_track_list(local_groups, local_centroids, limit_count=num_core, min_score=0.48, min_cent=0.44)
+        _consolidate_track_list(local_groups, local_centroids, limit_count=num_core, min_score=WITHIN_VIDEO_CONSOLIDATE_MIN, min_cent=WITHIN_VIDEO_CONSOLIDATE_CENT)
         num_core = len(local_groups)
         for gi, members in enumerate(local_groups):
             for m in members:
@@ -5145,19 +5367,24 @@ def _step_b_filename_corroborated(
     ada_max = _max_cross_sim(ada_a, ada_b)
     ada_anc = _anchor_cross_sim(ada_a, ada_b)
 
-    if ada_max is not None and ada_anc is not None and ada_anc < 0.22 and sf_max < 0.72:
+    if ada_max is not None and ada_anc is not None and ada_anc < 0.32 and sf_max < 0.72:
         return False
-    if w_max is not None and w_anc is not None and w_anc < 0.24 and sf_max < 0.72:
+    if w_max is not None and w_anc is not None and w_anc < 0.34 and sf_max < 0.72:
         return False
 
-    eff_max = sf_max
-    eff_anc = sf_anc
+    # Unboosted visual agreement: 512-D scores cannot lift a weak SFace pair over the floor.
+    vis_scores = [sf_max]
+    anc_scores = [sf_anc]
     if w_max is not None and w_anc is not None:
-        eff_max = max(eff_max, float(w_max) + 0.04)
-        eff_anc = max(eff_anc, float(w_anc) + 0.04)
+        vis_scores.append(float(w_max))
+        anc_scores.append(float(w_anc))
     if ada_max is not None and ada_anc is not None:
-        eff_max = max(eff_max, float(ada_max) + 0.05)
-        eff_anc = max(eff_anc, float(ada_anc) + 0.05)
+        vis_scores.append(float(ada_max))
+        anc_scores.append(float(ada_anc))
+    if len(vis_scores) >= 2 and (min(vis_scores[1:]) < 0.46 or min(anc_scores[1:]) < 0.42):
+        return False
+    eff_max = min(vis_scores) if len(vis_scores) > 1 else sf_max
+    eff_anc = min(anc_scores) if len(anc_scores) > 1 else sf_anc
 
     g1 = GroupProfile(
         group_id=1,
@@ -5230,12 +5457,12 @@ def _unnamed_group_outliers(
         if cancel_check and cancel_check():
             raise _GroupingCancelled
         sims = sf[indices] @ sf.T
-        ok = sims >= 0.50
+        ok = sims >= 0.55
         veto = np.zeros_like(ok)
         agreed = np.zeros_like(ok)
         possible_filename = sims >= SEQ_EXACT_ANCHOR_MIN - 1e-6
-        for model, floor, ceiling in (("adaface", 0.22, 0.72), ("w600k", 0.24, 0.72),
-                                      ("arcface-r100", 0.28, 0.68), ("clip-vit-b32", 0.72, 0.65)):
+        for model, floor, ceiling in (("adaface", 0.32, 0.72), ("w600k", 0.34, 0.72),
+                                      ("arcface-r100", 0.36, 0.68), ("clip-vit-b32", 0.72, 0.65)):
             if model not in matrices:
                 continue
             mat, present = matrices[model]
@@ -5243,13 +5470,12 @@ def _unnamed_group_outliers(
             cross = mat[indices] @ mat.T
             veto |= shared & (cross < floor) & (sims < ceiling)
             if model != "clip-vit-b32":
-                ok |= shared & (cross >= 0.48)
+                ok |= shared & (cross >= 0.52) & (sims >= 0.50)
             if model in ("adaface", "w600k"):
-                support = shared & (cross >= 0.44)
-                ok |= agreed & support
+                support = shared & (cross >= 0.48)
+                ok |= agreed & support & (sims >= 0.48)
                 agreed |= support
-                boost = 0.05 if model == "adaface" else 0.04
-                possible_filename |= shared & (cross >= SEQ_EXACT_ANCHOR_MIN - boost - 1e-6)
+                possible_filename |= shared & (cross >= SEQ_EXACT_ANCHOR_MIN - 1e-6)
         ok &= ~veto
         ok[np.arange(len(indices)), indices] = True
         for row, col in zip(*np.nonzero(possible_filename & ~ok & ~veto)):
@@ -5413,11 +5639,11 @@ def _audit_and_separate_misgrouped_videos(
     def _pair_512_veto(o: dict[str, Any], cluster: list[dict[str, Any]], sf_max: float) -> bool:
         if o.get("adaface") is not None:
             dom_ada = [dm["adaface"] for dm in cluster if dm.get("adaface") is not None]
-            if dom_ada and max(float(np.dot(o["adaface"], av)) for av in dom_ada) < 0.22 and sf_max < 0.72:
+            if dom_ada and max(float(np.dot(o["adaface"], av)) for av in dom_ada) < 0.32 and sf_max < 0.72:
                 return True
         if o.get("w600k") is not None:
             dom_w = [dm["w600k"] for dm in cluster if dm.get("w600k") is not None]
-            if dom_w and max(float(np.dot(o["w600k"], wv)) for wv in dom_w) < 0.24 and sf_max < 0.72:
+            if dom_w and max(float(np.dot(o["w600k"], wv)) for wv in dom_w) < 0.34 and sf_max < 0.72:
                 return True
         mid = o.get("aux_model_id")
         if _is_metric_512_model(mid) and o.get("aux_vec") is not None:
@@ -5490,7 +5716,7 @@ def _audit_and_separate_misgrouped_videos(
                 continue
             sim_dom = max(float(np.dot(o["emb_vec"], dm["emb_vec"])) for dm in dom_cluster)
             arc_veto = _pair_512_veto(o, dom_cluster, sim_dom)
-            if (sim_dom >= 0.35 or _pair_512_match(o, dom_cluster)) and not arc_veto:
+            if (sim_dom >= STEP_A_KEEP_COS or _pair_512_match(o, dom_cluster)) and not arc_veto:
                 dom_cluster.append(o)
         dom_ids = {o["id"] for o in dom_cluster}
         dom_frames = {o.get("frame_key") for o in dom_cluster if _is_distinct_frame(o.get("frame_key"))}
@@ -5532,7 +5758,7 @@ def _audit_and_separate_misgrouped_videos(
                 if _roles_contradict(o.get("female_prob"), _mean_role_prob(track)):
                     continue
                 sim = max(float(np.dot(o["emb_vec"], m["emb_vec"])) for m in track)
-                if sim > best_sim and (sim >= 0.35 or _pair_512_match(o, track)) and not _pair_512_veto(o, track, sim):
+                if sim > best_sim and (sim >= STEP_A_KEEP_COS or _pair_512_match(o, track)) and not _pair_512_veto(o, track, sim):
                     best_track, best_sim = track, sim
             if best_track is None:
                 tracks.append([o])
@@ -5953,10 +6179,10 @@ def _consolidate_per_video_saved_evidence(
             if _roles_contradict(roles[a_i], roles[a_j]):
                 continue
             cent_sim, _ = _centroid_pair_sim(cents[a_i], cents[a_j])
-            if cent_sim < 0.45:
+            if cent_sim < WITHIN_VIDEO_CONSOLIDATE_CENT:
                 continue
             best = max(_obs_dual_sim(mi, mj) for mi in by_aid[a_i] for mj in by_aid[a_j])
-            if best >= 0.50:
+            if best >= WITHIN_VIDEO_CONSOLIDATE_MIN:
                 links[a_i, a_j] = (best + cent_sim) * 0.5
 
         tracks = {aid: {aid} for aid in candidates}
@@ -6272,6 +6498,7 @@ def auto_group_saved_faces(
     use_vision = bool(ai_cfg.use_vision_for_faces)
     review_mode = ai_cfg.review_mode
     enable_asnorm = bool(getattr(ai_cfg, "enable_asnorm_graph_clustering", True))
+    enable_folder_assisted = bool(getattr(ai_cfg, "enable_folder_assisted_grouping", True))
     filter_male_costars = bool(getattr(ai_cfg, "filter_male_costars", True))
 
     active_aux_id: Optional[str] = None
@@ -6431,13 +6658,16 @@ def auto_group_saved_faces(
         aid = int(ar["id"])
         raw_obs_list = obs_by_actress.pop(aid, [])
         clean_obs_list = [o for o in raw_obs_list if _is_clean_saved_obs(o)]
-        obs_list = clean_obs_list if clean_obs_list else raw_obs_list
+        # Never fall back to dirty/occluded crops: leave the group unmerged instead of poisoning the centroid.
+        obs_list = list(clean_obs_list)
         present_ids = {int(o["id"]) for o in obs_list if o.get("id") is not None}
         for o in raw_obs_list:
             oid = int(o.get("id") or 0)
             if oid in pinned_obs_ids and oid not in present_ids:
                 obs_list.append(o)
                 present_ids.add(oid)
+        if not obs_list and not ar["reference_embedding"]:
+            continue
         embs_list: list[np.ndarray] = []
         aux_list: list[Optional[np.ndarray]] = []
         aux_mids: list[Optional[str]] = []
@@ -6681,10 +6911,13 @@ def auto_group_saved_faces(
         source_roots=source_roots_db,
         enable_asnorm=enable_asnorm,
         enable_graph_community=enable_asnorm,
+        enable_folder_assisted_grouping=enable_folder_assisted,
         cancel_check=cancel_check,
     )
     with db.tx() as conn:
         persist_borderline_suggestions(conn, list(result.get("borderline_pairs") or []))
+        persist_vision_vetoes(conn, list(result.get("vision_vetoes") or []))
+        persist_merge_provenance(conn, list(result.get("merge_provenance") or []))
 
     if progress_cb and not (cancel_check and cancel_check()):
         progress_cb(

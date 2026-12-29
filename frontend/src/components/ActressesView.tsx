@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, Film, Globe, Grid, Grid2x2, Grid3x3, Heart, Image, LayoutGrid, List, Maximize2, Merge, Pencil, Plus, ScanFace, Sparkles, Upload, Users, X,
+  ArrowLeft, Check, Film, Globe, Grid, Grid2x2, Grid3x3, Heart, Image, LayoutGrid, List, Maximize2, Merge, Pencil, Plus, ScanFace, Scissors, Sparkles, Upload, Users, X,
 } from 'lucide-react';
 import { apiRequest, assetUrl, formatDuration, openSheetViewerNative, sheetImageUrl, stillImageUrl } from '../api/client';
 import { fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage, type FetchCachedResult } from '../api/cache';
@@ -10,10 +10,12 @@ import {
   PAGE_SIZE_OPTIONS,
   type ActressItem,
   type AnchorFace,
+  type MergeProvenance,
   type PageSize,
   type PortraitCandidate,
   type ProfileId,
   type SourceFolder,
+  type SplitClusterPreview,
   type SuggestedMerge,
   type VideoItem,
 } from '../types';
@@ -63,7 +65,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const detailAbortRef = useRef<AbortController | null>(null);
 
   // Drill-down detail state
-  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[] } | null>(null);
+  const [detail, setDetail] = useState<{ actress: ActressItem & { notes?: string }; videos: VideoItem[]; portrait_candidates: PortraitCandidate[]; anchor_faces?: AnchorFace[]; merge_provenance?: MergeProvenance[] } | null>(null);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [splitPreview, setSplitPreview] = useState<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null } | null>(null);
+  const [splitBusy, setSplitBusy] = useState(false);
   const [suggested, setSuggested] = useState<SuggestedMerge[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewIndex, setReviewIndex] = useState(0);
@@ -526,6 +531,41 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               {a.video_count} primary {a.video_count === 1 ? 'video' : 'videos'}
               {a.cover_locked ? ' · Manual portrait locked' : ''}
             </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+              <button
+                data-testid="split-actress"
+                onClick={async () => {
+                  setSplitBusy(true);
+                  try {
+                    const preview = await apiRequest<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null }>(
+                      `/api/actresses/${a.id}/split-preview`,
+                    );
+                    setSplitPreview(preview);
+                    setSplitOpen(true);
+                    window.setTimeout(() => {
+                      const panel = document.querySelector('[data-testid="split-actress-preview"]');
+                      if (panel && typeof panel.scrollIntoView === 'function') {
+                        panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }
+                    }, 0);
+                  } catch (err: any) {
+                    setNotice(err?.message || 'Could not preview actress split');
+                  } finally {
+                    setSplitBusy(false);
+                  }
+                }}
+                disabled={splitBusy}
+              >
+                <Scissors size={13} /> Split actress
+              </button>
+            </div>
+            {detail.merge_provenance && detail.merge_provenance.length > 0 && (
+              <div data-testid="merge-provenance" style={{ marginBottom: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
+                Last grouping: {detail.merge_provenance[0].rule.replace(/_/g, ' ')}
+                {' · '}score {detail.merge_provenance[0].score.toFixed(3)}
+                {' · '}consensus {detail.merge_provenance[0].consensus_sim.toFixed(3)}
+              </div>
+            )}
 
             {/* Aliases */}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginBottom: 10 }}>
@@ -736,11 +776,89 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   <span className="badge">{v.res_bucket.toUpperCase()}</span>
                   <span className="badge">{v.ext.toUpperCase()}</span>
                   {v.rating && <span className="badge badge-green">{v.rating}</span>}
+                  {typeof v.centroid_sim === 'number' && (
+                    <span
+                      className={`badge ${v.is_outlier ? 'badge-danger' : ''}`}
+                      data-testid={`centroid-sim-${v.id}`}
+                      title="Similarity to this actress centroid"
+                    >
+                      {v.is_outlier ? 'Outlier' : 'Match'} {v.centroid_sim.toFixed(2)}
+                    </span>
+                  )}
                 </div>
+                <button
+                  data-testid={`separate-video-${v.id}`}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    try {
+                      await apiRequest(`/api/actresses/${a.id}/videos/${v.id}/separate`, { method: 'POST' });
+                      invalidateProfileCache(profile);
+                      await loadDetail(a.id);
+                      setNotice('Video separated from this actress.');
+                    } catch (err: any) {
+                      setNotice(err?.message || 'Could not separate video');
+                    }
+                  }}
+                >
+                  Not this person
+                </button>
               </div>
             </article>
           ))}
         </div>
+        {splitOpen && splitPreview && (
+          <div className="panel" data-testid="split-actress-preview" style={{ marginTop: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h2 style={{ margin: 0 }}>Split actress</h2>
+              <button className="btn-quiet" onClick={() => setSplitOpen(false)} aria-label="Close split preview"><X size={16} /></button>
+            </div>
+            {!splitPreview.can_split ? (
+              <p>{splitPreview.reason || 'No distinct groups found.'}</p>
+            ) : (
+              <>
+                <p style={{ color: 'var(--text-secondary)' }}>
+                  GFramekeep found {splitPreview.clusters.length} face groups. The largest anchored group stays on this actress.
+                </p>
+                {splitPreview.clusters.map((cluster, idx) => (
+                  <div key={idx} className="glass-well" style={{ marginBottom: 8, padding: 10 }}>
+                    <strong>{cluster.label}</strong>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      {cluster.video_count} {cluster.video_count === 1 ? 'video' : 'videos'} · intra similarity {cluster.intra_similarity.toFixed(3)}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                      {cluster.sample_crops.map((crop) => (
+                        <img key={crop} src={assetUrl(profile, crop)} alt="" style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 4 }} />
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn-primary"
+                    data-testid="confirm-split-actress"
+                    onClick={async () => {
+                      try {
+                        await apiRequest(`/api/actresses/${a.id}/split`, {
+                          method: 'POST',
+                          body: JSON.stringify({ clusters: splitPreview.clusters, write_exclusions: true }),
+                        });
+                        invalidateProfileCache(profile);
+                        setSplitOpen(false);
+                        await loadDetail(a.id);
+                        setNotice('Actress split into separate groups.');
+                      } catch (err: any) {
+                        setNotice(err?.message || 'Could not split actress');
+                      }
+                    }}
+                  >
+                    Confirm split
+                  </button>
+                  <button onClick={() => setSplitOpen(false)}>Cancel</button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {lookupModals}
       </div>
     );

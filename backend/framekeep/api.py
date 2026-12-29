@@ -41,6 +41,13 @@ from .crypto import (
 )
 from .db import DatabaseManager, ProfileDatabase, search_text
 from .downloads import ModelDownloadManager
+from .actress_cleanup import (
+    actress_centroid_and_video_scores,
+    apply_actress_split,
+    latest_merge_provenance,
+    preview_actress_split,
+    separate_video_from_actress,
+)
 from .duplicates import find_duplicate_groups, index_duplicates
 from .file_actions import delete_folder, delete_video, open_folder_in_windows_explorer, show_in_windows_explorer
 from .grouping import (
@@ -223,6 +230,11 @@ class OnlineLookupRunReq(BaseModel):
     auto_name_if_corroborated: bool = False
 
 
+class ActressSplitApplyReq(BaseModel):
+    clusters: list[dict[str, Any]] = []
+    write_exclusions: bool = True
+
+
 class AISettingsUpdateReq(BaseModel):
     model_folder: Optional[str] = None
     reset_model_folder: bool = False
@@ -239,6 +251,7 @@ class AISettingsUpdateReq(BaseModel):
     enable_rotated_face_detection: Optional[bool] = None
     enable_temporal_tracklets: Optional[bool] = None
     enable_asnorm_graph_clustering: Optional[bool] = None
+    enable_folder_assisted_grouping: Optional[bool] = None
 
 
 class ModelUpdateCheckReq(BaseModel):
@@ -3002,6 +3015,14 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
         portraits = list_portrait_candidates_for_actress(db=db, actress_id=actress_id)
         with db.read() as conn:
             anchors = list_anchor_faces(conn, actress_id)
+            scored = actress_centroid_and_video_scores(conn, actress_id)
+            provenance = latest_merge_provenance(conn, actress_id)
+        video_scores = scored.get("videos") or {}
+        for video in videos:
+            info = video_scores.get(int(video["id"])) or {}
+            video["centroid_sim"] = info.get("centroid_sim")
+            video["is_outlier"] = bool(info.get("is_outlier"))
+            video["centroid_crop_rel"] = info.get("crop_asset_rel")
         pinned_obs = {a["observation_id"] for a in anchors if a.get("observation_id") is not None}
         pinned_crops = {a.get("crop_asset_rel") for a in anchors if a.get("crop_asset_rel")}
         for portrait in portraits:
@@ -3033,6 +3054,8 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             "videos": videos,
             "portrait_candidates": portraits,
             "anchor_faces": anchors,
+            "merge_provenance": provenance,
+            "outlier_threshold": scored.get("outlier_threshold"),
         }
 
     @app.patch("/api/actresses/{actress_id}")
@@ -3104,6 +3127,82 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
             if req.notes is not None:
                 conn.execute("UPDATE actresses SET notes = ?, updated_at = ? WHERE id = ?", (req.notes, now, actress_id))
         return get_actress_detail(actress_id, request, authorization, x_framekeep_profile, x_framekeep_epoch)
+
+    @app.get("/api/actresses/{actress_id}/split-preview")
+    def get_actress_split_preview(
+        actress_id: int,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            try:
+                preview = preview_actress_split(conn, actress_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+        preview["profile"] = ctx.profile
+        preview["epoch"] = ctx.epoch
+        return preview
+
+    @app.post("/api/actresses/{actress_id}/split")
+    def apply_actress_split_endpoint(
+        actress_id: int,
+        req: ActressSplitApplyReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = apply_actress_split(
+                    conn,
+                    actress_id,
+                    req.clusters,
+                    write_exclusions=bool(req.write_exclusions),
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "split_actress"})
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
+
+    @app.post("/api/actresses/{actress_id}/videos/{video_id}/separate")
+    def separate_actress_video(
+        actress_id: int,
+        video_id: int,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = separate_video_from_actress(
+                    conn,
+                    actress_id,
+                    video_id,
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "separate_actress_video"})
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
 
     @app.post("/api/actresses/{actress_id}/reference-face")
     async def upload_reference_face(
@@ -3534,6 +3633,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "enable_rotated_face_detection": bool(getattr(ai, "enable_rotated_face_detection", True)),
                 "enable_temporal_tracklets": bool(getattr(ai, "enable_temporal_tracklets", True)),
                 "enable_asnorm_graph_clustering": bool(getattr(ai, "enable_asnorm_graph_clustering", True)),
+                "enable_folder_assisted_grouping": bool(getattr(ai, "enable_folder_assisted_grouping", True)),
             },
             "secondary_face_model": sec_face_info,
             "face_ensemble_stack": face_stack,
@@ -3575,6 +3675,7 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 enable_rotated_face_detection=req.enable_rotated_face_detection,
                 enable_temporal_tracklets=req.enable_temporal_tracklets,
                 enable_asnorm_graph_clustering=req.enable_asnorm_graph_clustering,
+                enable_folder_assisted_grouping=req.enable_folder_assisted_grouping,
             )
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))

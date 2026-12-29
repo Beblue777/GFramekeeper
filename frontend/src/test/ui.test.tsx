@@ -286,6 +286,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     fireEvent.click(await screen.findByText('AI Settings'));
     await waitFor(() => expect(screen.getByTestId('ai-tagger-select')).toHaveValue('multi-model-vision'));
     fireEvent.click(screen.getByTestId('ai-settings-tab-faces'));
+    expect(screen.getByTestId('ai-folder-assisted-toggle')).toBeInTheDocument();
     expect(screen.getByTestId('ai-review-preset-selective')).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(screen.getByTestId('ai-settings-tab-models'));
     expect(screen.getByTestId('ai-model-folder-input')).toHaveValue('D:\\CustomAIModels');

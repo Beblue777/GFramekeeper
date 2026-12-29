@@ -63,7 +63,7 @@ def _perturb(base: np.ndarray, rng: np.random.Generator, target_cos: float) -> n
 
 def test_029_version_bundled_packs_and_real_onnx_inference(tmp_path: Path):
     assert APP_VERSION == "1.0.8"
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
 
     rt = FramekeepRuntime(data_dir=tmp_path / "d029")
     try:
@@ -249,7 +249,7 @@ def test_029_512d_ensemble_clustering_and_vlm_2x2_montage(tmp_path: Path):
     )
     g2 = GroupProfile(
         2,
-        np.stack([_perturb(sf_base, rng, 0.40)]),
+        np.stack([_perturb(sf_base, rng, 0.55)]),
         np.array([1.0], dtype=np.float32),
         w600k_embeddings=np.stack([_perturb(w_base, rng, 0.62)]),
         adaface_embeddings=np.stack([_perturb(a_base, rng, 0.60)]),
