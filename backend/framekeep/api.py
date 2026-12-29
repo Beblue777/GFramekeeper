@@ -24,6 +24,7 @@ import qrcode
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -507,7 +508,21 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
     app = FastAPI(title=APP_NAME, version=APP_VERSION)
     app.state.runtime = rt
 
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    # HLS playlists must stay uncompressed. Catalogue videos are >=120s, so every
+    # variant .m3u8 is larger than minimum_size. URLSession on iOS auto-decompresses
+    # gzip but can leave Content-Length at the compressed size; the pinned loopback
+    # proxy then truncates the playlist and AVPlayer fails to open the stream.
+    app.add_middleware(
+        GZipMiddleware,
+        minimum_size=1024,
+        exclude_content_types=DEFAULT_EXCLUDED_CONTENT_TYPES
+        + (
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ),
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[

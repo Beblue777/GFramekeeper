@@ -94,6 +94,10 @@ struct VideoPlayerSheetView: View {
                                         .buttonStyle(.bordered)
                                         .buttonBorderShape(.capsule)
                                         .tint(.white)
+                                    Button("Open in Infuse") { openExternal(info.handoff.infuse_url) }
+                                        .buttonStyle(.bordered)
+                                        .buttonBorderShape(.capsule)
+                                        .tint(.white)
                                 }
                             }
                         }
@@ -335,7 +339,8 @@ struct VideoPlayerSheetView: View {
                 "codec": codecPref.rawValue,
                 "supported_codecs": appState.supportedStreamCodecs,
                 "container": "fmp4",
-                "for_share": false
+                "for_share": false,
+                "force_hls": forceHLSFallback
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             let resp: StreamURLResponse = try await client.request(
@@ -349,7 +354,9 @@ struct VideoPlayerSheetView: View {
             self.streamInfo = resp
             self.activeStreamToken = resp.stream_token
 
-            let tryDirect = (quality == .native && !forceHLSFallback && resp.direct_play_url != nil)
+            // Auto is the default quality. Direct-play compatible MP4/M4V/MOV should
+            // start immediately; 720p/1080p stay on HLS so the PC can transcode.
+            let tryDirect = (quality == .auto || quality == .native) && !forceHLSFallback && resp.direct_play_url != nil
             self.usingDirectPlay = tryDirect
             let targetURLString = (tryDirect ? resp.direct_play_url : nil) ?? resp.master_m3u8_url
 
@@ -379,7 +386,11 @@ struct VideoPlayerSheetView: View {
                     self.hlsProxy = newProxy
                     proxy = newProxy
                     let localPath = comps.path.isEmpty ? "/api/stream/\(resp.stream_token)/master.m3u8" : comps.path
-                    guard let rewritten = URL(string: "http://127.0.0.1:\(localPort)\(localPath)") else {
+                    var local = "http://127.0.0.1:\(localPort)\(localPath)"
+                    if let query = comps.query, !query.isEmpty {
+                        local += "?\(query)"
+                    }
+                    guard let rewritten = URL(string: local) else {
                         throw CompanionAPIError.invalidURL
                     }
                     playURL = rewritten
@@ -421,9 +432,10 @@ struct VideoPlayerSheetView: View {
                                 self.scheduleLoad(preservePosition: true, forceHLSFallback: true)
                                 return
                             }
-                            let baseErr = item.error?.localizedDescription ?? "Stream failed to load on iOS player."
-                            let logComment = item.errorLog()?.events.last?.errorComment
-                            self.errorMessage = logComment.map { "\(baseErr) (\($0))" } ?? baseErr
+                            self.errorMessage = Self.playbackFailureMessage(
+                                item: item,
+                                directPlay: tryDirect
+                            )
                             self.player = nil
                         }
                     }
@@ -433,7 +445,10 @@ struct VideoPlayerSheetView: View {
                 .sink { note in
                     let errMsg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
                     Task { @MainActor in
-                        self.errorMessage = errMsg ?? "Playback interrupted."
+                        self.errorMessage = Self.playbackFailureMessage(
+                            detail: errMsg,
+                            directPlay: self.usingDirectPlay
+                        )
                         self.player = nil
                     }
                 }
@@ -444,11 +459,35 @@ struct VideoPlayerSheetView: View {
             return
         } catch {
             if !Task.isCancelled {
-                errorMessage = error.localizedDescription
+                errorMessage = Self.playbackFailureMessage(
+                    detail: CompanionAPIError.friendlyMessage(for: error),
+                    directPlay: false
+                )
                 appState.handleAPIError(error)
             }
         }
         loading = false
+    }
+
+    private static func playbackFailureMessage(item: AVPlayerItem, directPlay: Bool) -> String {
+        let baseErr = item.error?.localizedDescription
+        let logComment = item.errorLog()?.events.last?.errorComment
+        let detail: String?
+        if let baseErr, let logComment, !logComment.isEmpty {
+            detail = "\(baseErr) (\(logComment))"
+        } else {
+            detail = baseErr ?? logComment
+        }
+        return playbackFailureMessage(detail: detail, directPlay: directPlay)
+    }
+
+    private static func playbackFailureMessage(detail: String?, directPlay: Bool) -> String {
+        let mode = directPlay ? "Direct Play" : "HLS"
+        let trimmed = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "GFramekeep could not play this video with the in-app \(mode) player. Retry, or open it in VLC or Infuse."
+        }
+        return "GFramekeep could not play this video with the in-app \(mode) player. \(trimmed) Retry, or open it in VLC or Infuse."
     }
 
     private func openExternal(_ urlString: String) {

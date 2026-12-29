@@ -430,8 +430,12 @@ class HLSStreamCache:
         src_a = _normalize_audio_codec(src_audio_codec)
         ext_norm = (src_ext or "").lower().lstrip(".")
 
+        # Auto is the companion default. Compatible MP4/M4V/MOV should Direct Play
+        # at Auto as well as Native; 720p/1080p still transcode. An explicit codec
+        # choice (H.264 / HEVC / AV1) keeps HLS so the PC can honor that request.
         direct_play = (
-            quality == "native"
+            quality in ("auto", "native")
+            and req_c == "auto"
             and ext_norm in ("mp4", "m4v", "mov")
             and src_v in client_set
             and src_v in ("h264", "hevc", "av1")
@@ -616,10 +620,12 @@ class HLSStreamCache:
                     "-forced-idr", "1",
                     "-force_key_frames", f"expr:gte(t,n_forced*{int(HLS_SEGMENT_DURATION)})",
                 ]
+            # ultrafast disables CABAC, so libx264 silently emits Constrained Baseline
+            # even with -profile:v high. AVPlayer then sees CODECS=avc1.640029 (High)
+            # and can refuse the fMP4 HLS stream. veryfast keeps CABAC and High.
             return [
                 "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
+                "-preset", "veryfast",
                 "-profile:v", "high",
                 "-level", h264_level,
                 "-pix_fmt", "yuv420p",
@@ -652,8 +658,7 @@ class HLSStreamCache:
             ]
         return [
             "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
+            "-preset", "veryfast",
             "-profile:v", "high",
             "-level", h264_level,
             "-pix_fmt", "yuv420p",
