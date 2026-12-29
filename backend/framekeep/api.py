@@ -41,6 +41,14 @@ from .crypto import (
 )
 from .db import DatabaseManager, ProfileDatabase, search_text
 from .downloads import ModelDownloadManager
+from .grouping_calibration import (
+    active_thresholds,
+    apply_recommended_thresholds,
+    revert_thresholds,
+    run_threshold_sweep,
+    sample_calibration_pairs,
+    save_calibration_label,
+)
 from .actress_cleanup import (
     actress_centroid_and_video_scores,
     apply_actress_split,
@@ -235,6 +243,21 @@ class ActressSplitApplyReq(BaseModel):
     write_exclusions: bool = True
 
 
+class CalibrationLabelReq(BaseModel):
+    video_a: int
+    video_b: int
+    label: str
+    actress_a: Optional[int] = None
+    actress_b: Optional[int] = None
+    score: Optional[float] = None
+    crop_a: Optional[str] = None
+    crop_b: Optional[str] = None
+
+
+class CalibrationApplyReq(BaseModel):
+    thresholds: dict[str, float] = {}
+
+
 class AISettingsUpdateReq(BaseModel):
     model_folder: Optional[str] = None
     reset_model_folder: bool = False
@@ -248,6 +271,12 @@ class AISettingsUpdateReq(BaseModel):
     face_ensemble_enabled: Optional[bool] = None
     filter_male_costars: Optional[bool] = None
     hide_male_costar_groups: Optional[bool] = None
+    enable_exemplar_quality_gate: Optional[bool] = None
+    enable_scene_aware_sampling: Optional[bool] = None
+    enable_costar_dense_sampling: Optional[bool] = None
+    prefer_512d_backbone: Optional[bool] = None
+    clustering_mode: Optional[str] = None
+    grouping_thresholds_json: Optional[str] = None
     enable_rotated_face_detection: Optional[bool] = None
     enable_temporal_tracklets: Optional[bool] = None
     enable_asnorm_graph_clustering: Optional[bool] = None
@@ -3128,6 +3157,86 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 conn.execute("UPDATE actresses SET notes = ?, updated_at = ? WHERE id = ?", (req.notes, now, actress_id))
         return get_actress_detail(actress_id, request, authorization, x_framekeep_profile, x_framekeep_epoch)
 
+    @app.get("/api/grouping/calibration/pairs")
+    def get_calibration_pairs(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            pairs = sample_calibration_pairs(conn)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "pairs": pairs, "thresholds": active_thresholds(rt.config_store)}
+
+    @app.post("/api/grouping/calibration/label")
+    def post_calibration_label(
+        req: CalibrationLabelReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                saved = save_calibration_label(
+                    conn,
+                    video_a=req.video_a,
+                    video_b=req.video_b,
+                    label=req.label,
+                    actress_a=req.actress_a,
+                    actress_b=req.actress_b,
+                    score=req.score,
+                    crop_a=req.crop_a,
+                    crop_b=req.crop_b,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "label": saved}
+
+    @app.post("/api/grouping/calibration/sweep")
+    def post_calibration_sweep(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            result = run_threshold_sweep(db=db, config_store=rt.config_store, profile=ctx.profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
+
+    @app.post("/api/grouping/calibration/apply")
+    def post_calibration_apply(
+        req: CalibrationApplyReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        applied = apply_recommended_thresholds(rt.config_store, req.thresholds)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "thresholds": applied}
+
+    @app.post("/api/grouping/calibration/revert")
+    def post_calibration_revert(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_framekeep_profile: Optional[str] = Header(default=None),
+        x_framekeep_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_framekeep_profile, x_framekeep_epoch)
+        defaults = revert_thresholds(rt.config_store)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "thresholds": defaults}
+
     @app.get("/api/actresses/{actress_id}/split-preview")
     def get_actress_split_preview(
         actress_id: int,
@@ -3634,6 +3743,12 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 "enable_temporal_tracklets": bool(getattr(ai, "enable_temporal_tracklets", True)),
                 "enable_asnorm_graph_clustering": bool(getattr(ai, "enable_asnorm_graph_clustering", True)),
                 "enable_folder_assisted_grouping": bool(getattr(ai, "enable_folder_assisted_grouping", True)),
+                "enable_exemplar_quality_gate": bool(getattr(ai, "enable_exemplar_quality_gate", True)),
+                "enable_scene_aware_sampling": bool(getattr(ai, "enable_scene_aware_sampling", True)),
+                "enable_costar_dense_sampling": bool(getattr(ai, "enable_costar_dense_sampling", True)),
+                "prefer_512d_backbone": bool(getattr(ai, "prefer_512d_backbone", True)),
+                "clustering_mode": str(getattr(ai, "clustering_mode", "legacy_pairwise") or "legacy_pairwise"),
+                "grouping_thresholds_json": str(getattr(ai, "grouping_thresholds_json", "") or ""),
             },
             "secondary_face_model": sec_face_info,
             "face_ensemble_stack": face_stack,
@@ -3676,6 +3791,12 @@ def create_fastapi_app(rt: FramekeepRuntime) -> FastAPI:
                 enable_temporal_tracklets=req.enable_temporal_tracklets,
                 enable_asnorm_graph_clustering=req.enable_asnorm_graph_clustering,
                 enable_folder_assisted_grouping=req.enable_folder_assisted_grouping,
+                enable_exemplar_quality_gate=req.enable_exemplar_quality_gate,
+                enable_scene_aware_sampling=req.enable_scene_aware_sampling,
+                enable_costar_dense_sampling=req.enable_costar_dense_sampling,
+                prefer_512d_backbone=req.prefer_512d_backbone,
+                clustering_mode=req.clustering_mode,
+                grouping_thresholds_json=req.grouping_thresholds_json,
             )
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))

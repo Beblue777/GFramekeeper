@@ -56,6 +56,8 @@ from .crypto import read_profile_asset, write_profile_asset
 from .db import ProfileDatabase
 from .media import check_source_root_availability
 from .sheets import iter_sheet_fullres_tiles, load_sheet_bytes_safe, resolve_sheet_path
+from .face_quality import face_quality_score, observation_is_exemplar_quality
+from .face_sampling import plan_costar_sample_times, plan_scene_sample_times
 from .thumbnails import (
     DetectedFace,
     FaceEngine,
@@ -1634,11 +1636,38 @@ def _pairwise_view_evidence(g1: GroupProfile, g2: GroupProfile) -> dict[str, Any
     }
 
 
+# 512-D primary-backbone merge floors. SFace remains the fallback when no 512-D pack is ready.
+# W600K / AdaFace cosine is typically lower than SFace for the same pair, so these floors sit
+# below the SFace gates while still requiring unboosted agreement.
+BACKBONE_512_STRONG = 0.54
+BACKBONE_512_MULTI = 0.46
+BACKBONE_512_FOLDER = 0.48
+BACKBONE_512_CANDIDATE = 0.36
+BACKBONE_512_VERY_STRONG = 0.60
+SFACE_SANITY_MIN = 0.42
+
+
 def _visual_merge_sim(ev: dict[str, Any], both_multi: bool) -> float:
     """Consensus visual score used for merge gates; falls back to max_sim for legacy evidence."""
     if both_multi:
         return float(ev.get("consensus_sim", ev.get("second_disjoint") or ev["max_sim"]))
     return float(ev.get("consensus_sim", ev["max_sim"]))
+
+
+def _primary_backbone_sim(ev: dict[str, Any], both_multi: bool, prefer_512d: bool = True) -> tuple[float, str]:
+    """Return (score, backbone). Prefer AdaFace, then W600K, then SFace."""
+    sface = _visual_merge_sim(ev, both_multi)
+    if prefer_512d and ev.get("adaface_max_sim") is not None and ev.get("adaface_anchor_sim") is not None:
+        ada = float(ev["adaface_max_sim"] if not both_multi else max(float(ev.get("adaface_second_disjoint") or 0.0), float(ev["adaface_anchor_sim"])))
+        if sface < SFACE_SANITY_MIN and ada < BACKBONE_512_VERY_STRONG:
+            return sface, "sface"
+        return ada, "adaface"
+    if prefer_512d and ev.get("w600k_max_sim") is not None and ev.get("w600k_anchor_sim") is not None:
+        w = float(ev["w600k_max_sim"] if not both_multi else max(float(ev.get("w600k_second_disjoint") or 0.0), float(ev["w600k_anchor_sim"])))
+        if sface < SFACE_SANITY_MIN and w < BACKBONE_512_VERY_STRONG:
+            return sface, "sface"
+        return w, "w600k"
+    return sface, "sface"
 
 
 def _model_conflict(ev: dict[str, Any]) -> bool:
@@ -1810,8 +1839,15 @@ def _retrieve_candidates_0153(
 
     # All backbones use the same owner-aware shortlist. Single-view groups
     # must remain searchable against another group's alternate poses.
-    for model, floor in (("", cand_floor), ("adaface_", 0.30), ("w600k_", 0.32),
-                         ("aux_", max(0.38, cand_floor + 0.02))):
+    has_512 = any(g.adaface_anchor is not None or g.w600k_anchor is not None for g in groups)
+    retrieval_floors = (
+        (("adaface_", BACKBONE_512_CANDIDATE), ("w600k_", BACKBONE_512_CANDIDATE), ("", cand_floor),
+         ("aux_", max(0.38, cand_floor + 0.02)))
+        if has_512 else
+        (("", cand_floor), ("adaface_", 0.30), ("w600k_", 0.32),
+         ("aux_", max(0.38, cand_floor + 0.02)))
+    )
+    for model, floor in retrieval_floors:
         if cancel_check and cancel_check():
             return {}
         idxs = [i for i, g in enumerate(groups)
@@ -1990,6 +2026,7 @@ def cluster_face_groups_0153(
     enable_graph_community: bool = True,
     max_vision_pairs: int = 40,
     enable_folder_assisted_grouping: bool = True,
+    prefer_512d_backbone: bool = True,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> dict[str, Any]:
     """Run iterative multi-pass 0.15.3 / 0.29.0 grouping with multi-backbone 512-D fusion,
@@ -2360,12 +2397,21 @@ def cluster_face_groups_0153(
                     s_ref = float(ev["anchor_sim"])
                     z_asnorm = 0.5 * (((s_ref - mu_u) / sd_u) + ((s_ref - mu_v) / sd_v))
 
-            vis = _visual_merge_sim(ev, both_multi)
-            is_strong = (
-                vis >= strong_single_cos
-                and ev["anchor_sim"] >= (strong_single_cos - 0.06)
-                and (not both_multi or ev["second_disjoint"] >= CONSENSUS_MULTI_VIEW_MIN)
-            )
+            vis, backbone = _primary_backbone_sim(ev, both_multi, prefer_512d=prefer_512d_backbone)
+            sface_anchor_ok = ev["anchor_sim"] >= (strong_single_cos - 0.06)
+            if backbone in ("adaface", "w600k"):
+                is_strong = (
+                    vis >= BACKBONE_512_STRONG
+                    and (sface_anchor_ok or vis >= BACKBONE_512_VERY_STRONG)
+                    and float(ev["max_sim"]) >= SFACE_SANITY_MIN
+                    and (not both_multi or vis >= BACKBONE_512_MULTI)
+                )
+            else:
+                is_strong = (
+                    vis >= strong_single_cos
+                    and sface_anchor_ok
+                    and (not both_multi or ev["second_disjoint"] >= CONSENSUS_MULTI_VIEW_MIN)
+                )
             is_multipose = (
                 both_multi
                 and vis >= multi_pose_best
@@ -3740,7 +3786,7 @@ def _assign_within_video_groups(
     return observations, sorted(same_frame_pairs)
 
 
-FACE_DETECTOR_SCAN_REV = "det0292"
+FACE_DETECTOR_SCAN_REV = "det1102"
 
 
 def scan_video_faces(
@@ -4029,6 +4075,65 @@ def scan_video_faces(
                 already_ts.add(ts_val)
                 if observation_is_clear_frontal(obs) and ts_val not in quality_times:
                     quality_times.append(ts_val)
+            scene_on = bool(getattr(ai_cfg, "enable_scene_aware_sampling", True))
+            costar_on = bool(getattr(ai_cfg, "enable_costar_dense_sampling", True))
+            if scene_on:
+                def _read_gray(ts: float) -> Optional[np.ndarray]:
+                    frame_g = None
+                    if cap.isOpened():
+                        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                        ok_g, f_g = cap.read()
+                        if ok_g and f_g is not None and f_g.size > 0:
+                            frame_g = f_g
+                    if frame_g is None:
+                        frame_g = _extract_frame_ffmpeg(video_path, ts)
+                    if frame_g is None:
+                        return None
+                    return cv2.cvtColor(frame_g, cv2.COLOR_BGR2GRAY) if frame_g.ndim == 3 else frame_g
+
+                for sidx, ts in enumerate(plan_scene_sample_times(duration, already_ts, read_gray=_read_gray, cancel_check=cancel_check)):
+                    if cancel_check and cancel_check():
+                        return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                    frame = None
+                    if cap.isOpened():
+                        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                        ok, f = cap.read()
+                        if ok and f is not None and f.size > 0:
+                            frame = f
+                    if frame is None:
+                        frame = _extract_frame_ffmpeg(video_path, ts)
+                    if frame is None or frame_is_dark_or_blurry(frame):
+                        continue
+                    already_ts.add(round(float(ts), 2))
+                    _collect_from_bgr(frame, "frame", f"{ts:.1f}s", f"v{video_id}:sc{sidx}")
+            if costar_on:
+                by_ts_faces: dict[float, int] = defaultdict(int)
+                for obs in observations:
+                    if obs.get("source_kind") != "frame":
+                        continue
+                    ref = str(obs.get("source_ref") or "")
+                    if not ref.endswith("s"):
+                        continue
+                    try:
+                        by_ts_faces[round(float(ref[:-1]), 2)] += 1
+                    except ValueError:
+                        continue
+                costar_times = [ts for ts, n in by_ts_faces.items() if n >= 2]
+                for cidx, ts in enumerate(plan_costar_sample_times(duration, costar_times, already_ts)):
+                    if cancel_check and cancel_check():
+                        return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
+                    frame = None
+                    if cap.isOpened():
+                        cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                        ok, f = cap.read()
+                        if ok and f is not None and f.size > 0:
+                            frame = f
+                    if frame is None:
+                        frame = _extract_frame_ffmpeg(video_path, ts)
+                    if frame is None or frame_is_dark_or_blurry(frame):
+                        continue
+                    already_ts.add(round(float(ts), 2))
+                    _collect_from_bgr(frame, "frame", f"{ts:.1f}s", f"v{video_id}:cs{cidx}")
             for eidx, ts in enumerate(plan_face_first_sample_times(duration, quality_times, already_ts)):
                 if cancel_check and cancel_check():
                     return {"video_id": video_id, "skipped": True, "cancelled": True, "face_detections": 0}
@@ -6658,8 +6763,11 @@ def auto_group_saved_faces(
         aid = int(ar["id"])
         raw_obs_list = obs_by_actress.pop(aid, [])
         clean_obs_list = [o for o in raw_obs_list if _is_clean_saved_obs(o)]
-        # Never fall back to dirty/occluded crops: leave the group unmerged instead of poisoning the centroid.
-        obs_list = list(clean_obs_list)
+        quality_gate = bool(getattr(ai_cfg, "enable_exemplar_quality_gate", True))
+        exemplar_obs = [o for o in clean_obs_list if observation_is_exemplar_quality(o)] if quality_gate else list(clean_obs_list)
+        # Exemplar-quality crops build the centroid. If none qualify, keep clean crops as secondary-only fallback
+        # rather than dropping the identity; dirty crops never enter.
+        obs_list = list(exemplar_obs) if exemplar_obs else list(clean_obs_list)
         present_ids = {int(o["id"]) for o in obs_list if o.get("id") is not None}
         for o in raw_obs_list:
             oid = int(o.get("id") or 0)
@@ -6903,17 +7011,50 @@ def auto_group_saved_faces(
             reasons = "; ".join(readiness.get("reasons") or []) or "pack is not ready"
             vision_warning = f"Ensemble geometric grouping used (Multi-model Vision Review is not ready: {reasons})."
 
-    result = cluster_face_groups_0153(
-        groups,
-        exclusions=exclusions,
-        vision_pair_reviewer=vision_cb,
-        vision_batch_reviewer=vision_batch_cb,
-        source_roots=source_roots_db,
-        enable_asnorm=enable_asnorm,
-        enable_graph_community=enable_asnorm,
-        enable_folder_assisted_grouping=enable_folder_assisted,
-        cancel_check=cancel_check,
-    )
+    clustering_mode = str(getattr(ai_cfg, "clustering_mode", "legacy_pairwise") or "legacy_pairwise")
+    prefer_512d = bool(getattr(ai_cfg, "prefer_512d_backbone", True))
+    from .grouping_calibration import active_thresholds
+    th = active_thresholds(config_store)
+    global FOLDER_COHERENT_MAX_MIN, SEQ_EXACT_MAX_MIN, STRONG_SINGLE_MERGE_COS
+    FOLDER_COHERENT_MAX_MIN = float(th["folder_coherent_max_min"])
+    SEQ_EXACT_MAX_MIN = float(th["seq_exact_max_min"])
+    STRONG_SINGLE_MERGE_COS = float(th["strong_single_merge_cos"])
+    if clustering_mode == "global_graph":
+        from .graph_cluster import cluster_groups_global_graph
+        must_links: set[tuple[int, int]] = set()
+        with db.read() as conn:
+            if _table_exists(conn, "borderline_suggestions"):
+                for r in conn.execute(
+                    "SELECT actress_a, actress_b FROM borderline_suggestions WHERE status = 'same'"
+                ).fetchall():
+                    must_links.add(_canon_pair(int(r["actress_a"]), int(r["actress_b"])))
+            if _table_exists(conn, "grouping_calibration_labels"):
+                for r in conn.execute(
+                    "SELECT actress_a, actress_b FROM grouping_calibration_labels WHERE label = 'same'"
+                ).fetchall():
+                    if r["actress_a"] and r["actress_b"]:
+                        must_links.add(_canon_pair(int(r["actress_a"]), int(r["actress_b"])))
+        result = cluster_groups_global_graph(
+            groups,
+            exclusions=exclusions,
+            must_links=must_links,
+            sface_floor=float(th["graph_edge_min_sface"]),
+            floor_512=float(th["graph_edge_min_512"]),
+        )
+    else:
+        result = cluster_face_groups_0153(
+            groups,
+            exclusions=exclusions,
+            vision_pair_reviewer=vision_cb,
+            vision_batch_reviewer=vision_batch_cb,
+            source_roots=source_roots_db,
+            enable_asnorm=enable_asnorm,
+            enable_graph_community=enable_asnorm,
+            enable_folder_assisted_grouping=enable_folder_assisted,
+            prefer_512d_backbone=prefer_512d,
+            strong_single_cos=float(th["strong_single_merge_cos"]),
+            cancel_check=cancel_check,
+        )
     with db.tx() as conn:
         persist_borderline_suggestions(conn, list(result.get("borderline_pairs") or []))
         persist_vision_vetoes(conn, list(result.get("vision_vetoes") or []))
@@ -6993,6 +7134,8 @@ def auto_group_saved_faces(
         "asnorm_suppressed": int(result.get("asnorm_suppressed", 0)),
         "asnorm_enabled": enable_asnorm,
         "face_ensemble_stack": stack_info,
+        "clustering_mode": clustering_mode,
+        "prefer_512d_backbone": prefer_512d,
     }
     if vision_warning:
         summary["vision_warning"] = vision_warning

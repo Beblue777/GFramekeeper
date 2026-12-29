@@ -2,6 +2,10 @@
 
 GFramekeep is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
 
+**What's new after 1.0.8**
+
+Face Scan keeps loose detection, then uses a stricter exemplar quality tier for grouping centroids. Sampling can follow scene changes and co-star windows. ArcFace W600K, and AdaFace IR-101 when Ready, are the primary 512-D backbone, with SFace as fallback. AI Settings can switch Auto Grouping to global graph clustering and run an in-app threshold calibration. A Glint360K / ArcFace R100 flagship pack remains a future option until a reliable offline source and license fit are confirmed.
+
 **What's new in 1.0.8**
 
 Auto Grouping keeps a review queue of borderline pairs, named actresses can pin up to five face anchors, and Face Scan samples more densely around clear frontal windows. The Videos tab adds hover scrubbing, multi-select, keyboard controls, and a quick-view drawer. AI Settings uses a status strip and three tabs. PC playback can fall back from direct play to HLS and Continue Watching keeps saved positions.

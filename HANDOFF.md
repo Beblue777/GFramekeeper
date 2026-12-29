@@ -4,6 +4,23 @@ Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Face Scan exemplars, 512-D backbone, global graph, and calibration
+
+**Completed** — Added cleaner Face Scan exemplars, 512-D primary scoring, optional global graph clustering, and in-app threshold calibration. Version pins stay 1.0.8 / companion build 1008. Schema is 15. No installer, patch, or Xcode package was built.
+
+- Face Scan still detects loosely, but grouping centroids prefer exemplar-quality crops (occlusion, yaw/pitch, sharpness, face size, detector score, and a FIQA-blended quality score). Scene-change and co-star windows add extra samples inside the existing budget and `cancel_check`.
+- ArcFace W600K, and AdaFace IR-101 when Ready, are the primary 512-D backbone for retrieval and merge scoring. SFace remains the fallback and a sanity signal. Missing 512-D embeddings backfill from saved crops. Glint360K / ArcFace R100 stays a documented future option.
+- AI Settings → Face & Grouping can switch clustering to global graph (mutual-kNN + Chinese Whispers with must-link / cannot-link). Default remains **legacy pairwise**. Provenance rule is `global_graph`.
+- Threshold calibration labels Same / Different / Skip pairs, sweeps a DB copy for zero false merges then recall, and can apply or revert persisted thresholds. Schema 15 stores `grouping_calibration_labels`.
+
+Touched: `backend/framekeep/face_quality.py`, `backend/framekeep/face_sampling.py`, `backend/framekeep/graph_cluster.py`, `backend/framekeep/grouping_calibration.py`, `backend/framekeep/grouping.py`, `backend/framekeep/db.py`, `backend/framekeep/config.py`, `backend/framekeep/api.py`, `backend/framekeep/__init__.py`, `backend/framekeep/models_registry.py`, `backend/tests/test_v111_scan_graph_and_calibration.py`, schema assertions, `frontend/src/components/AISettingsView.tsx`, `frontend/src/test/grouping-upgrades.test.tsx`, `README.md`, `HANDOFF.md`.
+
+**Current state** — New backend tests in `test_v111_scan_graph_and_calibration.py` passed (9). Frontend Vitest passed 38 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 215 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Live preview confirmed clustering-mode highlight, calibration crops, Same/Different/Skip, sweep metrics, and apply/revert.
+
+**Next step** — On Windows with the real catalogue: download AdaFace IR-101 if wanted, run Auto-group once so missing 512-D embeddings backfill, label calibration pairs, apply recommended thresholds if the sweep shows zero false merges, then optionally switch clustering to Global graph and re-run Auto-group. Package only if the user asks.
+
+**Watchouts** — Existing schema-14 databases migrate to 15 on open. Face Scan revision is now `det1102`, so the next scan refreshes sampling. 512-D strong merge floor is 0.54, with SFace sanity 0.42 unless 512-D is at least 0.60. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
 ### Stricter Auto Grouping, Vision veto, and lumped-actress cleanup
 
 **Completed** — Tightened Face Scan grouping so distinct actresses are less likely to be lumped together, and added cleanup tools for already-contaminated actress cards. Version pins stay 1.0.8 / companion build 1008. Schema is 14. No installer, patch, or Xcode package was built.

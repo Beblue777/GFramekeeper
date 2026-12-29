@@ -597,6 +597,28 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_merge_events_absorbed ON grouping_merge_events(absorbed_id)",
         ],
     ),
+    (
+        15,
+        "Grouping calibration labels for in-app threshold tuning",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS grouping_calibration_labels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_a INTEGER NOT NULL,
+                video_b INTEGER NOT NULL,
+                actress_a INTEGER,
+                actress_b INTEGER,
+                label TEXT NOT NULL,
+                score REAL,
+                crop_a TEXT,
+                crop_b TEXT,
+                created_at REAL NOT NULL,
+                UNIQUE(video_a, video_b)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_calibration_label ON grouping_calibration_labels(label, created_at DESC)",
+        ],
+    ),
 ]
 
 
