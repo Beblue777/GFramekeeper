@@ -16,11 +16,38 @@ Updated 29 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 Touched: `backend/framekeep/appearance.py`, `backend/framekeep/grouping_adapter.py`, `backend/framekeep/prototypes.py`, `backend/framekeep/vector_index.py`, `backend/framekeep/incremental_grouping.py`, `backend/framekeep/hwaccel.py`, `backend/framekeep/face_scan_queue.py`, `backend/framekeep/grouping.py`, `backend/framekeep/graph_cluster.py`, `backend/framekeep/actress_cleanup.py`, `backend/framekeep/db.py`, `backend/framekeep/config.py`, `backend/framekeep/api.py`, `backend/framekeep/__init__.py`, `backend/tests/test_v112_body_adapter_index_queue.py`, schema assertions, `scripts/bench_incremental_grouping.py`, `frontend/src/components/AISettingsView.tsx`, `frontend/src/components/ActressesView.tsx`, `frontend/src/components/JobStatusView.tsx`, `frontend/src/test/adapter-queue.test.tsx`, `HANDOFF.md`.
 
-**Current state** — New backend tests in `test_v112_body_adapter_index_queue.py` passed (8). Frontend Vitest passed 39 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM: 223 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Synthetic 5k benchmark: incremental 0.79s, full 1.12s, batched 512-D scoring 0.0011s vs unbatched 0.085s, numpy index. Live preview confirmed the new Face & Grouping toggles, adapter Retrain/Reset, and queue pause/resume notices.
+**Current state** — Merged latest `main`, including the iOS HLS playlist fix. The only conflict was `HANDOFF.md`, resolved by keeping both new sections. New backend tests in `test_v112_body_adapter_index_queue.py` passed (8). Frontend Vitest passed 40 tests after merging `main`. `tsc && vite build` passed. Full backend pytest on this Linux VM before the merge: 223 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. Synthetic 5k benchmark: incremental 0.79s, full 1.12s, batched 512-D scoring 0.0011s vs unbatched 0.085s, numpy index. Live preview confirmed the new Face & Grouping toggles, adapter Retrain/Reset, and queue pause/resume notices.
 
 **Next step** — On Windows: leave the new defaults on, label at least 6 Same and 6 Different pairs then Retrain, run Face Scan so incremental grouping and 512-D backfill run, and use Job Status to pause/resume the queue. Switch to full Auto-group when you want a catalogue-wide regroup. Package only if the user asks.
 
 **Watchouts** — Existing schema-15 databases migrate to 16 on open. Face Scan revision is now `det1103`. Adapter stays inactive until the label minimum and held-out guard pass. Body cues never cross videos. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
+
+### iOS in-app player stream error
+
+**Completed** — Fixed companion in-app playback failing as soon as the user opened a video. Version pins stay 1.0.8 / companion build 1008. Schema stays 15. No installer, patch, or Xcode package was built.
+
+Root cause, reproduced on this Linux worker with the same `POST /api/videos/{id}/stream-url` payload the iOS client sends (`quality=auto`, `container=fmp4`, `supported_codecs`, `force_hls` omitted):
+
+- Catalogue videos are at least 120 seconds, so every HLS variant playlist is larger than 1 KiB. `GZipMiddleware` compressed `application/vnd.apple.mpegurl` when the client sent `Accept-Encoding: gzip`. A live 180s playlist was 4410 bytes identity and 353 bytes gzip.
+- Default iOS quality is Auto, and Auto previously skipped Direct Play, so even H.264/HEVC MP4 files went through HLS.
+- HTTPS playback is fetched by `LocalPinnedHLSProxy`. `URLSession` auto-decompresses gzip and can keep `Content-Encoding: gzip` plus the compressed `Content-Length`. The proxy forwarded those headers with the inflated body, so AVPlayer truncated the playlist and failed to open the stream. httpx reproduced the same mismatch: `Content-Length: 353` with a 4410-byte decompressed body.
+- CPU `libx264 -preset ultrafast` also ignored `-profile:v high` and emitted Constrained Baseline while the master playlist advertised `avc1.640029`.
+
+Fix:
+
+- HLS playlists are excluded from gzip. Variant playlists now return identity bytes whose `Content-Length` matches the body.
+- Auto and Native Direct Play compatible MP4/M4V/MOV (H.264/HEVC/AV1 + AAC). 720p/1080p and explicit codec choices still use HLS. Direct Play failure still falls back to HLS with `force_hls`.
+- The pinned proxy requests `Accept-Encoding: identity` and drops mismatched gzip length headers if a compressed response still arrives.
+- libx264 HLS now uses `veryfast` so High profile matches the advertised CODECS string.
+- The player error screen names Direct Play vs HLS and offers Retry, Open in VLC, and Open in Infuse.
+
+Touched: `backend/framekeep/api.py`, `backend/framekeep/streaming.py`, `backend/tests/test_v112_ios_playback_contract.py`, `companion/GFramekeep/GFramekeep/Playback/VideoPlayerView.swift`, `companion/GFramekeep/GFramekeep/Playback/PinnedHLSResourceLoader.swift`, `HANDOFF.md`.
+
+**Current state** — New backend tests in `test_v112_ios_playback_contract.py` passed (3). Frontend Vitest passed 39 tests. `tsc && vite build` passed. Full backend pytest on this Linux VM after rebasing onto the Screenshot Sheet change: 219 passed, 18 failed, 1 skipped. The failures are the existing VM limits: missing gitignored ONNX/CLIP weights, `h264_nvenc` without CUDA, and a few model-dependent tagging checks. iOS was not compiled; the Swift edits still need a Mac/Xcode build.
+
+**Next step** — On a Mac, compile the companion, pair with the updated PC worker, and play an H.264 MP4, an HEVC MP4, and an MKV/incompatible file in the in-app player at Auto. Confirm Direct Play for the MP4s, HLS for the incompatible file, seek/resume, and that a forced failure shows Retry plus VLC/Infuse. Package only if the user asks.
+
+**Watchouts** — Existing schema-15 databases are unchanged. iOS callers still leave `force_hls` false on the first request. Do not add a `.swift` file. Always use GFramekeep in UI copy. No version bump and no packaging scripts were run.
 
 ### Video Details Screenshot Sheet full resolution
 
