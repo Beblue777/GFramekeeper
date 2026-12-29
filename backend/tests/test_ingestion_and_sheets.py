@@ -4,6 +4,7 @@ sidecar detection on unchanged videos, thumbnails, and chronological screenshot 
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -195,6 +196,12 @@ def test_screenshot_sheets_cadence_portrait_partial_rows_legacy_and_same_filenam
     assert full_resp.status_code == 200
     assert prev_resp.status_code == 200
     assert len(full_resp.content) > len(prev_resp.content)
+    full_im = Image.open(io.BytesIO(full_resp.content))
+    prev_im = Image.open(io.BytesIO(prev_resp.content))
+    assert full_im.size == (s1["meta"]["total_w"], s1["meta"]["total_h"])
+    assert prev_im.size[0] <= 960
+    assert prev_im.size[1] <= 3200
+    assert prev_im.size[0] < full_im.size[0] or prev_im.size[1] < full_im.size[1]
 
     # Known geometry yields exact panel_count tiles (excludes blank cells & captions!)
     arr = np.frombuffer(full_resp.content, dtype=np.uint8)
