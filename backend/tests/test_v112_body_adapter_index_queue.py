@@ -40,10 +40,10 @@ def _with_cos(base: np.ndarray, target_cos: float, seed: int) -> np.ndarray:
 
 
 def test_schema_fresh_and_15_to_16(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION == 17
     db = ProfileDatabase("default", tmp_path / "fresh.db", encrypted=False)
     try:
-        assert db.schema_version == 16
+        assert db.schema_version == 17
         with db.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             cols = {r[1] for r in conn.execute("PRAGMA table_info(face_observations)")}
@@ -66,7 +66,7 @@ def test_schema_fresh_and_15_to_16(tmp_path: Path) -> None:
     raw.close()
     migrated = ProfileDatabase("default", db_path, encrypted=False)
     try:
-        assert migrated.schema_version == 16
+        assert migrated.schema_version == 17
         with migrated.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "face_scan_queue" in names
@@ -130,6 +130,8 @@ def test_prototypes_and_anti_bridge() -> None:
     )
     best = float(np.max(np.stack([a, other]) @ np.stack([_with_cos(a, 0.95, 4), _with_cos(a, 0.93, 5)]).T))
     assert mixed < best
+    # Prototype-max alone is not a merge score.
+    assert mixed <= best - 0.01 or mixed < 0.90
 
 
 def _seed_group_db(tmp_path: Path) -> tuple[ProfileDatabase, ConfigStore]:
@@ -172,6 +174,7 @@ def test_incremental_matches_full_and_index_sync(tmp_path: Path) -> None:
             full_ids = [r[0] for r in conn.execute("SELECT primary_actress_id FROM videos ORDER BY id")]
         db2, cfg2 = _seed_group_db(tmp_path / "inc")
         try:
+            cfg2.update_ai(enable_incremental_grouping=True)
             inc = incremental_group_saved_faces(db=db2, config_store=cfg2, profile="default", full_regroup=False)
             assert inc["grouping_mode"] == "incremental"
             with db2.read() as conn:
@@ -246,7 +249,7 @@ def test_adapter_and_queue_api(tmp_path: Path) -> None:
     try:
         settings = client.get("/api/ai/settings").json()["settings"]
         assert settings["enable_body_cues"] is True
-        assert settings["enable_incremental_grouping"] is True
+        assert settings["enable_incremental_grouping"] is False
         put = client.put("/api/ai/settings", json={"enable_body_cues": False, "enable_face_scan_queue": True})
         assert put.status_code == 200
         assert put.json()["settings"]["enable_body_cues"] is False

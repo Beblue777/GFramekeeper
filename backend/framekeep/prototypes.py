@@ -8,6 +8,8 @@ import numpy as np
 
 MAX_PROTOTYPES = 5
 MIN_PROTOTYPE_SPLIT = 0.42
+CONSENSUS_SECOND_MIN = 0.46
+CONSENSUS_SLACK = 0.04
 
 
 def _l2(vec: np.ndarray) -> np.ndarray:
@@ -37,7 +39,6 @@ def build_prototypes(
     k = int(min(max_k, max(1, len(mat))))
     if len(mat) <= k and not seeds:
         return mat
-    # Greedy farthest-point medoids, starting from pinned seeds when present.
     chosen: list[int] = []
     if seeds:
         for seed in seeds[:max_k]:
@@ -58,6 +59,7 @@ def build_prototypes(
 
 
 def prototype_similarity(query: np.ndarray, prototypes: np.ndarray) -> float:
+    """Best prototype cosine. Callers that merge identities must use consensus instead."""
     if prototypes is None or len(prototypes) == 0:
         return 0.0
     q = _l2(query)
@@ -70,17 +72,35 @@ def prototype_similarity(query: np.ndarray, prototypes: np.ndarray) -> float:
 
 
 def consensus_prototype_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Best prototype match, but require a second prototype agreement when both sides have 2+."""
+    """True consensus: a single lucky prototype cannot carry a merge.
+
+    When both sides have 2+ prototypes, the second-best pair must also agree.
+    A one-prototype side still cannot beat the other side's centroid by more
+    than CONSENSUS_SLACK.
+    """
     if a is None or b is None or len(a) == 0 or len(b) == 0:
         return 0.0
-    sims = np.asarray(a, dtype=np.float32) @ np.asarray(b, dtype=np.float32).T
+    left = np.asarray(a, dtype=np.float32)
+    right = np.asarray(b, dtype=np.float32)
+    if left.ndim == 1:
+        left = left.reshape(1, -1)
+    if right.ndim == 1:
+        right = right.reshape(1, -1)
+    if left.shape[1] != right.shape[1]:
+        return 0.0
+    sims = left @ right.T
     best = float(np.max(sims))
-    if len(a) >= 2 and len(b) >= 2:
+    left_cent = _l2(np.mean(left, axis=0))
+    right_cent = _l2(np.mean(right, axis=0))
+    centroid = float(np.dot(left_cent, right_cent))
+    if len(left) >= 2 and len(right) >= 2:
         flat = np.sort(sims.reshape(-1))
         second = float(flat[-2]) if flat.size >= 2 else best
-        # One lucky prototype cannot bridge two people.
-        return min(best, max(second, best - 0.08))
-    return best
+        if second < CONSENSUS_SECOND_MIN:
+            return min(best, centroid, second)
+        return min(best, max(second, centroid))
+    # One prototype may not outrun the centroid match.
+    return min(best, centroid + CONSENSUS_SLACK)
 
 
 def persist_actress_prototypes(conn: Any, actress_id: int, prototypes: np.ndarray, crops: Optional[list[str]] = None) -> None:
@@ -113,6 +133,18 @@ def load_actress_prototypes(conn: Any, actress_id: int) -> list[dict[str, Any]]:
             "crop_asset_rel": r["crop_asset_rel"],
         })
     return out
+
+
+def load_prototype_matrix(conn: Any, actress_id: int) -> Optional[np.ndarray]:
+    rows = load_actress_prototypes(conn, actress_id)
+    if not rows:
+        return None
+    mats = [np.asarray(r["embedding"], dtype=np.float32).reshape(-1) for r in rows]
+    dim = mats[0].shape[0]
+    mats = [m for m in mats if m.shape[0] == dim]
+    if not mats:
+        return None
+    return np.stack([_l2(m) for m in mats], axis=0)
 
 
 def _table_exists(conn: Any, name: str) -> bool:

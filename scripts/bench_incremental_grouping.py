@@ -31,6 +31,7 @@ def main() -> None:
     tmp.mkdir(parents=True, exist_ok=True)
     db = ProfileDatabase("default", tmp / "bench.db", encrypted=False)
     cfg = ConfigStore(tmp / "cfg")
+    cfg.update_ai(enable_incremental_grouping=True)
     n = 5000
     embs = _unit_rows(n, 128, 7)
     now = time.time()

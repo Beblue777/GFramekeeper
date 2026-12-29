@@ -641,6 +641,12 @@ class FaceEngine:
         except Exception:
             return True
 
+    def _gpu_batching_enabled(self) -> bool:
+        try:
+            return bool(getattr(self.registry.config_store.config.ai, "enable_gpu_batching", True))
+        except Exception:
+            return True
+
     def _pack_file_path(self, pack_id: str, filename: str) -> Optional[str]:
         import time as _time
         key = (pack_id, filename)
@@ -1243,6 +1249,63 @@ class FaceEngine:
             return None, 0.0
         return (fused / fn).astype(np.float32), avg_norm
 
+    def _embed_512_batch(
+        self,
+        sess: Optional[Any],
+        crops: list[np.ndarray],
+        *,
+        is_bgr: bool,
+    ) -> list[tuple[Optional[np.ndarray], float]]:
+        """Batch W600K/AdaFace crops, including flip TTA, with per-crop fallback."""
+        if sess is None or not crops:
+            return [(None, 0.0) for _ in crops]
+        try:
+            prepped = []
+            for crop in crops:
+                img = crop
+                if img is None or getattr(img, "size", 0) == 0:
+                    prepped.append(None)
+                    continue
+                if img.shape[0] != 112 or img.shape[1] != 112:
+                    img = cv2.resize(img, (112, 112), interpolation=cv2.INTER_LINEAR)
+                arr = img if is_bgr else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                norm = (arr.astype(np.float32) - 127.5) / 127.5
+                chw = np.transpose(norm, (2, 0, 1)).astype(np.float32)
+                flipped = np.transpose(((cv2.flip(img, 1) if is_bgr else cv2.cvtColor(cv2.flip(img, 1), cv2.COLOR_BGR2RGB)).astype(np.float32) - 127.5) / 127.5, (2, 0, 1)).astype(np.float32)
+                prepped.append((chw, flipped))
+            valid = [i for i, item in enumerate(prepped) if item is not None]
+            out: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0) for _ in crops]
+            if not valid:
+                return out
+            batch = np.stack([prepped[i][0] for i in valid] + [prepped[i][1] for i in valid], axis=0)
+            in_name = sess.get_inputs()[0].name
+            with self._infer_lock:
+                raw = np.asarray(sess.run(None, {in_name: batch})[0], dtype=np.float32)
+            if raw.ndim < 2 or raw.shape[0] != len(valid) * 2:
+                raise RuntimeError("unexpected batch shape")
+            half = len(valid)
+            for j, idx in enumerate(valid):
+                v1 = raw[j].reshape(-1)
+                v2 = raw[half + j].reshape(-1)
+                n1 = float(np.linalg.norm(v1))
+                n2 = float(np.linalg.norm(v2))
+                if n1 <= 1e-8 or n2 <= 1e-8:
+                    continue
+                fused = (v1 / n1) + (v2 / n2)
+                fn = float(np.linalg.norm(fused))
+                if fn <= 1e-8:
+                    continue
+                out[idx] = ((fused / fn).astype(np.float32), 0.5 * (n1 + n2))
+            return out
+        except Exception:
+            fallback = []
+            for crop in crops:
+                try:
+                    fallback.append(self._embed_512_with_flip_tta(sess, crop, is_bgr=is_bgr))
+                except Exception:
+                    fallback.append((None, 0.0))
+            return fallback
+
     def embed_w600k(self, aligned_bgr: np.ndarray) -> tuple[Optional[np.ndarray], float]:
         sess = self._ensure_w600k()
         if sess is None or aligned_bgr is None or aligned_bgr.size == 0:
@@ -1630,11 +1693,36 @@ class FaceEngine:
                 vals = self.estimate_female_prob_batch([crops_bgr[i] for i in role_idxs], batch_size=16)
                 for idx, val in zip(role_idxs, vals):
                     role_results[idx] = val
+        w_batch: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0)] * n
+        a_batch: list[tuple[Optional[np.ndarray], float]] = [(None, 0.0)] * n
+        if ensemble_on and self._gpu_batching_enabled():
+            w_idxs = [i for i in range(n) if need_w600k[i]]
+            a_idxs = [i for i in range(n) if need_adaface[i]]
+            if w_idxs:
+                w_batch_vals = self._embed_512_batch(
+                    self._ensure_w600k(), [crops_bgr[i] for i in w_idxs], is_bgr=False
+                )
+                for idx, val in zip(w_idxs, w_batch_vals):
+                    w_batch[idx] = val
+            if a_idxs:
+                with self._lock:
+                    ada_bgr = self._adaface_is_bgr
+                a_batch_vals = self._embed_512_batch(
+                    self._ensure_adaface(), [crops_bgr[i] for i in a_idxs], is_bgr=ada_bgr
+                )
+                for idx, val in zip(a_idxs, a_batch_vals):
+                    a_batch[idx] = val
         out: list[dict[str, Any]] = []
         for i in range(n):
             crop = crops_bgr[i]
-            w_vec, w_norm = self.embed_w600k(crop) if (ensemble_on and need_w600k[i]) else (None, 0.0)
-            a_vec, a_norm = self.embed_adaface(crop) if (ensemble_on and need_adaface[i]) else (None, 0.0)
+            if ensemble_on and need_w600k[i]:
+                w_vec, w_norm = w_batch[i] if self._gpu_batching_enabled() else self.embed_w600k(crop)
+            else:
+                w_vec, w_norm = None, 0.0
+            if ensemble_on and need_adaface[i]:
+                a_vec, a_norm = a_batch[i] if self._gpu_batching_enabled() else self.embed_adaface(crop)
+            else:
+                a_vec, a_norm = None, 0.0
             occ = occ_results[i]
             fp = role_results[i]
             emb_norm = a_norm if a_norm > 0.0 else w_norm

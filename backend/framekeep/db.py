@@ -664,6 +664,13 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             """,
         ],
     ),
+    (
+        17,
+        "Per-dimension grouping adapter weights",
+        [
+            "ALTER TABLE grouping_adapter ADD COLUMN dim INTEGER NOT NULL DEFAULT 0",
+        ],
+    ),
 ]
 
 

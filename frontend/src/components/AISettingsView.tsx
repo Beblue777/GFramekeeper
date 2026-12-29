@@ -195,7 +195,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     setEnableBodyCues(res.settings.enable_body_cues !== false);
     setEnableAdapter(res.settings.enable_grouping_adapter !== false);
     setEnablePrototypes(res.settings.enable_multi_prototypes !== false);
-    setEnableIncremental(res.settings.enable_incremental_grouping !== false);
+    setEnableIncremental(res.settings.enable_incremental_grouping === true);
     setEnableScanQueue(res.settings.enable_face_scan_queue !== false);
     setEnableHwaccel(res.settings.enable_hwaccel_frames !== false);
     setEnableGpuBatch(res.settings.enable_gpu_batching !== false);
@@ -970,7 +970,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 checked={enableIncremental}
                 testId="ai-incremental-toggle"
                 title="Incremental Auto-group"
-                subtitle="After Face Scan, match only new or changed videos. Full Auto-group stays available."
+                subtitle="Optional faster match for new videos. Off by default so Face Scan uses the full Auto-group gates."
                 onChange={(next) => {
                   setEnableIncremental(next);
                   saveSettings({ enable_incremental_grouping: next });

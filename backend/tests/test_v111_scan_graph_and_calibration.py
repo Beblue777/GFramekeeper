@@ -115,10 +115,10 @@ def _seed_obs(conn: Any, video_id: int, actress_id: int, emb: np.ndarray, *, w60
 
 
 def test_schema_fresh_init_and_14_to_15(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION == 17
     db = ProfileDatabase("default", tmp_path / "fresh.db", encrypted=False)
     try:
-        assert db.schema_version == 16
+        assert db.schema_version == 17
         with db.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "grouping_calibration_labels" in names
@@ -135,7 +135,7 @@ def test_schema_fresh_init_and_14_to_15(tmp_path: Path) -> None:
     raw.close()
     migrated = ProfileDatabase("default", db_path, encrypted=False)
     try:
-        assert migrated.schema_version == 16
+        assert migrated.schema_version == 17
         with migrated.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "grouping_calibration_labels" in names
