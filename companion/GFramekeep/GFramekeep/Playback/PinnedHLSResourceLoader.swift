@@ -258,6 +258,9 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
         upstreamReq.httpMethod = method
         upstreamReq.timeoutInterval = 120
         upstreamReq.cachePolicy = .reloadIgnoringLocalCacheData
+        // Ask for identity bytes. URLSession would otherwise gunzip HLS playlists and
+        // may keep the compressed Content-Length, which truncates the body AVPlayer sees.
+        upstreamReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
@@ -332,7 +335,12 @@ final class LocalPinnedHLSProxy: NSObject, URLSessionDataDelegate, @unchecked Se
         if let cr = http.value(forHTTPHeaderField: "Content-Range") {
             headerBlock += "Content-Range: \(cr)\r\n"
         }
-        if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+        let encoding = (http.value(forHTTPHeaderField: "Content-Encoding") ?? "").lowercased()
+        let urlSessionDecodedBody = encoding.contains("gzip") || encoding.contains("deflate")
+        // If URLSession already inflated the body, the original Content-Length is wrong
+        // and Content-Encoding must not be forwarded. Connection: close lets AVPlayer
+        // read until EOF. Uncompressed Direct Play / Range replies still send length.
+        if !urlSessionDecodedBody, let cl = http.value(forHTTPHeaderField: "Content-Length") {
             headerBlock += "Content-Length: \(cl)\r\n"
         }
         headerBlock += "Accept-Ranges: bytes\r\n"
