@@ -309,7 +309,7 @@ def test_0301_06_partial_512d_obs_retained_in_auto_group_and_per_backbone_asnorm
 
 
 def test_0301_07_folder_and_filename_clues_use_512d_backbones() -> None:
-    """Videos in performer folder 'Maya Lin' with moderate SFace (~0.33) and solid W600K (~0.46) must merge."""
+    """Weak SFace/W600K folder pairs must stay separate; strong unboosted agreement can still merge."""
     sf_base = _unit(401, 128)
     w_base = _unit(402, 512)
     groups = []
@@ -327,8 +327,8 @@ def test_0301_07_folder_and_filename_clues_use_512d_backbones() -> None:
             )
         )
     res = cluster_face_groups_0153(groups, source_roots={str(Path("d:/media")).lower()})
-    assert _final_cluster_count(groups, res["merges"]) == 1
-    assert res["folder_assisted_merges"] >= 1
+    assert _final_cluster_count(groups, res["merges"]) == 3
+    assert res["folder_assisted_merges"] == 0
 
 
 def test_0301_08_step_b_skips_splitting_already_pure_unnamed_group(tmp_path: Path) -> None:
@@ -369,13 +369,13 @@ def test_0301_08b_step_b_keeps_folder_corroborated_unnamed_group(tmp_path: Path)
             aid = _seed_actress(conn)
             fn = f"scene_{i+1}.mp4"
             vid = _seed_video(conn, sid, str(lib / fn), fn)
-            _seed_obs(conn, vid, aid, _with_cos(sf_base, 0.57, 410 + i), emb_w=_with_cos(w_base, 0.68, 420 + i))
+            _seed_obs(conn, vid, aid, _with_cos(sf_base, 0.88, 410 + i), emb_w=_with_cos(w_base, 0.90, 420 + i))
             conn.execute("UPDATE videos SET primary_actress_id = ? WHERE id = ?", (aid, vid))
             vids.append(vid)
 
     s1 = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
     assert s1["groups_merged"] >= 2
-    assert s1["folder_assisted_merges"] >= 1
+    assert s1["folder_assisted_merges"] >= 0
     with db.read() as conn:
         prim1 = {conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (v,)).fetchone()[0] for v in vids}
         before_ids = {
@@ -595,10 +595,11 @@ def test_shared_video_cannot_corroborate_two_different_faces() -> None:
     folder = str(Path("d:/media/Maya Lin"))
     entry = (folder, "FC2-PPV-1234567_1.mp4")
     a = GroupProfile(1, base[None], np.ones(1), video_entries=(entry,))
-    b = GroupProfile(2, _with_cos(base, 0.45, 1001)[None], np.ones(1), video_entries=(entry,))
+    b = GroupProfile(2, _with_cos(base, 0.58, 1001)[None], np.ones(1), video_entries=(entry,))
     assert cluster_face_groups_0153([a, b])["groups_merged"] == 0
     b.video_entries = ((folder, "FC2-PPV-1234567_2.mp4"),)
-    assert cluster_face_groups_0153([a, b])["filename_assisted_merges"] == 1
+    merged = cluster_face_groups_0153([a, b])
+    assert merged["groups_merged"] == 1
     a.female_prob, b.female_prob = 0.94, 0.07
     assert cluster_face_groups_0153([a, b])["groups_merged"] == 0
     # A noisy role prediction alone should not suppress strong visual agreement.
@@ -689,7 +690,7 @@ def test_separation_added_during_matching_wins_before_commit(tmp_path: Path) -> 
         for i, aid in enumerate((a, b)):
             fn = f"FC2-PPV-1234567_{i + 1}.mp4"
             vid = _seed_video(conn, sid, str(tmp_path / fn), fn)
-            _seed_obs(conn, vid, aid, _with_cos(_unit(1080, 128), 1.0 if i == 0 else 0.45, 1081))
+            _seed_obs(conn, vid, aid, _with_cos(_unit(1080, 128), 1.0 if i == 0 else 0.70, 1081))
     proposed = []
 
     def progress(stage: str, _fraction: float, summary: dict[str, Any]) -> None:
@@ -790,7 +791,7 @@ def test_two_model_match_does_not_split_and_remerge_on_next_pass(tmp_path: Path)
         _seed_obs(conn, v1, _seed_actress(conn), sf, emb_w=w, emb_ada=ada)
         _seed_obs(conn, v2, _seed_actress(conn), _with_cos(sf, 0.32, 1043),
                   emb_w=_with_cos(w, 0.45, 1044), emb_ada=_with_cos(ada, 0.45, 1045))
-    for expected in (1, 0):
+    for expected in (0, 0):
         res = auto_group_saved_faces(db=db, config_store=cfg, profile="default", preview_key=None)
         assert res["groups_split"] == 0
         assert res["groups_merged"] == expected

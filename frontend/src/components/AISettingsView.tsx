@@ -121,6 +121,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [enableRotatedDetection, setEnableRotatedDetection] = useState(true);
   const [enableTemporalTracklets, setEnableTemporalTracklets] = useState(true);
   const [enableAsnormGraph, setEnableAsnormGraph] = useState(true);
+  const [enableFolderAssisted, setEnableFolderAssisted] = useState(true);
   const [faceStack, setFaceStack] = useState<FaceEnsembleStack | null>(null);
   const [packs, setPacks] = useState<ModelPack[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadStatus>>({});
@@ -173,6 +174,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     setEnableRotatedDetection(res.settings.enable_rotated_face_detection !== false);
     setEnableTemporalTracklets(res.settings.enable_temporal_tracklets !== false);
     setEnableAsnormGraph(res.settings.enable_asnorm_graph_clustering !== false);
+    setEnableFolderAssisted(res.settings.enable_folder_assisted_grouping !== false);
     setFaceStack(res.face_ensemble_stack || null);
     setAutoCheckUpdates(res.settings.auto_check_model_updates !== false);
     setLastUpdateCheckAt(res.settings.last_model_update_check_at ?? null);
@@ -876,10 +878,20 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 }}
               />
               <ToggleRow
+                checked={enableFolderAssisted}
+                testId="ai-folder-assisted-toggle"
+                title="Folder-assisted grouping"
+                subtitle="Uses performer folders and filename patterns. Turn off for studio or series folders that mix actresses."
+                onChange={(next) => {
+                  setEnableFolderAssisted(next);
+                  saveSettings({ enable_folder_assisted_grouping: next });
+                }}
+              />
+              <ToggleRow
                 checked={useVisionForFaces}
                 testId="ai-face-review-checkbox"
                 title="Multi-model Vision Review"
-                subtitle="Checks up to 40 borderline face pairs during Auto Grouping"
+                subtitle="Checks up to 40 borderline face pairs during Auto Grouping, and can veto a weak merge"
                 extra={(
                   <span className={`badge ${multiModelReady ? 'badge-green' : 'badge-warn'}`}>
                     {multiModelReady ? 'Ready' : visionRuntimeAvailable ? 'Needs Multi-model pack' : 'Runtime missing'}

@@ -575,6 +575,28 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_anchor_faces_actress ON actress_anchor_faces(actress_id)",
         ],
     ),
+    (
+        14,
+        "Merge provenance for Auto Grouping diagnostics",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS grouping_merge_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                winner_id INTEGER NOT NULL,
+                absorbed_id INTEGER NOT NULL,
+                rule TEXT NOT NULL,
+                score REAL NOT NULL DEFAULT 0,
+                max_sim REAL NOT NULL DEFAULT 0,
+                anchor_sim REAL NOT NULL DEFAULT 0,
+                consensus_sim REAL NOT NULL DEFAULT 0,
+                details_json TEXT,
+                created_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_merge_events_winner ON grouping_merge_events(winner_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_merge_events_absorbed ON grouping_merge_events(absorbed_id)",
+        ],
+    ),
 ]
 
 
