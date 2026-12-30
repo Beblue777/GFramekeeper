@@ -1,11 +1,13 @@
-# Third-Party Licenses & Notices — GFramekeep 0.30.2
+# Third-Party Licenses & Notices — vHotpot 1.0.9
 
-GFramekeep bundles or integrates the following open-source runtimes, libraries, fonts, and AI models. Full upstream license texts are preserved in `licenses/` and the corresponding runtime directories.
+vHotpot bundles or integrates the following open-source runtimes, libraries, fonts, and AI models. Full upstream license texts are preserved in `licenses/` and the corresponding runtime directories.
 
 ## Desktop Shell & UI
 - **Tauri v2** (`tauri`, `wry`, `tao`, `tauri-winres`) — Apache-2.0 / MIT — https://tauri.app
 - **React 18** (`react`, `react-dom`) — MIT — https://react.dev
 - **Lucide Icons** (`lucide-react`) — ISC — https://lucide.dev
+- **Motion** (`motion`) — MIT — https://motion.dev
+- **NumberFlow** (`@number-flow/react`) — MIT — https://number-flow.barvian.me
 - **DM Sans** (Google Fonts) — SIL Open Font License 1.1 (OFL-1.1) — https://fonts.google.com/specimen/DM+Sans
 - **Instrument Serif** (Google Fonts) — SIL Open Font License 1.1 (OFL-1.1) — https://fonts.google.com/specimen/Instrument+Serif
 - **Microsoft Edge WebView2** (Windows system runtime / loader) — Microsoft Software License Terms

@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.grouping import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.grouping import (
     GroupProfile,
     _assign_within_video_groups,
     _emb_to_bytes,
@@ -80,7 +80,7 @@ def test_within_video_sheet_anchoring_rejects_unrelated_costar_and_deduplicates_
 
 def test_hard_exclusions_anti_chaining_offline_grouping_and_manual_protections(tmp_path: Path):
     rng = np.random.default_rng(202)
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_grp")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_grp")
     client = TestClient(rt.app)
     db = rt.db_for("default")
 
@@ -333,13 +333,13 @@ def test_benchmark_160_videos_sheet_lift_and_400_face_multi_pose_and_15024_scale
 
 def test_face_scan_gracefully_handles_missing_llama_runtime_and_pairing_autostarts_lan(tmp_path: Path, monkeypatch):
     import socket
-    from framekeep.vision_ai import LlamaServerBackend
+    from vhotpot.vision_ai import LlamaServerBackend
 
     # Simulate a borderline pair when llama-server runtime is unavailable;
     # grouping and folder face scan must succeed via SFace without crashing.
     monkeypatch.setattr(LlamaServerBackend, "is_runtime_available", lambda self, model_dir=None: False)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_resilient")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_resilient")
     rt.config_store.update_ai(use_vision_for_faces=True, review_mode="selective")
 
     rng = np.random.default_rng(707)
@@ -393,7 +393,7 @@ def test_face_scan_gracefully_handles_missing_llama_runtime_and_pairing_autostar
     assert pair_res.status_code == 200
     pair_payload = pair_res.json()
     pairing = pair_payload.get("pairing", pair_payload)
-    assert pairing.get("pairing_link", "").startswith("gframekeep://pair?")
+    assert pairing.get("pairing_link", "").startswith("vhotpot://pair?")
     assert rt.config_store.config.remote.enabled is True
     assert rt.lan_server.status()["running"] is True
     rt.lan_server.stop()
@@ -408,7 +408,7 @@ def test_realistic_sface_multi_video_grouping_and_no_actress_explosion(tmp_path:
     3. GET /api/actresses excludes 0-video secondary co-stars by default while retaining them in video cast_matches.
     """
     rng = np.random.default_rng(180)
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_018_sface")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_018_sface")
     db = rt.db_for("default")
     now = time.time()
 
@@ -543,7 +543,7 @@ def test_dual_model_arcface_recovery_veto_and_unified_video_crop_backfill(tmp_pa
     assert [30] in merged_clusters
 
     # Full DB test: verify Schema v7 columns + unified video+sheet promotion + CLIP crop backfill!
-    rt = FramekeepRuntime(data_dir=tmp_path / "dual_db")
+    rt = VHotpotRuntime(data_dir=tmp_path / "dual_db")
     db = rt.db_for("default")
     crop_dir = rt.config_store.profile_media_dir("default", "face_crops")
     crop_dir.mkdir(parents=True, exist_ok=True)
@@ -684,7 +684,7 @@ def test_precision_blocks_lookalikes_clip_false_boost_multipass_snowball_and_spl
     #       while preserving both the cover video and the manually locked video on 'Named Star'!
     #     - Within-video contaminated co-star observations (0.38 SFace across different frames) are cleaned up.
     #     - Manual merge (`is_manual=True`) locks constituent videos so future auto-group runs preserve it.
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_split_impure_024")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_split_impure_024")
     db = rt.db_for("default")
     now = time.time()
     p1 = _rand_unit(rng, 128)
@@ -945,7 +945,7 @@ def test_same_folder_sequence_corroborated_grouping_and_safety():
 
 def test_named_actress_alias_filename_corroboration_end_to_end(tmp_path: Path):
     """DB-backed test: named actress/alias filename corroborates borderline ~0.45 video and survives Step C re-audit."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     db = rt.db_for("default")
     now = time.time()
     rng = np.random.default_rng(2503)
@@ -1031,7 +1031,7 @@ def test_centroid_mnn_recovers_borderline_multiview_without_false_merges():
     # Verify exact pairwise evidence satisfies the centroid-MNN band cleanly:
     for attempt in range(50):
         v_vecs = np.stack([_perturb(p1, rng, 0.78), _perturb(p1, rng, 0.78)], axis=0)
-        from framekeep.grouping import _pairwise_view_evidence
+        from vhotpot.grouping import _pairwise_view_evidence
         ev_uv = _pairwise_view_evidence(
             GroupProfile(1, u_vecs, q2),
             GroupProfile(2, v_vecs, q2),
@@ -1143,7 +1143,7 @@ def test_structured_filename_patterns_camelcase_and_unknown_studio_homogeneity()
 
 def test_cross_folder_performer_folder_to_filename_matching_and_step_c_end_to_end(tmp_path: Path):
     """DB-backed: nested performer folder + cross-folder Inbox filename merge cleanly and survive Step C protection."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     db = rt.db_for("default")
     now = time.time()
     rng = np.random.default_rng(2603)

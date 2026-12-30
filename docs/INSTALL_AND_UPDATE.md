@@ -1,8 +1,10 @@
-# GFramekeep 1.0.8 — Install & Update Guide
+# vHotpot 1.0.9 — Install & Update Guide
 
-## 1. Clean Windows PC Installation & Automatic Framekeep Migration
+## 1. Clean Windows PC Installation & Automatic Folder Migration
 
-Run `GFramekeep-1.0.8-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA%\Programs\GFramekeep\GFramekeep.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+Run `vHotpot-1.0.9-x64-setup.exe`. It installs **vHotpot** (`%LOCALAPPDATA%\Programs\vHotpot\vHotpot.exe`) together with its bundled Python 3.12 runtime, SQLCipher, OpenCV, ONNX Runtime, FFmpeg/FFprobe, llama.cpp `llama-server` GGUF runtime (Vulkan + CPU), and verified YuNet + SFace + CLIP ViT-B/32 baseline models as a single standalone installer.
+
+> **New in 1.0.9** (Schema 17, Companion Build 1009) — Face Scan recovery, Auto Grouping calibration, Videos tab improvements, and companion updates.
 
 > **New in 1.0.8** (Schema 13, Companion Build 1008) — Auto Grouping review queue, pinned face anchors, denser Face Scan around frontal windows, Videos tab catalogue controls, AI Settings tabs, PC HLS fallback, and Continue Watching.
 
@@ -16,7 +18,7 @@ Run `GFramekeep-1.0.8-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA
 
 > **New in 1.0.3**: Round-2 adversarial audit across PC backend, Tauri shell, React UI, and iOS Companion (Build 1003) — persisted user-private `runtime_ipc.json` secret for relaunch reuse and authenticated NSIS upgrade shutdown, orphaned `python.exe` cleanup, bounded SQLite WAL reader pool with shutdown synchronization, CORS `expose_headers` enabling HTTP 304 caching (`ETag`, `Content-Disposition`), `/api/sync/delta` `snapshot_start_rev` + client `reset_required` cursor recovery, cache-directory traversal confinement for `cover_asset_rel` and `online_lookup` `crop_rel`, drive-root subfolder deletion and `reconnect_source` overlap/`IntegrityError` 409 guards, empty-selection vision AI guard, expanded DirectML `_infer_lock` coverage, SHA-256 HLS segment directory keys and Popen cancellation, 60s idle VLM reaper thread, `pc-local` Super User stream token validation and 401 `PermissionError` handling, PC search debounce/facets/detail/AI/Companion/Duplicates race and error-handling fixes, iOS `LocalPinnedHLSProxy` serial finalization preventing dropped headers/body, wrong Super User password separation (`.invalidCredentials`), single multi-scene `TopWindowOverlayController` with theme/biometric guards, `NSPhotoLibraryAddUsageDescription` preventing Save Video crashes, `NSRecursiveLock` Keychain safety, synchronous `syncStore` forwarding, AVPlayer lock-screen audio pause, signed-in `bannerError` HUD, mutable `sheet_previews` ETag revalidation & cache eviction, and Bonjour cert-prefix match hardening.
 
-> **New in 1.0.2**: Whole-app integration, security & concurrency audit — per-launch CSPRNG `FRAMEKEEP_IPC_SECRET` auth between Tauri and Python, strict CORS allowlist and CSP, `/api/assets` cache-directory confinement blocking DB/vault files, Win32 Job Object child lifecycle + exponential-backoff worker supervisor + video-extension allowlist, SSE subscriber sentinel teardown on lock/switch/logout/revoke/shutdown, SQLite v10 asset-pruning indexes + actress-rename changelog propagation + thread-local WAL reader pool, `LlamaServerBackend` stderr drain thread + idle unload, thread-safe ONNX inference locks, atomic model manifest writes, guarded `female_prob` updates, `reconnect_source` still/sheet/sidecar path rewriting, HLS generation guard & orphan-safe cache pruning, PC `Video → Actress → Back` round-trip restoration + debounced search + online lookup modal fix inside Actress Details, and iOS Xcode 26/27 & Swift 6 fixes (`AnyShapeStyle`, full `Sendable` DTOs, top-level `UIWindow` privacy/App Lock overlay above all modals, nested `ObservableObject` forwarding, serial `AVCaptureSession` queue, fixed `LAError` check, removed `forestGreen` white-on-white dark-mode buttons, fixed nested `NavigationLink`, and Dark `LaunchBackground.colorset`).
+> **New in 1.0.2**: Whole-app integration, security & concurrency audit — per-launch CSPRNG `VHOTPOT_IPC_SECRET` auth between Tauri and Python, strict CORS allowlist and CSP, `/api/assets` cache-directory confinement blocking DB/vault files, Win32 Job Object child lifecycle + exponential-backoff worker supervisor + video-extension allowlist, SSE subscriber sentinel teardown on lock/switch/logout/revoke/shutdown, SQLite v10 asset-pruning indexes + actress-rename changelog propagation + thread-local WAL reader pool, `LlamaServerBackend` stderr drain thread + idle unload, thread-safe ONNX inference locks, atomic model manifest writes, guarded `female_prob` updates, `reconnect_source` still/sheet/sidecar path rewriting, HLS generation guard & orphan-safe cache pruning, PC `Video → Actress → Back` round-trip restoration + debounced search + online lookup modal fix inside Actress Details, and iOS Xcode 26/27 & Swift 6 fixes (`AnyShapeStyle`, full `Sendable` DTOs, top-level `UIWindow` privacy/App Lock overlay above all modals, nested `ObservableObject` forwarding, serial `AVCaptureSession` queue, fixed `LAError` check, removed `forestGreen` white-on-white dark-mode buttons, fixed nested `NavigationLink`, and Dark `LaunchBackground.colorset`).
 
 > **New in 1.0.1**: Comprehensive User Switching, iOS Connect/Login & Apple Design Language update — authenticate-first `/api/profiles/switch` with progressive rate limiting (429), single active session per companion device, unified Super User lock/logout/revoke/remote-disable DB + HLS cache + active-job cleanup, Bonjour TXT `port` advertisement, `pair/complete` username pre-fill, PC state hygiene & `Ctrl+Shift+L` quick-lock, enhanced password modal (eye toggle, Caps Lock, backdrop/`Esc`), iOS compact Menu stacked-sheet fix, persistent Keychain live session resume, opt-in Face ID / Touch ID quick sign-in & Super User quick-unlock, QR camera permission UI + reticle + torch, 1-tap Paste, live PC reachability + Edit Address sheet + Bonjour auto-heal, unpair confirmations, and Apple HIG calm neutral-luminous Liquid Glass design across PC and iOS.
 
@@ -30,25 +32,26 @@ Run `GFramekeep-1.0.8-x64-setup.exe`. It installs **GFramekeep** (`%LOCALAPPDATA
 
 > **Tip for Best Actress Auto-Grouping**: In **AI Settings**, download **ArcFace ResNet-100 (Secondary Face AI)** (~261 MB) for stronger cross-lighting/makeup accuracy alongside bundled SFace + screenshot-sheet fusion, performer folder-structure & filename-pattern clues, and centroid-cohesive matching.
 
-When upgrading from **Framekeep**, the installer and app automatically:
-- Gracefully stop any running `framekeep.exe` / `GFramekeep.exe` and `llama-server.exe` processes.
-- Rename `%LOCALAPPDATA%\Framekeep` → `%LOCALAPPDATA%\GFramekeep` and `%LOCALAPPDATA%\com.framekeep.desktop` → `%LOCALAPPDATA%\com.gframekeep.desktop` while preserving your entire database, thumbnails, sheets, credentials, and custom model folders.
-- Remove the old `%LOCALAPPDATA%\Programs\Framekeep` installation directory, desktop/Start Menu `Framekeep` shortcuts, and `HKCU\Software\Framekeep` registry keys, replacing them with `GFramekeep`.
+When upgrading from **GFramekeep** or **Framekeep**, the installer and app automatically:
+- Gracefully stop any running `GFramekeep.exe` / `framekeep.exe` / `vHotpot.exe` and `llama-server.exe` processes.
+- Rename `%LOCALAPPDATA%\GFramekeep` or `%LOCALAPPDATA%\Framekeep` → `%LOCALAPPDATA%\vHotpot`, and rename the WebView2 cache from `%LOCALAPPDATA%\com.gframekeep.desktop` or `%LOCALAPPDATA%\com.framekeep.desktop` to `%LOCALAPPDATA%\com.vhotpot.desktop`, while preserving your database, thumbnails, sheets, credentials, and custom model folders.
+- Remove the old `%LOCALAPPDATA%\Programs\GFramekeep` and `%LOCALAPPDATA%\Programs\Framekeep` installation directories, desktop/Start Menu shortcuts, and matching registry keys, replacing them with `vHotpot`.
+- Keep the catalogue database. After the upgrade, re-pair the iPhone/iPad companion, then rerun Folder Scan, Face Scan, and Auto Grouping.
 
 ## 2. First Launch & Profiles
-- GFramekeep opens immediately into the passwordless **Default** profile without running any automatic scans or downloads.
+- vHotpot opens immediately into the passwordless **Default** profile without running any automatic scans or downloads.
 - To create your encrypted **Super User** profile, click **Super User** in the top-left sidebar and set a password (minimum 8 characters; Argon2id key derivation encrypts both the SQLCipher database and private thumbnails/face crops/screenshot sheets).
-- If an older single-library database is detected, GFramekeep prompts you to explicitly choose **Default** or **Super User** before moving any contents.
+- If an older single-library database is detected, vHotpot prompts you to explicitly choose **Default** or **Super User** before moving any contents.
 
-## 3. Applying a Small Cumulative Patch (`GFramekeep-1.0.8-patch.zip`)
-From an installed Framekeep/GFramekeep 0.15.0–1.0.7 folder:
+## 3. Applying a Small Cumulative Patch (`vHotpot-1.0.9-patch.zip`)
+From an installed GFramekeep/vHotpot 0.15.0–1.0.8 folder:
 ```powershell
-"<InstallDir>\runtime\python\python.exe" apply_patch.py GFramekeep-1.0.8-patch.zip "<InstallDir>"
+"<InstallDir>\runtime\python\python.exe" apply_patch.py vHotpot-1.0.9-patch.zip "<InstallDir>"
 ```
-The patcher validates target compatibility, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
+The patcher validates target compatibility, including an older `backend/framekeep` install, writes `backend/vhotpot`, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
 
 ## 4. Pairing the Universal iPhone / iPad Companion
 1. On your Windows PC, open **Companion Devices**, set a companion username/password, choose your LAN adapter & port, and click **Enable remote access** (your on/off preference persists across restarts).
-2. Click **Pair another device** to display a one-time QR code and `gframekeep://pair?...` link.
-3. On iPhone or iPad, open **GFramekeep**, scan the QR code (or paste the link), then sign in with your companion username and password.
+2. Click **Pair another device** to display a one-time QR code and `vhotpot://pair?...` link.
+3. On iPhone or iPad, open **vHotpot**, scan the QR code (or paste the link), then sign in with your companion username and password.
 4. The PC's TLS certificate is pinned in device-only Keychain. Individual devices can be revoked at any time from the PC without affecting other paired devices.

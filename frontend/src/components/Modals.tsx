@@ -2,12 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, BookmarkPlus, Eye, EyeOff, KeyRound, Lock, Shield, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { CatalogueFilterState, LegacyInfo, ProfileId, ProfileState } from '../types';
+import { ModalFrame } from './ModalFrame';
 
-export const ProfileSwitchModal: React.FC<{
+export const ProfileSwitchModal = React.forwardRef<HTMLDivElement, {
   state: ProfileState;
   onClose: () => void;
   onSwitched: (next: ProfileState) => void;
-}> = ({ state, onClose, onSwitched }) => {
+}>(({ state, onClose, onSwitched }, ref) => {
   const isSetup = !state.superuser_initialized;
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -75,8 +76,13 @@ export const ProfileSwitchModal: React.FC<{
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busy) onClose(); }} data-testid="profile-switch-backdrop">
-      <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()} data-testid="profile-switch-modal">
+    <ModalFrame
+      ref={ref}
+      onBackdropClick={() => { if (!busy) onClose(); }}
+      backdropTestId="profile-switch-backdrop"
+      cardTestId="profile-switch-modal"
+      cardStyle={{ maxWidth: 420 }}
+    >
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: -8 }}>
           <button className="btn-quiet" onClick={onClose} aria-label="Close modal" disabled={busy}><X size={16} /></button>
         </div>
@@ -180,16 +186,15 @@ export const ProfileSwitchModal: React.FC<{
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalFrame>
   );
-};
+});
 
-export const LegacyMigrationModal: React.FC<{
+export const LegacyMigrationModal = React.forwardRef<HTMLDivElement, {
   legacy: LegacyInfo;
   onDismiss: () => void;
   onMigrated: () => void;
-}> = ({ legacy, onDismiss, onMigrated }) => {
+}>(({ legacy, onDismiss, onMigrated }, ref) => {
   const [dest, setDest] = useState<ProfileId>('default');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -226,8 +231,7 @@ export const LegacyMigrationModal: React.FC<{
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busy) onDismiss(); }}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+    <ModalFrame ref={ref} onBackdropClick={() => { if (!busy) onDismiss(); }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
           <h2>Older single-library installation found</h2>
           <button className="btn-quiet" onClick={onDismiss} disabled={busy} aria-label="Close"><X size={16} /></button>
@@ -272,10 +276,9 @@ export const LegacyMigrationModal: React.FC<{
             {busy ? 'Migrating…' : `Migrate to ${dest === 'superuser' ? 'Super User' : 'Default'}`}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalFrame>
   );
-};
+});
 
 export interface DeleteTarget {
   kind: 'video' | 'folder';
@@ -286,11 +289,11 @@ export interface DeleteTarget {
   pcPath: string;
 }
 
-export const DeleteConfirmModal: React.FC<{
+export const DeleteConfirmModal = React.forwardRef<HTMLDivElement, {
   target: DeleteTarget;
   onClose: () => void;
   onDeleted: () => void;
-}> = ({ target, onClose, onDeleted }) => {
+}>(({ target, onClose, onDeleted }, ref) => {
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [permanent, setPermanent] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
@@ -360,8 +363,7 @@ export const DeleteConfirmModal: React.FC<{
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+    <ModalFrame ref={ref} onBackdropClick={() => { if (!busy) onClose(); }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--danger-700)' }}>
             <AlertTriangle size={20} /> {target.kind === 'video' ? ((target.videoIds && target.videoIds.length > 1) ? `Delete ${target.videoIds.length} videos` : 'Delete video') : 'Delete folder'}
@@ -421,18 +423,17 @@ export const DeleteConfirmModal: React.FC<{
             <Trash2 size={14} /> {busy ? 'Deleting…' : target.kind === 'video' ? 'Delete video' : 'Delete folder'}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalFrame>
   );
-};
+});
 
-export const SaveCollectionModal: React.FC<{
+export const SaveCollectionModal = React.forwardRef<HTMLDivElement, {
   filters: CatalogueFilterState;
   folderName?: string;
   actressName?: string;
   onClose: () => void;
   onSaved: (name: string) => void;
-}> = ({ filters, folderName, actressName, onClose, onSaved }) => {
+}>(({ filters, folderName, actressName, onClose, onSaved }, ref) => {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -487,8 +488,7 @@ export const SaveCollectionModal: React.FC<{
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()} data-testid="save-collection-modal">
+    <ModalFrame ref={ref} onBackdropClick={() => { if (!busy) onClose(); }} cardTestId="save-collection-modal">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <BookmarkPlus size={20} /> Save Collection
@@ -525,7 +525,6 @@ export const SaveCollectionModal: React.FC<{
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalFrame>
   );
-};
+});

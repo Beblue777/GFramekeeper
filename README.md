@@ -1,10 +1,10 @@
-# GFramekeep 1.0.8
+# vHotpot 1.0.9
 
-GFramekeep is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
+vHotpot is a local video catalogue for Windows with an optional iPhone and iPad companion. The PC stores the library, generates previews, and runs AI jobs. Paired devices can browse, stream, and share videos over your local network.
 
-**What's new after 1.0.8**
+**What's new in 1.0.9**
 
-Face Scan keeps loose detection, then uses a stricter exemplar quality tier for grouping centroids. Sampling can follow scene changes and co-star windows. ArcFace W600K, and AdaFace IR-101 when Ready, are the primary 512-D backbone, with SFace as fallback. AI Settings can switch Auto Grouping to global graph clustering and run an in-app threshold calibration. A Glint360K / ArcFace R100 flagship pack remains a future option until a reliable offline source and license fit are confirmed.
+The Videos tab adds quick watch filters, persistent pagination, and page selection with Ctrl+A. Face Scan keeps loose detection, then uses a stricter exemplar quality tier for grouping centroids. Sampling can follow scene changes and co-star windows. ArcFace W600K, and AdaFace IR-101 when Ready, are the primary 512-D backbone, with SFace as fallback. AI Settings can switch Auto Grouping to global graph clustering and run an in-app threshold calibration. A Glint360K / ArcFace R100 flagship pack remains a future option until a reliable offline source and license fit are confirmed.
 
 **What's new in 1.0.8**
 
@@ -23,10 +23,12 @@ Catalogue searches treat `_` and `%` literally, match Unicode names and aliases,
 
 ## Get started
 
-1. Follow the [install and update guide](docs/INSTALL_AND_UPDATE.md). GFramekeep migrates existing Framekeep folders and settings on Windows.
-2. Open **Folders**, add a video directory, and choose **Scan for new or changed videos**. The Default profile starts without scanning or downloading. FFprobe skips clips under 120 seconds and tracks unreadable files for retry.
-3. Open **Videos** to search by filename, title, actress, or alias. Combine filters, sort or group results, and save the view as a collection.
-4. To browse from another device, enable remote access in **Companion Devices** and pair the iPhone or iPad with the one-time QR code.
+1. Follow the [install and update guide](docs/INSTALL_AND_UPDATE.md). vHotpot migrates existing GFramekeep and Framekeep folders and settings on Windows.
+2. Open **Folders**, add a video directory, and choose **Scan for new or changed videos**. The Default profile starts without scanning or downloading. FFprobe skips clips under 120 seconds and tracks unreadable files for retry. This step ingests files and previews. It does not detect faces.
+3. Use **Full Scan and Analyze** only when you need to rebuild every video and re-run visual tagging. Analyze can also run alone in **AI Settings**. Neither path groups actresses.
+4. Open **Actresses** and run **Scan new videos for faces**. Face Scan saves face crops, then Auto Grouping builds actress cards. Re-run **Auto-group saved faces** after you name groups, pin anchors, or correct credits. Use **Review close matches** when two cards look alike but the merge is unclear, and **Help Auto Grouping** to label lookalike pairs.
+5. Open **Videos** to search by filename, title, actress, or alias. Combine filters, sort or group results, and save the view as a collection.
+6. To browse from another device, enable remote access in **Companion Devices** and pair the iPhone or iPad with the one-time QR code.
 
 ## Library tools
 
@@ -43,8 +45,8 @@ Catalogue searches treat `_` and `%` literally, match Unicode names and aliases,
 | --- | --- | --- |
 | Windows desktop | [Tauri v2 and Rust](src-tauri/src/) | Starts and supervises the local worker, handles native windows and tray mode |
 | Catalogue interface | [React and TypeScript](frontend/src/) | Search, filters, saved collections, AI controls, background job status |
-| Local worker | [Python and FastAPI](backend/framekeep/) | SQLite and SQLCipher schema 14, media scanning, model inference, LAN API and streaming |
-| Companion | [SwiftUI](companion/GFramekeep/) | iOS and iPadOS 17+, build 1008, TLS pinning, encrypted local cache, Direct Play and HLS |
+| Local worker | [Python and FastAPI](backend/vhotpot/) | SQLite and SQLCipher schema 14, media scanning, model inference, LAN API and streaming |
+| Companion | [SwiftUI](companion/vHotpot/) | iOS and iPadOS 17+, build 1009, TLS pinning, encrypted local cache, Direct Play and HLS |
 
 ## Development
 

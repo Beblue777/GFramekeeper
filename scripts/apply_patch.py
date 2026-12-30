@@ -52,14 +52,17 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
         target_version = str(manifest["target_version"])
         compatible_versions = set(manifest.get("compatible_base_versions") or [])
         required_markers = list(manifest.get("required_markers") or [])
+        legacy_required_markers = list(manifest.get("legacy_required_markers") or [])
         unsupported_modules = list(manifest.get("unsupported_modules") or [])
         files_spec = list(manifest.get("files") or [])
 
         # 1. Validate installation markers & version compatibility
         for marker in required_markers:
-            if not (target_dir / marker).exists():
+            marker_path = target_dir / marker
+            legacy_ok = any((target_dir / legacy).exists() for legacy in legacy_required_markers)
+            if not marker_path.exists() and not legacy_ok:
                 raise PatchCompatibilityError(
-                    f"Unsupported Framekeep installation at '{target_dir}': missing required component '{marker}'."
+                    f"Unsupported vHotpot installation at '{target_dir}': missing required component '{marker}'."
                 )
 
         ver_file = target_dir / "VERSION.json"
@@ -111,8 +114,16 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
                     )
             files_to_update.append({"rel": rel, "bytes": payload_bytes, "sha256": expected_new_sha})
 
+        def _retire_legacy_backend() -> None:
+            patched_exe = any(str(entry.get("rel_path") or "").lower().endswith(".exe") for entry in files_spec)
+            new_pkg = target_dir / "backend" / "vhotpot" / "__init__.py"
+            legacy_pkg = target_dir / "backend" / "framekeep"
+            if patched_exe and new_pkg.is_file() and legacy_pkg.is_dir():
+                shutil.rmtree(legacy_pkg, ignore_errors=True)
+
         # Full idempotency: if every file already matches target SHA-256, succeed cleanly without modifying anything!
         if len(files_to_update) == 0 and already_applied_files == len(files_spec):
+            _retire_legacy_backend()
             return {
                 "status": "already_applied",
                 "patch_id": patch_id,
@@ -153,6 +164,7 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
             applied_fixes = list(existing_ver_doc.get("applied_patches") or [])
             if patch_id not in applied_fixes:
                 applied_fixes.append(patch_id)
+            existing_ver_doc["app"] = "vHotpot"
             existing_ver_doc["version"] = target_version
             existing_ver_doc["applied_patches"] = applied_fixes
             existing_ver_doc["updated_at"] = time.time()
@@ -175,6 +187,8 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
             shutil.rmtree(staging_dir, ignore_errors=True)
             shutil.rmtree(backup_dir, ignore_errors=True)
 
+        _retire_legacy_backend()
+
     return {
         "status": "applied",
         "patch_id": patch_id,
@@ -185,9 +199,9 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Apply a verified Framekeep patch ZIP atomically.")
-    parser.add_argument("patch_zip", type=Path, help="Path to Framekeep patch ZIP")
-    parser.add_argument("target_dir", type=Path, help="Path to installed Framekeep directory")
+    parser = argparse.ArgumentParser(description="Apply a verified vHotpot patch ZIP atomically.")
+    parser.add_argument("patch_zip", type=Path, help="Path to vHotpot patch ZIP")
+    parser.add_argument("target_dir", type=Path, help="Path to installed vHotpot directory")
     args = parser.parse_args(argv)
     try:
         res = apply_patch_zip(args.patch_zip, args.target_dir)

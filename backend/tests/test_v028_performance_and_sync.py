@@ -11,10 +11,10 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
+from vhotpot.api import VHotpotRuntime
 
 
-def _seed_large_catalogue(rt: FramekeepRuntime, profile: str = "default", n_videos: int = 2000, n_actresses: int = 1500) -> int:
+def _seed_large_catalogue(rt: VHotpotRuntime, profile: str = "default", n_videos: int = 2000, n_actresses: int = 1500) -> int:
     db = rt.db_for(profile)
     now = time.time()
     with db.tx() as conn:
@@ -81,7 +81,7 @@ def _seed_large_catalogue(rt: FramekeepRuntime, profile: str = "default", n_vide
 
 
 def test_v8_migration_large_catalogue_speed_etag_304_and_gzip(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_perf")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_perf")
     client = TestClient(rt.app)
     db = rt.db_for("default")
     assert db.schema_version >= 8
@@ -144,7 +144,7 @@ def test_v8_migration_large_catalogue_speed_etag_304_and_gzip(tmp_path: Path):
 
 
 def test_delta_sync_initial_up_to_date_incremental_and_profile_isolation(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_delta")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_delta")
     client = TestClient(rt.app)
 
     src_id = _seed_large_catalogue(rt, "default", n_videos=120, n_actresses=40)

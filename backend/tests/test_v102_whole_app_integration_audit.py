@@ -1,4 +1,4 @@
-"""GFramekeep 1.0.2 whole-app integration, security, concurrency & efficiency audit tests."""
+"""vHotpot 1.0.2 whole-app integration, security, concurrency & efficiency audit tests."""
 
 from __future__ import annotations
 
@@ -11,26 +11,26 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from framekeep import APP_VERSION, SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.crypto import derive_superuser_keys
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import _recompute_primary_actresses
-from framekeep.jobs import JobManager, JobRecord
-from framekeep.media import ProbeResult
-from framekeep.models_registry import ModelRegistry
-from framekeep.scanner import scan_sources
-from framekeep.streaming import HLSStreamCache
+from vhotpot import APP_VERSION, SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.crypto import derive_superuser_keys
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import _recompute_primary_actresses
+from vhotpot.jobs import JobManager, JobRecord
+from vhotpot.media import ProbeResult
+from vhotpot.models_registry import ModelRegistry
+from vhotpot.scanner import scan_sources
+from vhotpot.streaming import HLSStreamCache
 
 
-def _make_app_and_client(tmp_path: Path) -> tuple[FramekeepRuntime, TestClient]:
-    rt = FramekeepRuntime(data_dir=tmp_path)
+def _make_app_and_client(tmp_path: Path) -> tuple[VHotpotRuntime, TestClient]:
+    rt = VHotpotRuntime(data_dir=tmp_path)
     return rt, TestClient(rt.app)
 
 
 def test_v102_version_schema_indexes_and_actress_rename_changelog(tmp_path: Path) -> None:
-    assert APP_VERSION == "1.0.8"
+    assert APP_VERSION == "1.0.9"
     assert SCHEMA_VERSION == 17
 
     db = ProfileDatabase("default", tmp_path / "default" / "catalogue.db", encrypted=False)
@@ -88,20 +88,20 @@ def test_v102_version_schema_indexes_and_actress_rename_changelog(tmp_path: Path
 
 def test_v102_ipc_secret_cors_and_asset_confinement(tmp_path: Path) -> None:
     secret = "a" * 64
-    prev = os.environ.get("FRAMEKEEP_IPC_SECRET")
-    os.environ["FRAMEKEEP_IPC_SECRET"] = secret
+    prev = os.environ.get("VHOTPOT_IPC_SECRET")
+    os.environ["VHOTPOT_IPC_SECRET"] = secret
     rt, client = _make_app_and_client(tmp_path)
     try:
         # /api/health succeeds without IPC token so launcher can probe version/readiness.
         h = client.get("/api/health")
         assert h.status_code == 200
-        assert h.json()["version"] == "1.0.8"
+        assert h.json()["version"] == "1.0.9"
 
         # Protected loopback API rejects missing or wrong IPC secret.
         assert client.get("/api/videos").status_code == 401
-        assert client.get("/api/videos", headers={"X-Framekeep-IPC-Token": "wrong"}).status_code == 401
+        assert client.get("/api/videos", headers={"X-VHotpot-IPC-Token": "wrong"}).status_code == 401
 
-        ok = client.get("/api/videos", headers={"X-Framekeep-IPC-Token": secret})
+        ok = client.get("/api/videos", headers={"X-VHotpot-IPC-Token": secret})
         assert ok.status_code == 200
 
         # Asset confinement blocks database/vault files and traversal outside cache/.
@@ -125,14 +125,14 @@ def test_v102_ipc_secret_cors_and_asset_confinement(tmp_path: Path) -> None:
         assert good_cors.headers.get("access-control-allow-origin") == "http://tauri.localhost"
     finally:
         if prev is None:
-            os.environ.pop("FRAMEKEEP_IPC_SECRET", None)
+            os.environ.pop("VHOTPOT_IPC_SECRET", None)
         else:
-            os.environ["FRAMEKEEP_IPC_SECRET"] = prev
+            os.environ["VHOTPOT_IPC_SECRET"] = prev
         rt.shutdown()
 
 
 def test_v102_db_manager_superuser_key_guard_above_cache(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path)
+    rt = VHotpotRuntime(data_dir=tmp_path)
     try:
         keys = derive_superuser_keys("StrongPass!123", b"0123456789abcdef")
         su_db = rt.db_manager.get("superuser", superuser_keys=keys)
@@ -257,7 +257,7 @@ def test_v102_scanner_clears_visual_tags_and_preserves_manual(tmp_path: Path, mo
 
         # Change file content so incremental scan invalidates stale AI/visual tags.
         vid_file.write_bytes(b"v2-updated-contents")
-        import framekeep.scanner as scanner_mod
+        import vhotpot.scanner as scanner_mod
 
         monkeypatch.setattr(
             scanner_mod,

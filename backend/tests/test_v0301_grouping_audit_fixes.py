@@ -11,10 +11,10 @@ import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime, create_fastapi_app
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import (
+from vhotpot.api import VHotpotRuntime, create_fastapi_app
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import (
     GroupProfile,
     _assign_within_video_groups,
     _backfill_ensemble_embeddings,
@@ -25,7 +25,7 @@ from framekeep.grouping import (
     cluster_face_groups_0153,
     scan_video_faces,
 )
-from framekeep.thumbnails import DetectedFace, FaceEngine
+from vhotpot.thumbnails import DetectedFace, FaceEngine
 
 
 def _unit(seed: int, dim: int) -> np.ndarray:
@@ -517,7 +517,7 @@ def test_0301_10_partial_backfill_preserves_occlusion_in_fiqa(tmp_path: Path) ->
 
 def test_0301_11_manual_move_from_uncredited_and_patch_sync_observations(tmp_path: Path) -> None:
     """Moving an Uncredited video or PATCHing primary_actress_id must sync face_observations and appearances."""
-    rt = FramekeepRuntime(tmp_path / "data")
+    rt = VHotpotRuntime(tmp_path / "data")
     app = create_fastapi_app(rt)
     client = TestClient(app)
     db = rt.db_for("default")
@@ -609,7 +609,7 @@ def test_shared_video_cannot_corroborate_two_different_faces() -> None:
 
 
 def test_manual_move_transfers_only_this_videos_same_frame_constraints(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(tmp_path / "data")
+    rt = VHotpotRuntime(tmp_path / "data")
     client = TestClient(create_fastapi_app(rt))
     db = rt.db_for("default")
     with db.tx() as conn:
@@ -633,7 +633,7 @@ def test_manual_move_transfers_only_this_videos_same_frame_constraints(tmp_path:
 
 
 def test_selecting_existing_costar_changes_credit_without_relabeling_faces(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(tmp_path / "data")
+    rt = VHotpotRuntime(tmp_path / "data")
     client = TestClient(create_fastapi_app(rt))
     db = rt.db_for("default")
     with db.tx() as conn:
@@ -653,7 +653,7 @@ def test_selecting_existing_costar_changes_credit_without_relabeling_faces(tmp_p
 
 
 def test_cancel_during_saved_face_audit_rolls_back_splits(tmp_path: Path, monkeypatch: Any) -> None:
-    import framekeep.grouping as grouping
+    import vhotpot.grouping as grouping
 
     cfg = ConfigStore(tmp_path)
     db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
@@ -905,7 +905,7 @@ def test_backfill_legacy_model_with_role_and_native_switch(tmp_path: Path, monke
         loaded.append(rel)
         return np.zeros((112, 112, 3), dtype=np.uint8)
 
-    monkeypatch.setattr("framekeep.grouping._load_bgr_from_profile_or_abs", load)
+    monkeypatch.setattr("vhotpot.grouping._load_bgr_from_profile_or_abs", load)
     with db.tx() as conn:
         sid = _seed_source(conn, str(tmp_path))
         vid = _seed_video(conn, sid, str(tmp_path / "a.mp4"), "a.mp4")
@@ -995,7 +995,7 @@ def test_multiple_locked_videos_can_each_support_an_unlocked_pose(tmp_path: Path
 
 
 def test_reference_keeps_less_sharp_subject_during_costar_split(tmp_path: Path) -> None:
-    from framekeep.grouping import _audit_and_separate_misgrouped_videos
+    from vhotpot.grouping import _audit_and_separate_misgrouped_videos
 
     db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
     with db.tx() as conn:
@@ -1014,7 +1014,7 @@ def test_reference_keeps_less_sharp_subject_during_costar_split(tmp_path: Path) 
 
 
 def test_rescan_restores_manual_separation_and_preserves_locked_cover(tmp_path: Path) -> None:
-    from framekeep.grouping import _prune_noise_and_orphan_actresses
+    from vhotpot.grouping import _prune_noise_and_orphan_actresses
 
     cfg = ConfigStore(tmp_path / "cfg")
     db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
@@ -1046,7 +1046,7 @@ def test_rescan_restores_manual_separation_and_preserves_locked_cover(tmp_path: 
 
 
 def test_majority_cannot_override_locked_portrait_or_conflicting_identity_model(tmp_path: Path) -> None:
-    from framekeep.grouping import _audit_and_separate_misgrouped_videos
+    from vhotpot.grouping import _audit_and_separate_misgrouped_videos
 
     db = ProfileDatabase("default", tmp_path / "faces.db", encrypted=False)
     with db.tx() as conn:

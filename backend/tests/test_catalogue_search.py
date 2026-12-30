@@ -5,12 +5,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
+from vhotpot.api import VHotpotRuntime
 
 
 @pytest.fixture(params=["default", "superuser"])
 def catalogue(tmp_path: Path, request):
-    runtime = FramekeepRuntime(data_dir=tmp_path / "catalogue")
+    runtime = VHotpotRuntime(data_dir=tmp_path / "catalogue")
     try:
         with TestClient(runtime.app) as client:
             profile = request.param
@@ -21,8 +21,8 @@ def catalogue(tmp_path: Path, request):
                 )
                 assert response.status_code == 200
                 client.headers.update({
-                    "X-Framekeep-Profile": profile,
-                    "X-Framekeep-Epoch": str(response.json()["epoch"]),
+                    "X-VHotpot-Profile": profile,
+                    "X-VHotpot-Epoch": str(response.json()["epoch"]),
                 })
 
             with runtime.db_for(profile).tx() as conn:

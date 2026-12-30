@@ -9,17 +9,17 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.grouping import run_face_scan_job
-from framekeep.media import find_ffmpeg_binary
-from framekeep.scanner import scan_sources
-from framekeep.vision_ai import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.grouping import run_face_scan_job
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.scanner import scan_sources
+from vhotpot.vision_ai import (
     MultiModelVisionReviewer,
     StandardOnnxClassifier,
     _evenly_spaced_frames,
     _extract_vision_message_text,
 )
-from framekeep.vocabulary import canonicalize_tag, extract_metadata_tags
+from vhotpot.vocabulary import canonicalize_tag, extract_metadata_tags
 
 import subprocess
 
@@ -81,7 +81,7 @@ def test_scan_relinks_renamed_file_and_refreshes_metadata(tmp_path: Path) -> Non
     src = tmp_path / "Adult Videos" / "Studio" / "General"
     video = src / "clip_001.mp4"
     _make_mp4(video)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -135,7 +135,7 @@ def test_scan_relinks_renamed_file_and_refreshes_metadata(tmp_path: Path) -> Non
 
 
 def test_face_scan_reports_this_run_detections_when_nothing_new(tmp_path: Path, monkeypatch: Any) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -151,7 +151,7 @@ def test_face_scan_reports_this_run_detections_when_nothing_new(tmp_path: Path, 
                 (vid, aid, np.ones(128, dtype=np.float32).tobytes(), now),
             )
 
-        import framekeep.grouping as gmod
+        import vhotpot.grouping as gmod
 
         monkeypatch.setattr(gmod, "scan_video_faces", lambda **_kw: {"skipped": True, "face_detections": 0})
         res = run_face_scan_job(
@@ -192,8 +192,8 @@ def test_evenly_spaced_frames_cover_the_clip() -> None:
 
 
 def test_batch_vision_failures_are_reported(tmp_path: Path) -> None:
-    from framekeep.config import ConfigStore
-    from framekeep.models_registry import ModelRegistry
+    from vhotpot.config import ConfigStore
+    from vhotpot.models_registry import ModelRegistry
 
     cs = ConfigStore(tmp_path / "cfg")
     reviewer = MultiModelVisionReviewer(ModelRegistry(cs))
@@ -237,7 +237,7 @@ def test_lightweight_classifier_does_not_default_unmapped_classes_to_indoor() ->
 def test_tagger_switch_replaces_stale_visual_tags(tmp_path: Path, monkeypatch: Any) -> None:
     video = tmp_path / "clip.mp4"
     _make_mp4(video)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -266,7 +266,7 @@ def test_tagger_switch_replaces_stale_visual_tags(tmp_path: Path, monkeypatch: A
                 ["CLIP ViT-B/32"], 0,
             ),
         )
-        monkeypatch.setattr("framekeep.vision_ai._sample_video_frames", lambda *_a, **_k: [np.zeros((16, 16, 3), dtype=np.uint8)])
+        monkeypatch.setattr("vhotpot.vision_ai._sample_video_frames", lambda *_a, **_k: [np.zeros((16, 16, 3), dtype=np.uint8)])
         rt.analyzer.analyze_video(db, vid, is_reanalyze=False)
         with db.read() as conn:
             tags = {r["tag"]: dict(r) for r in conn.execute("SELECT tag, source FROM video_tags WHERE video_id = ?", (vid,)).fetchall()}
@@ -278,7 +278,7 @@ def test_tagger_switch_replaces_stale_visual_tags(tmp_path: Path, monkeypatch: A
 
 
 def test_settings_recommend_vision_only_when_pack_runtime_and_vram_allow(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         hw = client.get("/api/ai/settings").json()["hardware"]
@@ -291,9 +291,9 @@ def test_settings_recommend_vision_only_when_pack_runtime_and_vram_allow(tmp_pat
 
 
 def test_grouping_warns_when_vision_review_pack_is_not_ready(tmp_path: Path) -> None:
-    from framekeep.grouping import auto_group_saved_faces
+    from vhotpot.grouping import auto_group_saved_faces
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         rt.config_store.update_ai(use_vision_for_faces=True)
         summary = auto_group_saved_faces(

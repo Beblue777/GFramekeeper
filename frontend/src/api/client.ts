@@ -3,14 +3,14 @@ import type { ProfileId } from '../types';
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: any;
-    __FRAMEKEEP_API_BASE__?: string;
-    __FRAMEKEEP_IPC_TOKEN__?: string;
+    __VHOTPOT_API_BASE__?: string;
+    __VHOTPOT_IPC_TOKEN__?: string;
   }
 }
 
 export function getIpcToken(): string {
-  if (typeof window !== 'undefined' && typeof window.__FRAMEKEEP_IPC_TOKEN__ === 'string') {
-    return window.__FRAMEKEEP_IPC_TOKEN__;
+  if (typeof window !== 'undefined' && typeof window.__VHOTPOT_IPC_TOKEN__ === 'string') {
+    return window.__VHOTPOT_IPC_TOKEN__;
   }
   return '';
 }
@@ -32,8 +32,8 @@ export function isTauriEnv(): boolean {
 }
 
 export function getApiBase(): string {
-  if (typeof window !== 'undefined' && window.__FRAMEKEEP_API_BASE__) {
-    return window.__FRAMEKEEP_API_BASE__;
+  if (typeof window !== 'undefined' && window.__VHOTPOT_API_BASE__) {
+    return window.__VHOTPOT_API_BASE__;
   }
   if (isTauriEnv()) {
     return 'http://127.0.0.1:18421';
@@ -67,11 +67,11 @@ export async function apiRequest<T = any>(
   }
   const ipcTok = getIpcToken();
   if (ipcTok) {
-    headers['X-Framekeep-IPC-Token'] = ipcTok;
+    headers['X-VHotpot-IPC-Token'] = ipcTok;
   }
   if (!skipEpochHeaders) {
-    headers['X-Framekeep-Profile'] = currentSession.profile;
-    headers['X-Framekeep-Epoch'] = String(currentSession.epoch);
+    headers['X-VHotpot-Profile'] = currentSession.profile;
+    headers['X-VHotpot-Epoch'] = String(currentSession.epoch);
   }
   if (extraHeaders) {
     Object.assign(headers, extraHeaders as Record<string, string>);
@@ -111,11 +111,11 @@ export async function apiRequestConditional<T = any>(
   }
   const ipcTok = getIpcToken();
   if (ipcTok) {
-    headers['X-Framekeep-IPC-Token'] = ipcTok;
+    headers['X-VHotpot-IPC-Token'] = ipcTok;
   }
   if (!skipEpochHeaders) {
-    headers['X-Framekeep-Profile'] = currentSession.profile;
-    headers['X-Framekeep-Epoch'] = String(currentSession.epoch);
+    headers['X-VHotpot-Profile'] = currentSession.profile;
+    headers['X-VHotpot-Epoch'] = String(currentSession.epoch);
   }
   if (etag) {
     headers['If-None-Match'] = etag;
@@ -185,10 +185,10 @@ export function sheetImageUrl(videoId: number, preview = false, download = false
 export async function downloadAuthenticatedAsset(url: string, fallbackFilename: string): Promise<void> {
   const ipcTok = getIpcToken();
   const headers: Record<string, string> = {
-    'X-Framekeep-Profile': currentSession.profile,
-    'X-Framekeep-Epoch': String(currentSession.epoch),
+    'X-VHotpot-Profile': currentSession.profile,
+    'X-VHotpot-Epoch': String(currentSession.epoch),
   };
-  if (ipcTok) headers['X-Framekeep-IPC-Token'] = ipcTok;
+  if (ipcTok) headers['X-VHotpot-IPC-Token'] = ipcTok;
   const resp = await fetch(url, { headers });
   if (!resp.ok) {
     throw new Error(`Export failed (HTTP ${resp.status})`);

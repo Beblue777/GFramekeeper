@@ -9,17 +9,17 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep import SCHEMA_VERSION
-from framekeep.actress_cleanup import (
+from vhotpot import SCHEMA_VERSION
+from vhotpot.actress_cleanup import (
     actress_centroid_and_video_scores,
     apply_actress_split,
     preview_actress_split,
     separate_video_from_actress,
 )
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import (
     FOLDER_COHERENT_MAX_MIN,
     SEQ_EXACT_MAX_MIN,
     GroupProfile,
@@ -227,7 +227,7 @@ def test_vision_veto_persists_exclusion(tmp_path: Path) -> None:
 
 
 def test_split_preview_apply_and_separate(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     db = rt.db_for("default")
     jane = _unit(41)
     ann = _unit(42)
@@ -265,7 +265,7 @@ def test_split_preview_apply_and_separate(tmp_path: Path) -> None:
 
 
 def test_folder_toggle_persists_in_ai_settings(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     client = TestClient(rt.app)
     got = client.get("/api/ai/settings").json()
     assert got["settings"]["enable_folder_assisted_grouping"] is True
@@ -276,7 +276,7 @@ def test_folder_toggle_persists_in_ai_settings(tmp_path: Path) -> None:
 
 
 def test_merge_provenance_recorded_after_auto_group(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     db = rt.db_for("default")
     base = _unit(51)
     with db.tx() as conn:

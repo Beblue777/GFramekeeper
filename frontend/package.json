@@ -1,6 +1,6 @@
 {
-  "name": "framekeep-ui",
-  "version": "1.0.8",
+  "name": "vhotpot-ui",
+  "version": "1.0.9",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,9 +10,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@number-flow/react": "^0.6.2",
     "@tauri-apps/api": "^2.2.0",
     "hls.js": "^1.7.5",
     "lucide-react": "^0.468.0",
+    "motion": "^15.0.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

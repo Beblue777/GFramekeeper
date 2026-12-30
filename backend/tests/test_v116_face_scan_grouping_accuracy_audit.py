@@ -11,14 +11,14 @@ import cv2
 import numpy as np
 import pytest
 
-from framekeep.actress_cleanup import _invalidate_actress_derived_state
-from framekeep.config import ConfigStore
-from framekeep.crypto import derive_superuser_keys
-from framekeep.db import ProfileDatabase
-from framekeep.face_quality import face_quality_score
-from framekeep.face_sampling import plan_costar_sample_times, plan_scene_sample_times
-from framekeep.graph_cluster import cluster_groups_global_graph
-from framekeep.grouping import (
+from vhotpot.actress_cleanup import _invalidate_actress_derived_state
+from vhotpot.config import ConfigStore
+from vhotpot.crypto import derive_superuser_keys
+from vhotpot.db import ProfileDatabase
+from vhotpot.face_quality import face_quality_score
+from vhotpot.face_sampling import plan_costar_sample_times, plan_scene_sample_times
+from vhotpot.graph_cluster import cluster_groups_global_graph
+from vhotpot.grouping import (
     GroupProfile,
     _assign_within_video_groups,
     _recompute_primary_actresses,
@@ -26,17 +26,17 @@ from framekeep.grouping import (
     resolve_borderline_suggestion,
     scan_video_faces,
 )
-from framekeep.grouping_adapter import collect_training_pairs
-from framekeep.grouping_calibration import (
+from vhotpot.grouping_adapter import collect_training_pairs
+from vhotpot.grouping_calibration import (
     remap_calibration_after_merges,
     run_threshold_sweep,
     save_calibration_label,
 )
-from framekeep.incremental_grouping import incremental_group_saved_faces
-from framekeep.prototypes import build_prototypes
-from framekeep.thumbnails import DetectedFace, FaceEngine, align_face_5pt
-from framekeep.vector_index import VectorIndex, index_path_for, rebuild_index_from_db
-from framekeep.vision_ai import MultiModelVisionReviewer, _parse_vlm_json
+from vhotpot.incremental_grouping import incremental_group_saved_faces
+from vhotpot.prototypes import build_prototypes
+from vhotpot.thumbnails import DetectedFace, FaceEngine, align_face_5pt
+from vhotpot.vector_index import VectorIndex, index_path_for, rebuild_index_from_db
+from vhotpot.vision_ai import MultiModelVisionReviewer, _parse_vlm_json
 
 
 def _unit(seed: int, dim: int = 128) -> np.ndarray:
@@ -198,7 +198,7 @@ def test_medoid_first_cohesion_gated_prototypes_and_encrypted_superuser_index(tm
     assert idxs[0] != 6
     assert 6 not in idxs
 
-    # Super User VectorIndex must encrypt to .npz.fkenc with no plaintext .npz or .json sidecar.
+    # Super User VectorIndex must encrypt to .npz.vhenc with no plaintext .npz or .json sidecar.
     db_path = tmp_path / "su.db"
     keys = derive_superuser_keys("strong-passphrase-123", bytes(range(16)))
     db = ProfileDatabase("superuser", db_path, encrypted=False)
@@ -209,7 +209,7 @@ def test_medoid_first_cohesion_gated_prototypes_and_encrypted_superuser_index(tm
             _insert_obs(conn, 1, 1, base)
             dest = index_path_for(tmp_path / "su_profile")
             rebuild_index_from_db(conn, dest, profile="superuser", preview_key=keys.preview_key)
-        assert Path(str(dest) + ".fkenc").is_file()
+        assert Path(str(dest) + ".vhenc").is_file()
         assert not dest.exists()
         assert not dest.with_suffix(".json").exists()
         idx_loaded = VectorIndex()
@@ -448,7 +448,7 @@ def test_incremental_grouping_transfers_members_to_block_abc_chain(tmp_path: Pat
 def test_legacy_sheet_global_nms_uses_full_sheet_coordinates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = ConfigStore(tmp_path / "cfg")
     sheet_path = tmp_path / "legacy_sheet.jpg"
-    # Wide blank-free legacy sheet (1600x720) with no FRAMEKEEP_SHEET comment -> triggers legacy_win_* tiles.
+    # Wide blank-free legacy sheet (1600x720) with no VHOTPOT_SHEET comment -> triggers legacy_win_* tiles.
     rng = np.random.default_rng(123)
     img = rng.integers(30, 220, size=(720, 1600, 3), dtype=np.uint8)
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
@@ -483,7 +483,7 @@ def test_legacy_sheet_global_nms_uses_full_sheet_coordinates(tmp_path: Path, mon
         yield "legacy_win_0_0_0", img[:, :640]
         yield "legacy_win_1_700_0", img[:, 700:1340]
 
-    monkeypatch.setattr("framekeep.grouping.iter_sheet_fullres_tiles", _fake_disjoint)
+    monkeypatch.setattr("vhotpot.grouping.iter_sheet_fullres_tiles", _fake_disjoint)
     db1 = ProfileDatabase("default", tmp_path / "nms1.db", encrypted=False)
     try:
         with db1.tx() as conn:
@@ -517,7 +517,7 @@ def test_legacy_sheet_global_nms_uses_full_sheet_coordinates(tmp_path: Path, mon
         yield "legacy_win_0_0_0", img[:, :640]
         yield "legacy_win_1_200_0", img[:, 200:840]
 
-    monkeypatch.setattr("framekeep.grouping.iter_sheet_fullres_tiles", _fake_overlap)
+    monkeypatch.setattr("vhotpot.grouping.iter_sheet_fullres_tiles", _fake_overlap)
     db2 = ProfileDatabase("default", tmp_path / "nms2.db", encrypted=False)
     try:
         with db2.tx() as conn:

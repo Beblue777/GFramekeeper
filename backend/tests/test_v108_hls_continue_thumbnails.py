@@ -7,12 +7,12 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.streaming import HLSStreamCache
+from vhotpot.api import VHotpotRuntime
+from vhotpot.streaming import HLSStreamCache
 
 
 def _seed_video(
-    rt: FramekeepRuntime,
+    rt: VHotpotRuntime,
     src_dir: Path,
     vpath: Path,
     *,
@@ -97,7 +97,7 @@ def test_force_hls_is_h264_without_direct_play(tmp_path: Path) -> None:
 def test_stream_url_force_hls_for_hevc_source(tmp_path: Path) -> None:
     src = tmp_path / "lib"
     clip = src / "hevc.mp4"
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         vid = _seed_video(rt, src, clip, video_codec="hevc", title="HEVC Clip")
         client = TestClient(rt.app)
@@ -129,7 +129,7 @@ def test_stream_url_force_hls_for_hevc_source(tmp_path: Path) -> None:
 
 def test_continue_watching_filters_and_orders_by_recent_progress(tmp_path: Path) -> None:
     src = tmp_path / "lib"
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         older = _seed_video(rt, src, src / "older.mp4", title="Older", duration=200)
         with rt.db_for("default").read() as conn:
@@ -160,7 +160,7 @@ def test_continue_watching_filters_and_orders_by_recent_progress(tmp_path: Path)
 
 def test_thumbnail_refresh_preserves_locked_main_and_reports_counts(tmp_path: Path, monkeypatch) -> None:
     src = tmp_path / "lib"
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     calls: list[int] = []
 
     def _fake_generate(**kwargs):
@@ -178,7 +178,7 @@ def test_thumbnail_refresh_preserves_locked_main_and_reports_counts(tmp_path: Pa
             "preserved_manual_thumbnail": bool(int(row.get("thumbnail_locked") or 0)),
         }
 
-    monkeypatch.setattr("framekeep.thumbnails.generate_thumbnails_for_video", _fake_generate)
+    monkeypatch.setattr("vhotpot.thumbnails.generate_thumbnails_for_video", _fake_generate)
     try:
         db = rt.db_for("default")
         now = time.time()

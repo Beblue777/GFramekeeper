@@ -1,4 +1,4 @@
-"""GFramekeep 1.0.1 audit tests: user switching security, companion session lifecycle,
+"""vHotpot 1.0.1 audit tests: user switching security, companion session lifecycle,
 Super User DB/HLS/job cleanup, rate limiting, pair/complete username hint, and Bonjour port TXT.
 """
 
@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
+from vhotpot.api import VHotpotRuntime
 
 
 def _setup_su_and_companion(client: TestClient) -> tuple[dict, str]:
@@ -51,7 +51,7 @@ def _setup_su_and_companion(client: TestClient) -> tuple[dict, str]:
 
 
 def test_unauthenticated_lan_profile_switch_rejected_before_kdf_or_db_open(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_unauth")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_unauth")
     try:
         client = TestClient(rt.app)
         r_su = client.post(
@@ -63,8 +63,8 @@ def test_unauthenticated_lan_profile_switch_rejected_before_kdf_or_db_open(tmp_p
         assert "superuser" not in rt.db_manager._dbs
 
         # Simulate non-loopback LAN caller with NO Authorization Bearer token
-        with patch("framekeep.api._is_loopback_request", return_value=False), patch(
-            "framekeep.api.derive_superuser_keys", side_effect=AssertionError("KDF must NOT run before auth!")
+        with patch("vhotpot.api._is_loopback_request", return_value=False), patch(
+            "vhotpot.api.derive_superuser_keys", side_effect=AssertionError("KDF must NOT run before auth!")
         ):
             r_unauth = client.post(
                 "/api/profiles/switch",
@@ -75,7 +75,7 @@ def test_unauthenticated_lan_profile_switch_rejected_before_kdf_or_db_open(tmp_p
 
         # Invalid Bearer token must also be rejected BEFORE KDF
         with patch(
-            "framekeep.api.derive_superuser_keys", side_effect=AssertionError("KDF must NOT run for invalid token!")
+            "vhotpot.api.derive_superuser_keys", side_effect=AssertionError("KDF must NOT run for invalid token!")
         ):
             r_bad_tok = client.post(
                 "/api/profiles/switch",
@@ -89,11 +89,11 @@ def test_unauthenticated_lan_profile_switch_rejected_before_kdf_or_db_open(tmp_p
 
 
 def test_companion_exit_paths_close_superuser_db_and_clear_hls_cache(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_cleanup")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_cleanup")
     try:
         client = TestClient(rt.app)
         dev, tok = _setup_su_and_companion(client)
-        headers = {"Authorization": f"Bearer {tok}", "X-Framekeep-Client": "companion"}
+        headers = {"Authorization": f"Bearer {tok}", "X-VHotpot-Client": "companion"}
 
         def _seed_su_hls():
             p = rt.stream_cache.cache_root / "superuser" / "dummy.ts"
@@ -136,7 +136,7 @@ def test_companion_exit_paths_close_superuser_db_and_clear_hls_cache(tmp_path: P
                 "password": "CompanionPass99!",
             },
         ).json()["token"]
-        headers2 = {"Authorization": f"Bearer {tok2}", "X-Framekeep-Client": "companion"}
+        headers2 = {"Authorization": f"Bearer {tok2}", "X-VHotpot-Client": "companion"}
         assert client.post(
             "/api/profiles/switch",
             headers=headers2,
@@ -163,7 +163,7 @@ def test_companion_exit_paths_close_superuser_db_and_clear_hls_cache(tmp_path: P
                 "password": "CompanionPass99!",
             },
         ).json()["token"]
-        headers3 = {"Authorization": f"Bearer {tok3}", "X-Framekeep-Client": "companion"}
+        headers3 = {"Authorization": f"Bearer {tok3}", "X-VHotpot-Client": "companion"}
         assert client.post(
             "/api/profiles/switch",
             headers=headers3,
@@ -179,11 +179,11 @@ def test_companion_exit_paths_close_superuser_db_and_clear_hls_cache(tmp_path: P
 
 
 def test_companion_relogin_replaces_old_session_and_releases_superuser_keys(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_relogin")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_relogin")
     try:
         client = TestClient(rt.app)
         dev, tok1 = _setup_su_and_companion(client)
-        h1 = {"Authorization": f"Bearer {tok1}", "X-Framekeep-Client": "companion"}
+        h1 = {"Authorization": f"Bearer {tok1}", "X-VHotpot-Client": "companion"}
 
         # First session unlocks Super User (simulates iOS killed while in Super User)
         assert client.post(
@@ -210,7 +210,7 @@ def test_companion_relogin_replaces_old_session_and_releases_superuser_keys(tmp_
 
         # Old token must now be invalid (401), new token stays valid in Default
         assert client.get("/api/companion/session", headers=h1).status_code == 401
-        h2 = {"Authorization": f"Bearer {tok2}", "X-Framekeep-Client": "companion"}
+        h2 = {"Authorization": f"Bearer {tok2}", "X-VHotpot-Client": "companion"}
         s2 = client.get("/api/companion/session", headers=h2)
         assert s2.status_code == 200
         assert s2.json()["profile"] == "default"
@@ -219,7 +219,7 @@ def test_companion_relogin_replaces_old_session_and_releases_superuser_keys(tmp_
 
 
 def test_pc_lock_superuser_cancels_running_superuser_job_cleanly(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_job_cancel")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_job_cancel")
     try:
         client = TestClient(rt.app)
         r_su = client.post(
@@ -252,7 +252,7 @@ def test_pc_lock_superuser_cancels_running_superuser_job_cleanly(tmp_path: Path)
 
 
 def test_auth_rate_limiting_429_and_reset_on_success(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_ratelimit")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_ratelimit")
     try:
         client = TestClient(rt.app)
         dev, _ = _setup_su_and_companion(client)
@@ -306,7 +306,7 @@ def test_auth_rate_limiting_429_and_reset_on_success(tmp_path: Path):
 
 
 def test_bonjour_txt_record_includes_port(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_bonjour")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_bonjour")
     captured: dict = {}
 
     class _FakeZeroconf:
@@ -320,7 +320,7 @@ def test_bonjour_txt_record_includes_port(tmp_path: Path):
             pass
 
     try:
-        with patch("framekeep.lan_server.Zeroconf", _FakeZeroconf):
+        with patch("vhotpot.lan_server.Zeroconf", _FakeZeroconf):
             rt.lan_server._register_bonjour_locked(["192.168.1.50"], 9443, "Test PC")
         info = captured["info"]
         props = {

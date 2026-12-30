@@ -8,9 +8,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
-from framekeep.streaming import HLSStreamCache, build_variant_playlist
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.streaming import HLSStreamCache, build_variant_playlist
 
 
 IOS_AUTO_PAYLOAD = {
@@ -59,7 +59,7 @@ def _make_mp4(path: Path, *, codec: str = "libx264", duration: float = 8.0, tag:
 
 
 def _seed_video(
-    rt: FramekeepRuntime,
+    rt: VHotpotRuntime,
     src_dir: Path,
     vpath: Path,
     *,
@@ -124,9 +124,9 @@ def _companion_headers(client: TestClient) -> dict[str, str]:
     ).json()
     return {
         "Authorization": f"Bearer {login['token']}",
-        "X-Framekeep-Client": "companion",
-        "X-Framekeep-Profile": "default",
-        "X-Framekeep-Epoch": str(login.get("epoch", 1)),
+        "X-VHotpot-Client": "companion",
+        "X-VHotpot-Profile": "default",
+        "X-VHotpot-Epoch": str(login.get("epoch", 1)),
         "Host": "192.168.10.20:8443",
     }
 
@@ -139,7 +139,7 @@ def test_ios_auto_direct_play_h264_and_hevc_mp4(tmp_path: Path) -> None:
     _make_mp4(h264, codec="libx264")
     _make_mp4(hevc, codec="libx265")
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         hdrs = _companion_headers(client)
@@ -220,7 +220,7 @@ def test_ios_hls_for_incompatible_container_and_transcode_quality(tmp_path: Path
     mp4 = src / "clip.mp4"
     _make_mp4(mp4)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         hdrs = _companion_headers(client)

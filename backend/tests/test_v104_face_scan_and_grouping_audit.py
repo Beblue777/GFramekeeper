@@ -1,4 +1,4 @@
-"""GFramekeep 1.0.4 Face Scanning & Actress Auto-Grouping audit regression & benchmark tests."""
+"""vHotpot 1.0.4 Face Scanning & Actress Auto-Grouping audit regression & benchmark tests."""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from framekeep import APP_VERSION, SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import (
+from vhotpot import APP_VERSION, SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import (
     FACE_DETECTOR_SCAN_REV,
     GroupProfile,
     _audit_and_separate_misgrouped_videos,
@@ -33,8 +33,8 @@ from framekeep.grouping import (
     merge_actress_records,
     scan_video_faces,
 )
-from framekeep.models_registry import ModelRegistry
-from framekeep.thumbnails import (
+from vhotpot.models_registry import ModelRegistry
+from vhotpot.thumbnails import (
     DetectedFace,
     FaceEngine,
     _crop_role_context,
@@ -46,7 +46,7 @@ from framekeep.thumbnails import (
     generate_ai_cover_for_video,
     sync_video_sidecars,
 )
-from framekeep.vision_ai import (
+from vhotpot.vision_ai import (
     MultiModelVisionReviewer,
     _parse_face_verdict,
     build_face_montage_bgr,
@@ -187,7 +187,7 @@ def _seed_obs(
 
 # 1. Schema v11 migration & multi-video actress_exclusions
 def test_schema_v11_migration_and_multivideo_exclusions(tmp_path: Path):
-    assert APP_VERSION == "1.0.8"
+    assert APP_VERSION == "1.0.9"
     assert SCHEMA_VERSION == 17
 
     # Create a real v10 database by opening ProfileDatabase, rolling back migration 11 to v10 layout, then re-opening
@@ -367,7 +367,7 @@ def test_ai_cover_uses_clip_scene_and_sidecar_clears_stale_sheet_meta(tmp_path: 
         with db.read() as conn:
             vrow_cover = dict(conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone())
         with pytest.MonkeyPatch.context() as mp:
-            import framekeep.thumbnails as th_mod
+            import vhotpot.thumbnails as th_mod
             mp.setattr(th_mod, "extract_frames_batch", lambda vp, ts_list: [fake_frame for _ in ts_list])
             res = generate_ai_cover_for_video(
                 db=db, config_store=cs, profile="default", preview_key=None,
@@ -381,7 +381,7 @@ def test_ai_cover_uses_clip_scene_and_sidecar_clears_stale_sheet_meta(tmp_path: 
 
 # 6. _recompute_primary_actresses thumbnail INSTR('_b') fix, scoped recompute, eligible filter & API checks
 def test_recompute_primary_instr_bugfix_and_api_checks(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         vdir = tmp_path / "vids"

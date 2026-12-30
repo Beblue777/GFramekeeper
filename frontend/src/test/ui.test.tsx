@@ -49,7 +49,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
 
     render(<App />);
     await waitFor(() => expect(screen.getByText('AI Settings')).toBeInTheDocument());
-    expect(screen.getByText('GFramekeep')).toBeInTheDocument();
+    expect(screen.getByText('vHotpot')).toBeInTheDocument();
     expect(screen.getByText('Actresses')).toBeInTheDocument();
     expect(screen.getByText('Duplicates')).toBeInTheDocument();
     expect(screen.getByText('Companion Devices')).toBeInTheDocument();
@@ -842,7 +842,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
           remote: {
             enabled_pref: false, running: false, bind_host: '0.0.0.0', port: 8443,
             allow_insecure_http_stream: false, minimize_to_tray: Boolean(parsed.minimize_to_tray),
-            bonjour_name: 'GFramekeep PC', username: '', credentials_configured: false,
+            bonjour_name: 'vHotpot PC', username: '', credentials_configured: false,
             cert_sha256: 'abc', adapters: [{ name: 'all', ip: '0.0.0.0', label: 'All' }],
           },
           devices: [],
@@ -853,7 +853,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
           remote: {
             enabled_pref: false, running: false, bind_host: '0.0.0.0', port: 8443,
             allow_insecure_http_stream: false, minimize_to_tray: false,
-            bonjour_name: 'GFramekeep PC', username: '', credentials_configured: false,
+            bonjour_name: 'vHotpot PC', username: '', credentials_configured: false,
             cert_sha256: 'abc', adapters: [{ name: 'all', ip: '0.0.0.0', label: 'All' }],
           },
           devices: [],
@@ -1081,11 +1081,11 @@ describe('Framekeep Catalogue UI guarantees', () => {
 
     fireEvent.click(screen.getByTestId('theme-dark-btn'));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'));
-    expect(localStorage.getItem('fk_theme_mode')).toBe('dark');
+    expect(localStorage.getItem('vh_theme_mode')).toBe('dark');
 
     fireEvent.click(screen.getByTestId('theme-light-btn'));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe('light'));
-    expect(localStorage.getItem('fk_theme_mode')).toBe('light');
+    expect(localStorage.getItem('vh_theme_mode')).toBe('light');
   });
 
   it('1.0.1: ProfileSwitchModal supports password toggle, mismatch check, backdrop/Esc close, and clears facets on lock', async () => {
@@ -1176,20 +1176,20 @@ describe('Framekeep Catalogue UI guarantees', () => {
     expect(screen.getByTestId('open-superuser-btn')).toBeInTheDocument();
   });
 
-  it('forwards window.__FRAMEKEEP_IPC_TOKEN__ on apiRequest and asset URL helpers', async () => {
+  it('forwards window.__VHOTPOT_IPC_TOKEN__ on apiRequest and asset URL helpers', async () => {
     const clientMod = await import('../api/client');
-    (window as any).__FRAMEKEEP_IPC_TOKEN__ = 'deadbeef1234';
+    (window as any).__VHOTPOT_IPC_TOKEN__ = 'deadbeef1234';
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResp({ ok: true }));
     try {
       await clientMod.apiRequest('/api/health', { skipEpochHeaders: true });
       const callOpts = fetchSpy.mock.calls[0]?.[1] as RequestInit | undefined;
       const hdrs = new Headers(callOpts?.headers);
-      expect(hdrs.get('X-Framekeep-IPC-Token')).toBe('deadbeef1234');
+      expect(hdrs.get('X-VHotpot-IPC-Token')).toBe('deadbeef1234');
       expect(clientMod.assetUrl('default', 'thumbs/a.jpg')).toContain('ipc_token=deadbeef1234');
       expect(clientMod.stillImageUrl(7)).toContain('ipc_token=deadbeef1234');
       expect(clientMod.sheetImageUrl(7, true)).toContain('ipc_token=deadbeef1234');
     } finally {
-      delete (window as any).__FRAMEKEEP_IPC_TOKEN__;
+      delete (window as any).__VHOTPOT_IPC_TOKEN__;
     }
   });
 
@@ -1197,7 +1197,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.8', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.9', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
@@ -1445,7 +1445,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
             port: 8443,
             active_host: '0.0.0.0',
             active_port: 8443,
-            bonjour_name: 'GFramekeep PC',
+            bonjour_name: 'vHotpot PC',
             allow_insecure_http_stream: false,
             minimize_to_tray: false,
             credentials_configured: true,
@@ -1466,6 +1466,59 @@ describe('Framekeep Catalogue UI guarantees', () => {
     render(<CompanionView />);
     await waitFor(() => expect(screen.getByRole('button', { name: /Refresh status/i })).toBeInTheDocument());
     expect(screen.getByRole('button', { name: /Allow Port/i })).toBeInTheDocument();
+  });
+
+  it('lets the PC remove a revoked companion device from the paired list', async () => {
+    const { CompanionView } = await import('../components/CompanionView');
+    let devices = [
+      {
+        device_id: 'dev_old',
+        name: 'Old iPhone',
+        model: 'iPhone',
+        platform: 'iOS',
+        revoked: true,
+        connected: false,
+      },
+    ];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/companion/settings')) {
+        return jsonResp({
+          remote: {
+            enabled_pref: false,
+            running: false,
+            bind_host: '0.0.0.0',
+            port: 8443,
+            active_host: '0.0.0.0',
+            active_port: 8443,
+            bonjour_name: 'vHotpot PC',
+            allow_insecure_http_stream: false,
+            minimize_to_tray: false,
+            credentials_configured: true,
+            username: 'alice',
+            cert_sha256: 'abc123',
+            adapters: [{ name: 'All', ip: '0.0.0.0', label: 'All adapters' }],
+            reachable_ips: [],
+          },
+          devices,
+        });
+      }
+      if (url.includes('/api/companion/firewall')) {
+        return jsonResp({ supported: true, configured: false, ports: [8443] });
+      }
+      if (url.includes('/api/companion/devices/dev_old/forget') && init?.method === 'POST') {
+        devices = [];
+        return jsonResp({ devices });
+      }
+      return jsonResp({});
+    });
+
+    render(<CompanionView />);
+    expect(await screen.findByText('Old iPhone')).toBeInTheDocument();
+    expect(screen.getByText('Revoked')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Remove from list/i }));
+    await waitFor(() => expect(screen.queryByText('Old iPhone')).not.toBeInTheDocument());
+    expect(screen.getByText('No companion devices paired yet.')).toBeInTheDocument();
   });
 
   it('1.0.5: Apply recommended setup writes CLIP tagging and keeps grouping vision review', async () => {

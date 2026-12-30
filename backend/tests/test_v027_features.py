@@ -14,10 +14,10 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.media import find_ffmpeg_binary
-from framekeep.thumbnails import discover_sidecars_for_video
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.thumbnails import discover_sidecars_for_video
 
 
 def _make_video(path: Path, duration_sec: float = 122.0, width: int = 320, height: int = 180) -> None:
@@ -58,7 +58,7 @@ def _make_cover_image(path: Path, width: int = 800, height: int = 1100) -> None:
 
 
 def test_clear_jobs_preserves_active_and_isolates_profiles(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_jobs")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_jobs")
     client = TestClient(rt.app)
 
     # Set up Super User and record a Super User job while it is unlocked
@@ -132,7 +132,7 @@ def test_clear_jobs_preserves_active_and_isolates_profiles(tmp_path: Path):
 
 def test_minimize_to_tray_setting_persists_across_reload(tmp_path: Path):
     data_dir = tmp_path / "fk_tray"
-    rt = FramekeepRuntime(data_dir=data_dir)
+    rt = VHotpotRuntime(data_dir=data_dir)
     client = TestClient(rt.app)
 
     s0 = client.get("/api/companion/settings").json()["remote"]
@@ -177,7 +177,7 @@ def test_same_folder_sheet_and_cover_detection_and_live_detail_sync(tmp_path: Pa
     assert kinds_b.get("ClipB_01.jpg") == "sheet"
     assert kinds_b.get("ClipB-cover.jpg") == "cover"
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_sidecars")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_sidecars")
     client = TestClient(rt.app)
     client.post("/api/sources", json={"path": str(single_dir), "name": "Single"})
     client.post("/api/sources", json={"path": str(multi_dir), "name": "Multi"})
@@ -228,7 +228,7 @@ def test_ai_cover_generation_default_and_superuser(tmp_path: Path):
     vid_path = src / "DemoClip.mp4"
     _make_video(vid_path, 122.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_ai_cover")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_ai_cover")
     client = TestClient(rt.app)
 
     # Default profile
@@ -264,7 +264,7 @@ def test_ai_cover_generation_default_and_superuser(tmp_path: Path):
 
 def test_orphaned_running_jobs_auto_reconciled_on_startup_and_cancel_clear(tmp_path: Path):
     data_dir = tmp_path / "fk_orphan_jobs"
-    rt1 = FramekeepRuntime(data_dir=data_dir)
+    rt1 = VHotpotRuntime(data_dir=data_dir)
     c1 = TestClient(rt1.app)
     assert c1.post("/api/profiles/superuser/setup", json={"password": "StrongPassword!1", "confirm_password": "StrongPassword!1"}).status_code == 200
 
@@ -284,7 +284,7 @@ def test_orphaned_running_jobs_auto_reconciled_on_startup_and_cancel_clear(tmp_p
     rt1.db_manager.close_all()
 
     # Launch fresh runtime -> startup reconciliation MUST auto-heal both profiles!
-    rt2 = FramekeepRuntime(data_dir=data_dir)
+    rt2 = VHotpotRuntime(data_dir=data_dir)
     c2 = TestClient(rt2.app)
 
     def_jobs = c2.get("/api/jobs").json()["jobs"]

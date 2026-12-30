@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Eye, EyeOff, Minimize2, QrCode, ShieldCheck, ShieldOff, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import { Eye, EyeOff, Minimize2, QrCode, ShieldCheck, ShieldOff, Smartphone, Trash2, Wifi, WifiOff } from 'lucide-react';
 import { apiRequest, hideToTrayNative, isTauriEnv, setMinimizeToTrayNative } from '../api/client';
+import { AnimatedNumber } from './AnimatedNumber';
+import { CopyButton } from './CopyButton';
 
 export const CompanionView: React.FC = () => {
   const [remote, setRemote] = useState<any>(null);
@@ -11,24 +13,18 @@ export const CompanionView: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
   const [port, setPort] = useState(8443);
   const [bindHost, setBindHost] = useState('0.0.0.0');
-  const [bonjourName, setBonjourName] = useState('GFramekeep PC');
+  const [bonjourName, setBonjourName] = useState('vHotpot PC');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
   const timersRef = useRef<number[]>([]);
-  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       for (const id of timersRef.current) window.clearTimeout(id);
       timersRef.current = [];
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
     };
   }, []);
 
@@ -40,7 +36,7 @@ export const CompanionView: React.FC = () => {
     setUsername(res.remote.username || '');
     setPort(res.remote.port || 8443);
     setBindHost(res.remote.bind_host || '0.0.0.0');
-    setBonjourName(res.remote.bonjour_name || 'GFramekeep PC');
+    setBonjourName(res.remote.bonjour_name || 'vHotpot PC');
     try {
       const fw = await apiRequest<any>('/api/companion/firewall', { skipEpochHeaders: true });
       if (!isCancelled?.()) setFirewall(fw);
@@ -177,6 +173,36 @@ export const CompanionView: React.FC = () => {
     }
   };
 
+  const handleForget = async (deviceId: string) => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<any>(`/api/companion/devices/${deviceId}/forget`, {
+        method: 'POST',
+        skipEpochHeaders: true,
+      });
+      setDevices(res.devices || []);
+      setNotice('Revoked device removed from this list. Pair again if that iPhone or iPad should reconnect.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not remove revoked device');
+    }
+  };
+
+  const handleForgetRevoked = async () => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiRequest<any>('/api/companion/devices/forget-revoked', {
+        method: 'POST',
+        skipEpochHeaders: true,
+      });
+      setDevices(res.devices || []);
+      setNotice('Revoked devices removed from this list. Pair again if any of them should reconnect.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not clear revoked devices');
+    }
+  };
+
   if (!remote) {
     return <div className="content-scroll"><h1>Companion Devices</h1><p>{error || 'Loading…'}</p></div>;
   }
@@ -275,7 +301,7 @@ export const CompanionView: React.FC = () => {
               <span>
                 <strong>Minimize to System Tray (Server Mode)</strong>
                 <span className="apple-row-hint">
-                  Keep GFramekeep running in the tray when minimized so iPhone/iPad stays connected.
+                  Keep vHotpot running in the tray when minimized so iPhone/iPad stays connected.
                 </span>
               </span>
             </label>
@@ -406,10 +432,11 @@ export const CompanionView: React.FC = () => {
             </div>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                Scan with GFramekeep Companion or paste this pairing link:
+                Scan with vHotpot Companion or paste this pairing link:
                 {pairingRemainingSec > 0 ? (
                   <span className="badge badge-green" style={{ marginLeft: 8 }}>
-                    Expires in {Math.floor(pairingRemainingSec / 60)}:{String(pairingRemainingSec % 60).padStart(2, '0')}
+                    Expires in <AnimatedNumber value={Math.floor(pairingRemainingSec / 60)} />:
+                    <AnimatedNumber value={pairingRemainingSec % 60} format={{ minimumIntegerDigits: 2 }} />
                   </span>
                 ) : (
                   <span className="badge badge-danger" style={{ marginLeft: 8 }}>Expired — generate a new code</span>
@@ -417,27 +444,12 @@ export const CompanionView: React.FC = () => {
               </div>
               <textarea readOnly rows={3} value={pairing.pairing_link} style={{ width: '100%', fontSize: 11.5 }} />
               <div style={{ marginTop: 8 }}>
-                <button
-                  onClick={async () => {
-                    try {
-                      if (!navigator.clipboard?.writeText) {
-                        throw new Error('Clipboard access unavailable');
-                      }
-                      await navigator.clipboard.writeText(pairing.pairing_link);
-                      setCopiedLink(true);
-                      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-                      copyTimerRef.current = window.setTimeout(() => {
-                        copyTimerRef.current = null;
-                        setCopiedLink(false);
-                      }, 2000);
-                    } catch (err: any) {
-                      setError(err?.message || 'Could not copy pairing link. Select and copy it manually.');
-                    }
-                  }}
-                >
-                  {copiedLink ? <Check size={13} color="var(--system-green)" /> : <Copy size={13} />}
-                  {copiedLink ? 'Copied!' : 'Copy pairing link'}
-                </button>
+                <CopyButton
+                  value={pairing.pairing_link}
+                  idleLabel="Copy pairing link"
+                  copiedLabel="Copied!"
+                  onError={(message) => setError(message || 'Could not copy pairing link. Select and copy it manually.')}
+                />
               </div>
             </div>
           </div>
@@ -446,7 +458,14 @@ export const CompanionView: React.FC = () => {
 
       {/* Trusted Devices List */}
       <div className="panel">
-        <h3 style={{ marginBottom: 10 }}>Paired Devices ({devices.length})</h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 10 }}>
+          <h3 style={{ marginBottom: 0 }}>Paired Devices ({devices.length})</h3>
+          {devices.some((d) => d.revoked) && (
+            <button type="button" onClick={handleForgetRevoked}>
+              <Trash2 size={13} /> Clear revoked devices
+            </button>
+          )}
+        </div>
         {devices.length === 0 && <div style={{ color: 'var(--text-muted)' }}>No companion devices paired yet.</div>}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {devices.map((d) => (
@@ -469,9 +488,13 @@ export const CompanionView: React.FC = () => {
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>ID: {d.device_id}</div>
                 </div>
               </div>
-              {!d.revoked && (
+              {!d.revoked ? (
                 <button className="btn-danger" onClick={() => handleRevoke(d.device_id)}>
                   <ShieldOff size={13} /> Revoke device
+                </button>
+              ) : (
+                <button type="button" onClick={() => handleForget(d.device_id)}>
+                  <Trash2 size={13} /> Remove from list
                 </button>
               )}
             </div>

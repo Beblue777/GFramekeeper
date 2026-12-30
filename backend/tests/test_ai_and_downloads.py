@@ -13,11 +13,11 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.downloads import ModelDownloadManager
-from framekeep.media import find_ffmpeg_binary
-from framekeep.models_registry import ModelFileSpec, ModelPackSpec
-from framekeep.vocabulary import is_allowed_visual_tag
+from vhotpot.api import VHotpotRuntime
+from vhotpot.downloads import ModelDownloadManager
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.models_registry import ModelFileSpec, ModelPackSpec
+from vhotpot.vocabulary import is_allowed_visual_tag
 
 
 class FakeSequentialVLMBackend:
@@ -84,7 +84,7 @@ def test_bundled_models_ready_without_download_loop_and_custom_folder_persists(t
         return {"tags": [{"tag": "Outdoor", "confidence": 0.91}, {"tag": "Professional", "confidence": 0.88}], "uncertain": False, "confidence": 0.91}
 
     fake_vlm = FakeSequentialVLMBackend(_vlm_script)
-    rt = FramekeepRuntime(data_dir=data_dir, vision_backend=fake_vlm)
+    rt = VHotpotRuntime(data_dir=data_dir, vision_backend=fake_vlm)
     client = TestClient(rt.app)
 
     # Bundled YuNet + SFace MUST reach Ready immediately without download loop!
@@ -106,7 +106,7 @@ def test_bundled_models_ready_without_download_loop_and_custom_folder_persists(t
 
     # Reopen in a fresh runtime -> custom model folder & Multi-model selection MUST persist!
     fake_vlm2 = FakeSequentialVLMBackend(_vlm_script)
-    rt2 = FramekeepRuntime(data_dir=data_dir, vision_backend=fake_vlm2)
+    rt2 = VHotpotRuntime(data_dir=data_dir, vision_backend=fake_vlm2)
     client2 = TestClient(rt2.app)
 
     reopened = client2.get("/api/ai/settings").json()
@@ -214,7 +214,7 @@ def test_download_manager_resume_ignore_range_and_corrupt_sha_preserves_working_
             )
         return httpx.Response(200, content=payload_v1, headers={"Content-Length": str(len(payload_v1))})
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "dl_data", download_transport=httpx.MockTransport(_handler))
+    rt = VHotpotRuntime(data_dir=tmp_path / "dl_data", download_transport=httpx.MockTransport(_handler))
     dm = ModelDownloadManager(rt.config_store, rt.registry, chunk_size=4096, http_transport=httpx.MockTransport(_handler))
 
     # 1. Pre-create a partial `.part` file (simulating interrupted download) and RESUME via HTTP Range!
@@ -266,7 +266,7 @@ def test_download_manager_resume_ignore_range_and_corrupt_sha_preserves_working_
     assert (rt.config_store.model_dir() / "test-norange" / "model.bin").read_bytes() == payload_v1
 
     # 4. 0.20.0 registry verification: Adult-content ViT URL is fixed & ArcFace ResNet-100 secondary pack registered
-    from framekeep.models_registry import PACKS_BY_ID
+    from vhotpot.models_registry import PACKS_BY_ID
     adult_spec = PACKS_BY_ID["adult-content-vit"]
     assert "onnx-community/nsfw_image_detection-ONNX" in adult_spec.files[0].url
     assert adult_spec.files[0].size_bytes == 343401688
@@ -279,7 +279,7 @@ def test_download_manager_resume_ignore_range_and_corrupt_sha_preserves_working_
 
 def test_ai_model_auto_and_manual_update_check_and_apply(tmp_path: Path):
     from fastapi.testclient import TestClient
-    from framekeep.models_registry import PACKS_BY_ID
+    from vhotpot.models_registry import PACKS_BY_ID
 
     squeeze_spec = PACKS_BY_ID["squeezenet"]
     target_url = squeeze_spec.files[0].url
@@ -297,7 +297,7 @@ def test_ai_model_auto_and_manual_update_check_and_apply(tmp_path: Path):
             return httpx.Response(200, headers={"ETag": '"unchanged"', "Content-Length": "100"})
         return httpx.Response(404)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "upd_data", download_transport=httpx.MockTransport(_upd_handler))
+    rt = VHotpotRuntime(data_dir=tmp_path / "upd_data", download_transport=httpx.MockTransport(_upd_handler))
     client = TestClient(rt.app)
 
     # Install SqueezeNet weights with matching sha256 into custom model dir & record initial etag in manifest
@@ -326,7 +326,7 @@ def test_ai_model_auto_and_manual_update_check_and_apply(tmp_path: Path):
     orig_verify = None
     # Note: inspect_pack verifies sha256 when manifest sha != fspec.sha256; set fspec-matching manifest & use monkeypatch below?
     # Better yet: test directly with real SHA-256 of existing temp data using TestClient + temporary patched PACKS_BY_ID entry? No, SqueezeNet is ~5MB so just write 5MB with matching sha OR monkeypatch _sha256_file!
-    import framekeep.models_registry as mr
+    import vhotpot.models_registry as mr
     real_sha_fn = mr._sha256_file
     mr._sha256_file = lambda _p: fake_sha
     try:
@@ -367,7 +367,7 @@ def test_ai_model_auto_and_manual_update_check_and_apply(tmp_path: Path):
 
 def test_huggingface_xet_etag_is_not_treated_as_sha256_update(tmp_path: Path):
     """HF Xet ETags are 64 hex chars and differ from the installed file SHA-256."""
-    from framekeep.models_registry import PACKS_BY_ID
+    from vhotpot.models_registry import PACKS_BY_ID
 
     spec = PACKS_BY_ID["adaface-ir101"]
     file_sha = spec.files[0].sha256
@@ -382,7 +382,7 @@ def test_huggingface_xet_etag_is_not_treated_as_sha256_update(tmp_path: Path):
             )
         return httpx.Response(404)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "xet_etag", download_transport=httpx.MockTransport(_handler))
+    rt = VHotpotRuntime(data_dir=tmp_path / "xet_etag", download_transport=httpx.MockTransport(_handler))
     try:
         pack_dir = rt.config_store.model_dir() / spec.id
         pack_dir.mkdir(parents=True, exist_ok=True)

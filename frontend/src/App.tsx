@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Activity, CheckSquare, PanelRight, Star, Bookmark, BookmarkPlus, Copy, Eye, EyeOff, Film, Folder, Grid, Grid2x2, Grid3x3, Image,
   Layers, LayoutGrid, List, Lock, Maximize2, Monitor, Moon, Play, Search, Shield, SlidersHorizontal,
@@ -40,6 +41,12 @@ import { FoldersView } from './components/FoldersView';
 import {
   DeleteConfirmModal, LegacyMigrationModal, ProfileSwitchModal, SaveCollectionModal, type DeleteTarget,
 } from './components/Modals';
+import { AnimatedNumber } from './components/AnimatedNumber';
+import { ModalFrame } from './components/ModalFrame';
+import { PaneStage } from './components/PaneStage';
+import { ProgressFill } from './components/ProgressFill';
+import { SegmentedGlass } from './components/SegmentedGlass';
+import { EASE_OUT, MOTION } from './motion';
 
 type NavTab = 'videos' | 'folders' | 'actresses' | 'duplicates' | 'ai' | 'companion' | 'jobs';
 
@@ -155,13 +162,13 @@ export const App: React.FC = () => {
   const [showSaveCollectionModal, setShowSaveCollectionModal] = useState(false);
 
   // Shared collections, sources, jobs, downloads, toasts
-  const [appVersion, setAppVersion] = useState('1.0.8');
+  const [appVersion, setAppVersion] = useState('1.0.9');
   const [profileSwitching, setProfileSwitching] = useState(false);
   const [backendReady, setBackendReady] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [themeMode, setThemeMode] = useState<'light' | 'dark' | 'system'>(() => {
     try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('fk_theme_mode') : null;
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('vh_theme_mode') : null;
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
       return 'light';
     } catch {
@@ -170,7 +177,7 @@ export const App: React.FC = () => {
   });
   const setAndPersistThemeMode = (mode: 'light' | 'dark' | 'system') => {
     setThemeMode(mode);
-    try { window.localStorage.setItem('fk_theme_mode', mode); } catch { /* ignore */ }
+    try { window.localStorage.setItem('vh_theme_mode', mode); } catch { /* ignore */ }
   };
   useEffect(() => {
     const apply = () => {
@@ -191,7 +198,7 @@ export const App: React.FC = () => {
   }, [themeMode]);
   const [videoViewMode, setVideoViewMode] = useState<'small' | 'medium' | 'large' | 'list'>(() => {
     try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('fk_video_view_mode') : null;
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('vh_video_view_mode') : null;
       if (saved === 'small' || saved === 'medium' || saved === 'large' || saved === 'list') return saved;
       return 'medium';
     } catch {
@@ -200,7 +207,7 @@ export const App: React.FC = () => {
   });
   const setAndPersistViewMode = (mode: 'small' | 'medium' | 'large' | 'list') => {
     setVideoViewMode(mode);
-    try { window.localStorage.setItem('fk_video_view_mode', mode); } catch { /* ignore */ }
+    try { window.localStorage.setItem('vh_video_view_mode', mode); } catch { /* ignore */ }
   };
   const [sources, setSources] = useState<SourceFolder[]>([]);
   const [collections, setCollections] = useState<SavedCollection[]>([]);
@@ -211,6 +218,8 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<Array<{ id: number; text: string; tone?: 'ok' | 'err' }>>([]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastSeqRef = useRef(0);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const reduceMotion = useReducedMotion();
 
   const pushToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     const id = ++toastSeqRef.current;
@@ -1049,19 +1058,29 @@ export const App: React.FC = () => {
   return (
     <div className="app-shell">
       {/* Floating Liquid Glass Sidebar */}
-      <aside className="sidebar">
+      <aside
+        className="sidebar"
+        ref={sidebarRef}
+        onMouseMove={(e) => {
+          const node = sidebarRef.current;
+          if (!node) return;
+          const box = node.getBoundingClientRect();
+          node.style.setProperty('--glass-x', `${((e.clientX - box.left) / box.width) * 100}%`);
+          node.style.setProperty('--glass-y', `${((e.clientY - box.top) / box.height) * 100}%`);
+        }}
+      >
         <div className="brand-header">
           <div className="brand-left">
             <span className="brand-mark" aria-hidden="true">
               <Film size={17} strokeWidth={2.2} />
             </span>
-            <span className="brand-title">GFramekeep</span>
+            <span className="brand-title">vHotpot</span>
           </div>
           <span className="brand-version">{appVersion}</span>
         </div>
 
         {/* Appearance Switcher (Light Crystal Frost / Dark Obsidian / Auto) */}
-        <div className="segmented-glass theme-switcher" role="group" aria-label="Appearance theme" data-testid="theme-mode-switch">
+        <SegmentedGlass className="theme-switcher" role="group" aria-label="Appearance theme" data-testid="theme-mode-switch">
           <button
             type="button"
             className={themeMode === 'light' ? 'is-active' : ''}
@@ -1089,7 +1108,7 @@ export const App: React.FC = () => {
           >
             <Monitor size={12} /> Auto
           </button>
-        </div>
+        </SegmentedGlass>
 
         {/* Profile Selector (Default passwordless vs Super User encrypted) */}
         <div className={`profile-pill ${profile === 'superuser' ? 'superuser' : ''}`} data-testid="profile-indicator">
@@ -1133,7 +1152,9 @@ export const App: React.FC = () => {
           onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('videos'); }}
         >
           <span className="nav-item-left"><Film size={15} /> Videos</span>
-          {(libraryVideoTotal !== null || showVideos) && <span className="badge">{libraryVideoTotal ?? videoTotal}</span>}
+          {(libraryVideoTotal !== null || showVideos) && (
+            <span className="badge"><AnimatedNumber value={libraryVideoTotal ?? videoTotal} /></span>
+          )}
         </button>
         <button
           className={`nav-item ${tab === 'actresses' ? 'active' : ''}`}
@@ -1146,7 +1167,7 @@ export const App: React.FC = () => {
           onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('folders'); }}
         >
           <span className="nav-item-left"><Folder size={15} /> Folders</span>
-          <span className="badge">{sources.length}</span>
+          <span className="badge"><AnimatedNumber value={sources.length} /></span>
         </button>
         <button
           className={`nav-item ${tab === 'duplicates' ? 'active' : ''}`}
@@ -1205,7 +1226,7 @@ export const App: React.FC = () => {
           <span className="nav-item-left"><Activity size={15} /> Job Status</span>
           {jobs.filter((j) => j.status === 'running' || j.status === 'queued').length > 0 && (
             <span className="badge badge-accent">
-              {jobs.filter((j) => j.status === 'running' || j.status === 'queued').length}
+              <AnimatedNumber value={jobs.filter((j) => j.status === 'running' || j.status === 'queued').length} />
             </span>
           )}
         </button>
@@ -1229,7 +1250,7 @@ export const App: React.FC = () => {
               </div>
               {activeJob.status === 'running' && (
                 <div className="progress-track" style={{ marginTop: 6 }}>
-                  <div className="progress-fill" style={{ width: `${Math.round(activeJob.progress * 100)}%` }} />
+                  <ProgressFill value={Math.round(activeJob.progress * 100)} />
                 </div>
               )}
             </div>
@@ -1243,6 +1264,7 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="main-pane">
+        <PaneStage stageKey={selectedVideoId !== null ? 'detail' : tab}>
         {selectedVideoId !== null ? (() => {
           const curIdx = videos.findIndex((item) => item.id === selectedVideoId);
           const prevVidId = curIdx > 0 ? videos[curIdx - 1].id : null;
@@ -1273,7 +1295,7 @@ export const App: React.FC = () => {
           <>
             <header className="topbar videos-header">
               <span className="badge" data-testid="filter-result-count">
-                {videoTotal} {activeFilterChips.length > 0 ? `result${videoTotal === 1 ? '' : 's'}` : `video${videoTotal === 1 ? '' : 's'}`}
+                <AnimatedNumber value={videoTotal} /> {activeFilterChips.length > 0 ? `result${videoTotal === 1 ? '' : 's'}` : `video${videoTotal === 1 ? '' : 's'}`}
               </span>
 
               <div className="search-wrap">
@@ -1294,14 +1316,14 @@ export const App: React.FC = () => {
                 onClick={() => setShowFilters((s) => !s)}
               >
                 <SlidersHorizontal size={14} /> Filters
-                {advancedCount > 0 && !showFilters && <span className="badge badge-accent">{advancedCount}</span>}
+                {advancedCount > 0 && !showFilters && <span className="badge badge-accent"><AnimatedNumber value={advancedCount} /></span>}
               </button>
 
               <button onClick={handleSaveCollection} aria-label="Save collection" title="Save collection">
                 <BookmarkPlus size={14} /> <span className="video-wide-label">Save collection</span>
               </button>
               <div className="catalogue-utility-bar">
-                <div className="segmented-glass" role="group" aria-label="Watch status">
+                <SegmentedGlass role="group" aria-label="Watch status">
                   {['', 'unwatched', 'watched'].map((status) => (
                     <button key={status} aria-pressed={filters.watched === status}
                       className={filters.watched === status ? 'is-active' : ''}
@@ -1309,7 +1331,7 @@ export const App: React.FC = () => {
                       {status === '' ? 'All' : status === 'watched' ? 'Watched' : 'Unwatched'}
                     </button>
                   ))}
-                </div>
+                </SegmentedGlass>
                 <button
                   className={filters.continue_watching ? 'btn-primary' : ''}
                   aria-pressed={filters.continue_watching}
@@ -1374,7 +1396,7 @@ export const App: React.FC = () => {
                   <CheckSquare size={15} />
                 </button>
 
-                <div className="segmented-glass" role="group" aria-label="Videos layout mode" data-testid="video-view-mode-switch">
+                <SegmentedGlass role="group" aria-label="Videos layout mode" data-testid="video-view-mode-switch">
                   <button
                     className={videoViewMode === 'small' ? 'is-active' : ''}
                     aria-label="Small" aria-pressed={videoViewMode === 'small'}
@@ -1407,7 +1429,7 @@ export const App: React.FC = () => {
                   >
                     <List size={15} />
                   </button>
-                </div>
+                </SegmentedGlass>
               </div>
             </header>
 
@@ -1530,7 +1552,7 @@ export const App: React.FC = () => {
             <div className="content-scroll" ref={contentScrollRef}>
               {backendConnecting && (
                 <div className="panel panel-warn">
-                  Starting GFramekeep local backend… connecting to 127.0.0.1:18421
+                  Starting vHotpot local backend… connecting to 127.0.0.1:18421
                 </div>
               )}
               {bannerNotice && (
@@ -1559,7 +1581,7 @@ export const App: React.FC = () => {
                       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
                         {activeFilterChips.length > 0
                           ? 'Try clearing or adjusting your active search and filters.'
-                          : <>Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>, or adjust your search and filters.</>}
+                          : <>Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>. Face Scan and Auto Grouping come after videos appear. Adjust search and filters if the library is already ingested.</>}
                       </p>
                       <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
                         {activeFilterChips.length > 0 && (
@@ -1715,37 +1737,42 @@ export const App: React.FC = () => {
                   >
                     {PAGE_SIZE_OPTIONS.map((ps) => <option key={ps} value={ps}>{ps}</option>)}
                   </select>
-                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>{(videoPage - 1) * videoPageSize + 1}–{Math.min(videoTotal, videoPage * videoPageSize)} of {videoTotal}</span>
+                  <span style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>
+                    <AnimatedNumber value={(videoPage - 1) * videoPageSize + 1} />–<AnimatedNumber value={Math.min(videoTotal, videoPage * videoPageSize)} /> of <AnimatedNumber value={videoTotal} />
+                  </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   {videoTotalPages > 3 && <button aria-label="First page" title="First page" disabled={videoPage <= 1} onClick={() => setVideoPage(1)}>«</button>}
                   <button disabled={videoPage <= 1} onClick={() => setVideoPage((p) => Math.max(1, p - 1))}>Previous</button>
-                  <span aria-live="polite" data-testid="video-page-indicator">Page {videoPage} of {videoTotalPages}</span>
+                  <span aria-live="polite" data-testid="video-page-indicator">Page <AnimatedNumber value={videoPage} /> of <AnimatedNumber value={videoTotalPages} /></span>
                   <button disabled={videoPage >= videoTotalPages} onClick={() => setVideoPage((p) => Math.min(videoTotalPages, p + 1))}>Next</button>
                   {videoTotalPages > 3 && <button aria-label="Last page" title="Last page" disabled={videoPage >= videoTotalPages} onClick={() => setVideoPage(videoTotalPages)}>»</button>}
                 </div>
               </nav>
             )}
-            {drawerVideoId !== null && selectedVideoId === null && (
-              <VideoQuickDrawer
-                videoId={drawerVideoId}
-                profile={profile}
-                onClose={() => setDrawerVideoId(null)}
-                onExpand={() => { const id = drawerVideoId; setDrawerVideoId(null); if (id) handleOpenVideo(id); }}
-                onPlay={(loadedVid) => {
-                  const found = loadedVid || videos.find((item) => item.id === drawerVideoId);
-                  if (found) setPlayingVideo(found);
-                }}
-                onOpenSheet={(loadedVid) => {
-                  setDrawerVideoId(null);
-                  void handleOpenSheetForVideo(loadedVid);
-                }}
-                onMutated={() => { invalidateProfileCache(profile); setRefreshToken((t) => t + 1); }}
-              />
-            )}
+            <AnimatePresence>
+              {drawerVideoId !== null && selectedVideoId === null && (
+                <VideoQuickDrawer
+                  key="video-quick-drawer"
+                  videoId={drawerVideoId}
+                  profile={profile}
+                  onClose={() => setDrawerVideoId(null)}
+                  onExpand={() => { const id = drawerVideoId; setDrawerVideoId(null); if (id) handleOpenVideo(id); }}
+                  onPlay={(loadedVid) => {
+                    const found = loadedVid || videos.find((item) => item.id === drawerVideoId);
+                    if (found) setPlayingVideo(found);
+                  }}
+                  onOpenSheet={(loadedVid) => {
+                    setDrawerVideoId(null);
+                    void handleOpenSheetForVideo(loadedVid);
+                  }}
+                  onMutated={() => { invalidateProfileCache(profile); setRefreshToken((t) => t + 1); }}
+                />
+              )}
+            </AnimatePresence>
             {selectedIds.length > 0 && (
               <div className="batch-action-bar" data-testid="batch-action-bar">
-                <strong>{selectedIds.length} selected</strong>
+                <strong><AnimatedNumber value={selectedIds.length} /> selected</strong>
                 <button onClick={clearVideoSelection} aria-label="Clear selection" title="Clear selection"><X size={14} /></button>
                 {(() => {
                   const runBulk = async (payload: Record<string, unknown>, okMsg: string, clearInputs?: () => void) => {
@@ -1878,79 +1905,99 @@ export const App: React.FC = () => {
             onRefresh={() => loadSideMetadata()}
           />
         )}
+        </PaneStage>
       </main>
 
       {/* Modals & Overlays */}
-      {showProfileModal && (
-        <ProfileSwitchModal
-          state={profileState}
-          onClose={() => setShowProfileModal(false)}
-          onSwitched={applySwitchedProfile}
-        />
-      )}
-
-      {legacyInfo?.detected && (
-        <LegacyMigrationModal
-          legacy={legacyInfo}
-          onDismiss={() => setLegacyInfo(null)}
-          onMigrated={() => {
-            setLegacyInfo(null);
-            clearAllClientCaches();
-            hydrateHealth().catch(() => {});
-            setRefreshToken((t) => t + 1);
-          }}
-        />
-      )}
-
-      {deleteTarget && (
-        <DeleteConfirmModal
-          target={deleteTarget}
-          onClose={() => setDeleteTarget(null)}
-          onDeleted={() => {
-            invalidateProfileCache(profile, true);
-            clearVideoSelection();
-            if (deleteTarget.kind === 'folder' && deleteTarget.sourceId != null && filters.source_id === deleteTarget.sourceId) {
-              setFilters((prev) => ({ ...prev, source_id: null }));
-              setVideoPage(1);
-            }
-            if (selectedVideoId !== null) {
-              handleBack();
-            }
-            setRefreshToken((t) => t + 1);
-          }}
-        />
-      )}
-
-      {inlineSheet && (
-        <div className="modal-backdrop" style={{ padding: 0 }}>
-          <SheetViewerWindow
-            videoId={inlineSheet.videoId}
-            title={inlineSheet.title}
-            profile={profile}
-            epoch={epoch}
-            onClose={() => setInlineSheet(null)}
+      <AnimatePresence>
+        {showProfileModal && (
+          <ProfileSwitchModal
+            key="profile-switch"
+            state={profileState}
+            onClose={() => setShowProfileModal(false)}
+            onSwitched={applySwitchedProfile}
           />
-        </div>
-      )}
+        )}
+      </AnimatePresence>
 
-      {showSaveCollectionModal && (
-        <SaveCollectionModal
-          filters={filters}
-          folderName={filters.source_id !== null ? sources.find((s) => s.id === filters.source_id)?.name : undefined}
-          actressName={filters.actress_id !== null ? (facets.actresses || []).find((a) => a.id === filters.actress_id)?.display_name : undefined}
-          onClose={() => setShowSaveCollectionModal(false)}
-          onSaved={(name) => {
-            loadSideMetadata();
-            pushToast(`Saved collection "${name}"`);
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {legacyInfo?.detected && (
+          <LegacyMigrationModal
+            key="legacy-migrate"
+            legacy={legacyInfo}
+            onDismiss={() => setLegacyInfo(null)}
+            onMigrated={() => {
+              setLegacyInfo(null);
+              clearAllClientCaches();
+              hydrateHealth().catch(() => {});
+              setRefreshToken((t) => t + 1);
+            }}
+          />
+        )}
+      </AnimatePresence>
 
-      {stillPreview !== null && (
-        <div className="modal-backdrop" onClick={() => setStillPreview(null)}>
-          <div
-            style={{ maxWidth: '94vw', maxHeight: '94vh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}
-            onClick={(e) => e.stopPropagation()}
+      <AnimatePresence>
+        {deleteTarget && (
+          <DeleteConfirmModal
+            key="delete-confirm"
+            target={deleteTarget}
+            onClose={() => setDeleteTarget(null)}
+            onDeleted={() => {
+              invalidateProfileCache(profile, true);
+              clearVideoSelection();
+              if (deleteTarget.kind === 'folder' && deleteTarget.sourceId != null && filters.source_id === deleteTarget.sourceId) {
+                setFilters((prev) => ({ ...prev, source_id: null }));
+                setVideoPage(1);
+              }
+              if (selectedVideoId !== null) {
+                handleBack();
+              }
+              setRefreshToken((t) => t + 1);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {inlineSheet && (
+          <ModalFrame
+            key="inline-sheet"
+            backdropStyle={{ padding: 0 }}
+            cardClassName="sheet-inline-stage"
+          >
+            <SheetViewerWindow
+              videoId={inlineSheet.videoId}
+              title={inlineSheet.title}
+              profile={profile}
+              epoch={epoch}
+              onClose={() => setInlineSheet(null)}
+            />
+          </ModalFrame>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showSaveCollectionModal && (
+          <SaveCollectionModal
+            key="save-collection"
+            filters={filters}
+            folderName={filters.source_id !== null ? sources.find((s) => s.id === filters.source_id)?.name : undefined}
+            actressName={filters.actress_id !== null ? (facets.actresses || []).find((a) => a.id === filters.actress_id)?.display_name : undefined}
+            onClose={() => setShowSaveCollectionModal(false)}
+            onSaved={(name) => {
+              loadSideMetadata();
+              pushToast(`Saved collection "${name}"`);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {stillPreview !== null && (
+          <ModalFrame
+            key="still-preview"
+            onBackdropClick={() => setStillPreview(null)}
+            cardClassName="still-preview-stage"
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '6px 12px', borderRadius: 999, background: 'rgba(28, 28, 30, 0.82)', color: '#f5f5f7', backdropFilter: 'blur(16px)' }}>
               <span style={{ fontSize: 12.5 }}>Accompanying screenshot</span>
@@ -1963,30 +2010,40 @@ export const App: React.FC = () => {
               alt="Accompanying screenshot"
               style={{ maxWidth: '90vw', maxHeight: '84vh', borderRadius: 8 }}
             />
-          </div>
-        </div>
-      )}
+          </ModalFrame>
+        )}
+      </AnimatePresence>
 
-      {playingVideo && (
-        <VideoPlayerModal
-          video={playingVideo}
-          onClose={() => {
-            setPlayingVideo(null);
-            invalidateProfileCache(profile);
-            setRefreshToken((t) => t + 1);
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {playingVideo && (
+          <VideoPlayerModal
+            key="pc-video-player"
+            video={playingVideo}
+            onClose={() => {
+              setPlayingVideo(null);
+              invalidateProfileCache(profile);
+              setRefreshToken((t) => t + 1);
+            }}
+          />
+        )}
+      </AnimatePresence>
 
-      {toasts.length > 0 && (
-        <div className="toast-stack" aria-live="polite">
+      <div className="toast-stack" aria-live="polite">
+        <AnimatePresence>
           {toasts.map((t) => (
-            <div key={t.id} className={`toast-item ${t.tone === 'err' ? 'toast-err' : ''}`}>
+            <motion.div
+              key={t.id}
+              className={`toast-item ${t.tone === 'err' ? 'toast-err' : ''}`}
+              initial={reduceMotion ? false : { opacity: 0, y: 12, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={reduceMotion ? undefined : { opacity: 0, y: 8, scale: 0.98 }}
+              transition={{ duration: reduceMotion ? 0 : MOTION.toastIn, ease: EASE_OUT }}
+            >
               <span>{t.text}</span>
-            </div>
+            </motion.div>
           ))}
-        </div>
-      )}
+        </AnimatePresence>
+      </div>
     </div>
   );
 };

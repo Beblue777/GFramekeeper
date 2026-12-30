@@ -7,10 +7,10 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
+from vhotpot.api import VHotpotRuntime
 
 
-def _seed_video(rt: FramekeepRuntime, src_dir: Path, vpath: Path, *, duration: float = 120.0) -> int:
+def _seed_video(rt: VHotpotRuntime, src_dir: Path, vpath: Path, *, duration: float = 120.0) -> int:
     db = rt.db_for("default")
     now = time.time()
     vpath.parent.mkdir(parents=True, exist_ok=True)
@@ -38,7 +38,7 @@ def test_playback_progress_persists_across_runtime_restart(tmp_path: Path) -> No
     data_dir = tmp_path / "data"
     src_dir = tmp_path / "lib"
     video_path = src_dir / "clip.mp4"
-    rt = FramekeepRuntime(data_dir=data_dir)
+    rt = VHotpotRuntime(data_dir=data_dir)
     try:
         vid = _seed_video(rt, src_dir, video_path, duration=120.0)
         client = TestClient(rt.app)
@@ -54,7 +54,7 @@ def test_playback_progress_persists_across_runtime_restart(tmp_path: Path) -> No
     finally:
         rt.shutdown()
 
-    rt2 = FramekeepRuntime(data_dir=data_dir)
+    rt2 = VHotpotRuntime(data_dir=data_dir)
     try:
         client = TestClient(rt2.app)
         detail = client.get(f"/api/videos/{vid}").json()["video"]

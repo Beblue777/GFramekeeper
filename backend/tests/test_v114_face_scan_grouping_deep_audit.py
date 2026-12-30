@@ -9,15 +9,15 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from framekeep import hwaccel
-from framekeep.actress_cleanup import _dominant_space, _video_anchor
-from framekeep.appearance import body_cue_can_link
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.face_quality import face_quality_score
-from framekeep.face_scan_queue import enqueue_scan, is_paused, set_queue_control
-from framekeep.graph_cluster import cluster_groups_global_graph
-from framekeep.grouping import (
+from vhotpot import hwaccel
+from vhotpot.actress_cleanup import _dominant_space, _video_anchor
+from vhotpot.appearance import body_cue_can_link
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.face_quality import face_quality_score
+from vhotpot.face_scan_queue import enqueue_scan, is_paused, set_queue_control
+from vhotpot.graph_cluster import cluster_groups_global_graph
+from vhotpot.grouping import (
     FOLDER_COHERENT_MAX_MIN,
     SEQ_EXACT_MAX_MIN,
     STRONG_SINGLE_MERGE_COS,
@@ -27,21 +27,21 @@ from framekeep.grouping import (
     _rebuild_all_prototypes,
     cluster_face_groups_0153,
 )
-from framekeep.grouping_adapter import (
+from vhotpot.grouping_adapter import (
     apply_adapter_for_vec,
     load_adapter,
     save_adapter,
     train_adapter,
 )
-from framekeep.grouping_calibration import (
+from vhotpot.grouping_calibration import (
     run_threshold_sweep,
     save_calibration_label,
 )
-from framekeep.incremental_grouping import _pair_allowed, _profile_from_rows
-from framekeep.jobs import JobManager
-from framekeep.prototypes import build_prototypes
-from framekeep.thumbnails import FaceEngine
-from framekeep.vector_index import VectorIndex
+from vhotpot.incremental_grouping import _pair_allowed, _profile_from_rows
+from vhotpot.jobs import JobManager
+from vhotpot.prototypes import build_prototypes
+from vhotpot.thumbnails import FaceEngine
+from vhotpot.vector_index import VectorIndex
 
 
 def _unit(seed: int, dim: int) -> np.ndarray:
@@ -487,7 +487,7 @@ def test_face_quality_score_is_smooth_across_one() -> None:
 
 
 def test_observation_is_weak_face_parses_bbox_json_string() -> None:
-    from framekeep.appearance import observation_is_weak_face
+    from vhotpot.appearance import observation_is_weak_face
     assert observation_is_weak_face({"pose_yaw": 0.0, "sharpness": 40.0, "bbox_json": "[10, 20, 32, 32]"})
     assert not observation_is_weak_face({"pose_yaw": 0.0, "sharpness": 40.0, "bbox_json": "[10, 20, 80, 80]"})
 
@@ -519,8 +519,8 @@ def test_embed_512_batch_rejects_nan_and_skips_bad_batch_on_next_chunk() -> None
 def test_hwaccel_does_not_blacklist_when_software_fallback_also_fails(monkeypatch) -> None:
     hwaccel._reset_failed_accels()
     monkeypatch.setattr(hwaccel, "probe_hwaccels", lambda force=False: ["cuda"])
-    monkeypatch.setattr("framekeep.media.find_ffmpeg_binary", lambda _name: "ffmpeg")
-    monkeypatch.setattr("framekeep.thumbnails._extract_frame_ffmpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr("vhotpot.media.find_ffmpeg_binary", lambda _name: "ffmpeg")
+    monkeypatch.setattr("vhotpot.thumbnails._extract_frame_ffmpeg", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         hwaccel.subprocess,
         "run",
@@ -550,7 +550,7 @@ def test_graph_cluster_padded_zero_mask_must_link_and_borderline_crops() -> None
 
 
 def test_adapter_deduplicates_borderline_and_exclusions(tmp_path: Path) -> None:
-    from framekeep.grouping_adapter import collect_training_pairs
+    from vhotpot.grouping_adapter import collect_training_pairs
     db = ProfileDatabase("default", tmp_path / "dedup.db", encrypted=False)
     try:
         with db.tx() as conn:
@@ -590,7 +590,7 @@ def test_config_rejects_invalid_grouping_thresholds(tmp_path: Path) -> None:
 
 
 def test_face_scan_queue_paused_dedup_and_cancel_protection(tmp_path: Path) -> None:
-    from framekeep.face_scan_queue import finish_item, restore_interrupted
+    from vhotpot.face_scan_queue import finish_item, restore_interrupted
     db = ProfileDatabase("default", tmp_path / "qp.db", encrypted=False)
     try:
         with db.tx() as conn:
@@ -624,7 +624,7 @@ def test_config_rejects_null_threshold_with_value_error(tmp_path: Path) -> None:
 
 
 def test_revert_clears_legacy_config_and_superuser_never_falls_back(tmp_path: Path) -> None:
-    from framekeep.grouping_calibration import (
+    from vhotpot.grouping_calibration import (
         DEFAULT_THRESHOLDS,
         active_thresholds,
         apply_recommended_thresholds,
@@ -648,7 +648,7 @@ def test_revert_clears_legacy_config_and_superuser_never_falls_back(tmp_path: Pa
 
 
 def test_incremental_blocks_bidirectional_singleton_chaining(tmp_path: Path) -> None:
-    from framekeep.incremental_grouping import incremental_group_saved_faces
+    from vhotpot.incremental_grouping import incremental_group_saved_faces
     cfg = ConfigStore(tmp_path / "cfg_chain")
     cfg.update_ai(enable_incremental_grouping=True)
     db = ProfileDatabase("default", tmp_path / "chain.db", encrypted=False)
@@ -701,9 +701,9 @@ def test_actress_cleanup_dominant_space_uses_clean_pool() -> None:
 
 def test_list_actresses_supports_named_filter_and_sort_by(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
-    from framekeep.api import FramekeepRuntime
+    from vhotpot.api import VHotpotRuntime
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data_list_actresses")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data_list_actresses")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:

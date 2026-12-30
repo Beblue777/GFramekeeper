@@ -1,4 +1,4 @@
-"""Regression tests for GFramekeep 1.0.0 AI Settings audit fixes."""
+"""Regression tests for vHotpot 1.0.0 AI Settings audit fixes."""
 
 from __future__ import annotations
 
@@ -10,16 +10,16 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from framekeep import APP_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.models_registry import PACKS_BY_ID, detect_hardware
-from framekeep.vision_ai import LlamaServerBackend
+from vhotpot import APP_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.models_registry import PACKS_BY_ID, detect_hardware
+from vhotpot.vision_ai import LlamaServerBackend
 
 
 def test_v100_settings_validation_deprecated_and_reset_folder(tmp_path: Path):
-    assert APP_VERSION == "1.0.8"
-    rt = FramekeepRuntime(data_dir=tmp_path / "d100")
+    assert APP_VERSION == "1.0.9"
+    rt = VHotpotRuntime(data_dir=tmp_path / "d100")
     try:
         c = TestClient(rt.app)
         s0 = c.get("/api/ai/settings").json()
@@ -57,7 +57,7 @@ def test_v100_settings_validation_deprecated_and_reset_folder(tmp_path: Path):
 
 
 def test_v100_analysis_scope_validation_and_scoped_previously_analyzed_count(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "d100_scope")
+    rt = VHotpotRuntime(data_dir=tmp_path / "d100_scope")
     try:
         c = TestClient(rt.app)
         db = rt.db_for("default")
@@ -125,8 +125,8 @@ def test_v100_llama_server_honors_prefer_gpu_and_analyze_video_checks_runtime(tm
     fake_health = httpx.Response(200, text="ok")
     with (
         patch.object(backend, "find_llama_server", return_value=str(fake_bin)),
-        patch("framekeep.vision_ai.subprocess.Popen", side_effect=fake_popen),
-        patch("framekeep.vision_ai.httpx.Client.get", return_value=fake_health),
+        patch("vhotpot.vision_ai.subprocess.Popen", side_effect=fake_popen),
+        patch("vhotpot.vision_ai.httpx.Client.get", return_value=fake_health),
     ):
         backend._ensure_loaded(str(fake_m), str(fake_mm), prefer_gpu=True)
         backend._ensure_loaded(str(fake_m), str(fake_mm), prefer_gpu=False)
@@ -139,7 +139,7 @@ def test_v100_llama_server_honors_prefer_gpu_and_analyze_video_checks_runtime(tm
     assert ngl2 == "0"
 
     # Verify analyze_video() refuses immediately when llama-server runtime is missing (before frame decoding!)
-    rt = FramekeepRuntime(data_dir=tmp_path / "d100_rt_check")
+    rt = VHotpotRuntime(data_dir=tmp_path / "d100_rt_check")
     try:
         mm_dir = rt.config_store.model_dir() / "multi-model-vision"
         mm_dir.mkdir(parents=True, exist_ok=True)
@@ -152,7 +152,7 @@ def test_v100_llama_server_honors_prefer_gpu_and_analyze_video_checks_runtime(tm
         rt.config_store.update_ai(selected_tagger="multi-model-vision", review_mode="qwen_only")
         with (
             patch.object(rt.vision_reviewer, "is_runtime_available", return_value=False),
-            patch("framekeep.vision_ai._sample_video_frames") as mock_sample,
+            patch("vhotpot.vision_ai._sample_video_frames") as mock_sample,
         ):
             c = TestClient(rt.app)
             assert c.get("/api/ai/settings").json()["active_readiness"]["ready"] is False
@@ -168,7 +168,7 @@ def test_v100_llama_server_honors_prefer_gpu_and_analyze_video_checks_runtime(tm
 
 
 def test_v100_uninstall_pack_and_revert_bundled_override(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "d100_uninst")
+    rt = VHotpotRuntime(data_dir=tmp_path / "d100_uninst")
     try:
         c = TestClient(rt.app)
         assert c.delete("/api/ai/models/does-not-exist").status_code == 404
@@ -202,7 +202,7 @@ def test_v100_uninstall_pack_and_revert_bundled_override(tmp_path: Path):
 
 
 def test_v100_cancel_preserves_ready_and_expanding_multimodel_reuses_verified_files(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "d100_reuse")
+    rt = VHotpotRuntime(data_dir=tmp_path / "d100_reuse")
     try:
         # 1. Pre-populate verified Qwen2.5-VL files (qwen_only mode)
         mm_dir = rt.config_store.model_dir() / "multi-model-vision"
@@ -256,7 +256,7 @@ def test_v100_cancel_preserves_ready_and_expanding_multimodel_reuses_verified_fi
 
 
 def test_hardware_recommends_clip_tagging_and_selective_grouping_review(tmp_path: Path):
-    with patch("framekeep.models_registry._detect_gpus_cached", return_value=[
+    with patch("vhotpot.models_registry._detect_gpus_cached", return_value=[
         {"name": "NVIDIA GeForce RTX 5090", "vram_total_mb": 32607, "vram_free_mb": 28000},
     ]):
         hw = detect_hardware(tmp_path)
@@ -265,7 +265,7 @@ def test_hardware_recommends_clip_tagging_and_selective_grouping_review(tmp_path
     assert "StashTag" in hw["recommendation_note"]
     assert "Auto Grouping" in hw["recommendation_note"]
 
-    with patch("framekeep.models_registry._detect_gpus_cached", return_value=[
+    with patch("vhotpot.models_registry._detect_gpus_cached", return_value=[
         {"name": "Mid GPU", "vram_total_mb": 12288, "vram_free_mb": 8000},
     ]):
         mid = detect_hardware(tmp_path)

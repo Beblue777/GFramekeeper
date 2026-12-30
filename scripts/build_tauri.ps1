@@ -61,10 +61,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
     }
     if ($Release) {
-        Write-Host "[cargo] Building GFramekeep Tauri release binary with embedded frontendDist (custom-protocol, offline)..."
+        Write-Host "[cargo] Building vHotpot Tauri release binary with embedded frontendDist (custom-protocol, offline)..."
         & $Cargo build --release --offline --features custom-protocol
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-        $exe = Join-Path $Root 'src-tauri\target\release\GFramekeep.exe'
+        $exe = Join-Path $Root 'src-tauri\target\release\vHotpot.exe'
         Write-Host "[ok] Built native Windows executable: $exe ($([math]::Round((Get-Item $exe).Length / 1MB, 2)) MB)"
     }
 } finally {

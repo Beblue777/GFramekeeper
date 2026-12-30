@@ -23,11 +23,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 from sklearn.datasets import fetch_olivetti_faces
 
-from framekeep.config import ConfigStore
-from framekeep.grouping import GroupProfile, cluster_face_groups_0153, deduplicate_distinct_views
-from framekeep.models_registry import ModelRegistry
-from framekeep.sheets import CAPTION_BAR_HEIGHT, GRID_PADDING, HEADER_HEIGHT, iter_sheet_fullres_tiles
-from framekeep.thumbnails import FaceEngine
+from vhotpot.config import ConfigStore
+from vhotpot.grouping import GroupProfile, cluster_face_groups_0153, deduplicate_distinct_views
+from vhotpot.models_registry import ModelRegistry
+from vhotpot.sheets import CAPTION_BAR_HEIGHT, GRID_PADDING, HEADER_HEIGHT, iter_sheet_fullres_tiles
+from vhotpot.thumbnails import FaceEngine
 
 
 def _eval_pairs(clusters: dict[int, list[int]], truth: dict[int, int]) -> tuple[int, int]:

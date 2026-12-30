@@ -57,7 +57,7 @@ describe('Video Details Screenshot Sheet resolution', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.8', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.9', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [{ id: 1, path: 'C:\\Lib', name: 'Lib', status: 'online', video_count: 1 }] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });

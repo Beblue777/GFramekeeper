@@ -119,7 +119,7 @@ describe('Videos tab catalogue UX', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes('/api/health')) {
-        return jsonResp({ version: '1.0.8', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
+        return jsonResp({ version: '1.0.9', pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [{ id: 1, path: 'C:\\Lib', name: 'Lib', status: 'online', video_count: 1 }] });
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
@@ -210,14 +210,14 @@ describe('Actress suggested merge review', () => {
 
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: /Actresses/i }));
-    expect(await screen.findByTestId('review-suggested-merges')).toHaveTextContent('Review suggested merges (1)');
+    expect(await screen.findByTestId('review-suggested-merges')).toHaveTextContent('Review close matches (1)');
     fireEvent.click(screen.getByTestId('review-suggested-merges'));
     expect(await screen.findByTestId('suggested-merge-review')).toBeInTheDocument();
     expect(screen.getByText('Jane')).toBeInTheDocument();
     fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowRight' });
     fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowLeft' });
     expect(resolves).toEqual([]);
-    fireEvent.click(screen.getByRole('button', { name: 'Skip' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Not sure yet' }));
     await waitFor(() => expect(resolves).toEqual([{ action: 'skip' }]));
   });
 });

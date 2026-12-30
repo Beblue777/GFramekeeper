@@ -9,8 +9,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
 
 
 def _make_video(path: Path, duration_sec: float = 280.0) -> None:
@@ -31,7 +31,7 @@ def test_sheet_image_full_resolution_is_native_and_preview_stays_capped(tmp_path
     src_dir.mkdir()
     _make_video(src_dir / "detail_sheet.mp4")
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     client = TestClient(rt.app)
     try:
         client.post("/api/sources", json={"path": str(src_dir)})

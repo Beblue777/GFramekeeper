@@ -2,6 +2,9 @@ import React, { useMemo, useState } from 'react';
 import { Activity, CheckCircle2, Clock, RefreshCw, Trash2, X, XCircle } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type { JobRecord, ProfileId } from '../types';
+import { AnimatedNumber } from './AnimatedNumber';
+import { ProgressFill } from './ProgressFill';
+import { SegmentedGlass } from './SegmentedGlass';
 
 interface JobStatusViewProps {
   profile: ProfileId;
@@ -18,7 +21,7 @@ const JOB_TITLES: Record<string, string> = {
   scan_faces_folder: 'Face Scan (Folder)',
   scan_faces_new: 'Face Scan (New Videos)',
   scan_incremental: 'Scan New / Changed Videos',
-  scan_full: 'Full Rescan & Re-analyze',
+  scan_full: 'Full Scan and Analyze',
   ai_catalogue_analysis: 'AI Catalogue Analysis',
   bulk_sheets: 'Bulk Screenshot Sheets',
   bulk_stills: 'Bulk Stills / Covers',
@@ -257,9 +260,9 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
 
       {/* Compact status counts */}
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
-        <span className="badge badge-green"><Activity size={12} /> Active: {activeJobs.length}</span>
-        <span className="badge"><CheckCircle2 size={12} /> Completed: {completedCount}</span>
-        <span className={failedCount > 0 ? 'badge badge-danger' : 'badge'}><XCircle size={12} /> Failed/Cancelled: {failedCount}</span>
+        <span className="badge badge-green"><Activity size={12} /> Active: <AnimatedNumber value={activeJobs.length} /></span>
+        <span className="badge"><CheckCircle2 size={12} /> Completed: <AnimatedNumber value={completedCount} /></span>
+        <span className={failedCount > 0 ? 'badge badge-danger' : 'badge'}><XCircle size={12} /> Failed/Cancelled: <AnimatedNumber value={failedCount} /></span>
       </div>
 
       {notice && <div className="panel panel-notice">{notice}</div>}
@@ -294,10 +297,10 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
               <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 6 }}>{j.stage}</div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
                 <div className="progress-track" style={{ flex: 1 }}>
-                  <div className="progress-fill" style={{ width: `${Math.round(j.progress * 100)}%` }} />
+                  <ProgressFill value={Math.round(j.progress * 100)} />
                 </div>
                 <span style={{ fontSize: 12, fontWeight: 600, minWidth: 36, textAlign: 'right' }}>
-                  {Math.round(j.progress * 100)}%
+                  <AnimatedNumber value={Math.round(j.progress * 100)} suffix="%" />
                 </span>
               </div>
               {renderSummaryChips(j)}
@@ -309,7 +312,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
       {/* Recent Activity History */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
         <h3>Recent Activity ({filteredFinishedJobs.length})</h3>
-        <div className="segmented-glass">
+        <SegmentedGlass>
           {(['all', 'completed', 'failed'] as const).map((mode) => (
             <button
               key={mode}
@@ -319,7 +322,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
               {mode === 'all' ? 'All' : mode === 'completed' ? 'Completed' : 'Failed / Cancelled'}
             </button>
           ))}
-        </div>
+        </SegmentedGlass>
       </div>
 
       {filteredFinishedJobs.length === 0 ? (

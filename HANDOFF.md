@@ -1,10 +1,113 @@
-# GFramekeep handoff
+# vHotpot handoff
 
 Updated 30 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
 
-### Local commit, 30 December 2026
+### vHotpot iOS icon and Xcode build fixes, 30 December 2026
+
+**Completed** — Replaced the leftover GFramekeep iOS icon with a vHotpot mark, and fixed companion project issues that can stop a clean Xcode build.
+- The home-screen icon is now a steaming glass hot pot with a play mark, charcoal background, and system-blue glow. The asset is an opaque 1024×1024 RGB PNG with no alpha.
+- `SWIFT_VERSION` is `5.0` in every Debug/Release config. The old `5.9` value is not a valid Swift language mode on current Xcode.
+- Added the shared `vHotpot` scheme so a fresh checkout can build without Xcode inventing one first.
+- Added `PrivacyInfo.xcprivacy` for UserDefaults and in-app file timestamps, plus `ITSAppUsesNonExemptEncryption = false`.
+- Added missing `UIKit` / `Combine` imports, and split the large companion AI Settings form into smaller view builders so the Swift type checker is less likely to time out.
+- Files: `companion/vHotpot/vHotpot/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png`, `companion/vHotpot/vHotpot.xcodeproj/project.pbxproj`, `companion/vHotpot/vHotpot.xcodeproj/xcshareddata/xcschemes/vHotpot.xcscheme`, `companion/vHotpot/vHotpot/Info.plist`, `companion/vHotpot/vHotpot/PrivacyInfo.xcprivacy`, `companion/vHotpot/vHotpot/Models/Models.swift`, `companion/vHotpot/vHotpot/App/AppLockManager.swift`, `companion/vHotpot/vHotpot/Networking/BonjourDiscovery.swift`, `companion/vHotpot/vHotpot/Networking/CompanionCacheStore.swift`, `companion/vHotpot/vHotpot/Views/CatalogueViews.swift`, `docs/BUILD.md`.
+
+**Current State** — Backend pytest: 346 passed, 1 skipped, packaging tests excluded. Frontend Vitest: 58 passed. `tsc && vite build` succeeded. This Windows machine cannot run `xcodebuild`; the companion still needs a Mac compile. No new `.swift` file was added.
+
+**Next Step** — On a Mac, open `companion/vHotpot/vHotpot.xcodeproj`, pick a Development Team, and build the shared vHotpot scheme for Simulator and a device. Confirm the new icon on the home screen. Package only if asked.
+
+**Watchouts** — Device and archive builds still need a Development Team; Simulator can build without one. Legacy `gframekeep` / `framekeep` pairing schemes and Bonjour types stay in place. Do not add a new `.swift` file. No live install, commit, or package.
+
+### Revoked companion cleanup and Folder Scan speed, 30 December 2026
+
+**Completed** — Revoked iPhone/iPad rows can now be cleared from the PC Companion Devices list, and Folder Scan is faster on repeat runs without dropping sidecar, tag, missing-file, or short-clip checks.
+- Revoke still cuts access immediately and keeps the row marked Revoked. The PC can then **Remove from list** on that row, or **Clear revoked devices** for every revoked row. Active devices still have to be revoked first. After a row is forgotten, the old receipt is unknown and pairing has to start again.
+- Incremental Folder Scan now loads sidecar and metadata-tag rows once, reuses an unchanged sidecar's stored kind when path, size, and mtime still match, and opens each new or changed image at most once per scan. New or edited sidecars are still classified, including sibling prefix rules. Confirmed-missing updates are written in one transaction after the same per-file missing/offline/permission checks.
+- Files: `backend/vhotpot/sessions.py`, `backend/vhotpot/api.py`, `backend/vhotpot/scanner.py`, `backend/vhotpot/thumbnails.py`, `frontend/src/components/CompanionView.tsx`, `frontend/src/test/ui.test.tsx`, `backend/tests/test_v118_revoked_clear_and_scan_speed.py`.
+
+**Current State** — Backend pytest: 346 passed, 1 skipped, packaging tests excluded. Frontend Vitest: 58 passed. `tsc && vite build` succeeded. Isolated Vite on 5173 plus a temporary worker on 18422 confirmed Remove from list, Clear revoked devices, and the Folders scan buttons. Live worker on 18421 was left running.
+
+**Next Step** — Restart the desktop app so Companion Devices and Folder Scan pick up these changes. Close Grok Build before renaming `F:\FramekeeperG` to `F:\vHotpot`. After that rename, update `.venv\pyvenv.cfg` `home` from `F:\FramekeeperG\.toolchains\...` to `F:\vHotpot\.toolchains\...`, or recreate the venv, then reopen the new folder. Package only if asked.
+
+**Watchouts** — Do not rename the workspace folder while Grok Build still has `F:\FramekeeperG` open. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. Forgetting a device is PC-only and only allowed after revoke. Incremental scan still hashes every video and still rediscovers sidecars; it only skips reopening an unchanged sidecar image. No live install, commit, or package.
+
+### Catalogue motion polish, 30 December 2026
+
+**Completed** — Studied the nine UI libraries from the requested list and applied only the pieces that fit the existing Apple Liquid Glass catalogue.
+- Added **Motion** for modal/player/drawer enter and exit, toast motion, pane fades, and sliding segmented-control pills. Added **NumberFlow** for live counts, job percents, and the pairing countdown. Copy actions now morph from Copy to Check in the existing button language. Switch thumbs use a slightly springier 220ms curve. Reduced-motion users get near-instant transitions.
+- Skipped Affect UI, React Bits, dnd-kit, Liquid Glass React, and the Animate UI / Magic UI packages. Those kits either target agent consoles or landing pages, need a reorder surface the app does not have, or would fight the current glass CSS. Bézier timing stays on the existing `cubic-bezier(0.22, 1, 0.36, 1)` curve through CSS and Motion.
+- Files: `frontend/package.json`, `frontend/package-lock.json`, `frontend/src/motion.ts`, `frontend/src/components/AnimatedNumber.tsx`, `CopyButton.tsx`, `ModalFrame.tsx`, `SegmentedGlass.tsx`, `ProgressFill.tsx`, `PaneStage.tsx`, `App.tsx`, `Modals.tsx`, `ActressesView.tsx`, `AISettingsView.tsx`, `CompanionView.tsx`, `FoldersView.tsx`, `JobStatusView.tsx`, `LibraryPipelineGuide.tsx`, `VideoDetailView.tsx`, `VideoPlayerModal.tsx`, `VideoQuickDrawer.tsx`, `frontend/src/styles/theme.css`, `frontend/src/test/motion-ui.test.tsx`, `THIRD_PARTY_NOTICES.md`.
+
+**Current State** — Backend pytest: 342 passed, 1 skipped, packaging tests excluded. Frontend Vitest: 57 passed. `tsc && vite build` succeeded. Isolated Vite on 5173 plus a temporary worker on 18422 confirmed Videos, Folders, Actresses, AI Settings, Companion pairing countdown, Job Status, dark theme, segmented controls, and the Super User setup modal. NumberFlow is skipped in jsdom because the custom element update hook is missing there. Live worker on 18421 was left running.
+
+**Next Step** — Restart the desktop app so the packaged UI picks up the motion work, then walk a real library: counts, filters, details, player, companion copy, and AI toggles. Package only if asked.
+
+**Watchouts** — Do not install Liquid Glass React or React Bits into this catalogue. Keep NumberFlow out of headings that tests match as a single string, such as `Local Model Packs (2)`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. No live install, commit, or package.
+
+### vHotpot internal IDs, 30 December 2026
+
+**Completed** — Renamed the remaining internal IDs to vHotpot so a later package can install, patch, and ship the companion as one product.
+- Python package is `backend/vhotpot`, launched with `python -m vhotpot.main`. Desktop crate and library are `vhotpot` / `vhotpot_lib`. Headers are `X-VHotpot-*`. Environment variables are `VHOTPOT_*`, with `FRAMEKEEP_*` still accepted.
+- Companion project is `companion/vHotpot/vHotpot.xcodeproj`. Display name, product, and bundle ID are vHotpot / `com.vhotpot.companion`. Pairing uses `vhotpot://` and Bonjour `_vhotpot._tcp`. Old URL schemes and Bonjour types still open or discover a PC.
+- Desktop identifier is `com.vhotpot.desktop`. Super User key-derivation labels and vault AAD stay unchanged so an existing encrypted library can still unlock. Encrypted files accept both `.vhenc`/`VHENC1` and `.fkenc`/`FKENC1`. Sheet comments accept `VHOTPOT_SHEET:` and `FRAMEKEEP_SHEET:`.
+- Installer, patch, and Xcode zip now target vHotpot paths. The installer still stops `GFramekeep.exe` / `framekeep.exe`, sends both IPC shutdown headers, migrates data folders, and moves the WebView2 cache to `com.vhotpot.desktop`. The patch accepts an old `backend/framekeep/__init__.py` install, writes `backend/vhotpot`, and retires the old package when the new desktop binary is in the patch. The Xcode zip is built from `companion/vHotpot`. Pairing, Face Scan, and Auto Grouping can be redone after install.
+- The new desktop shell will not reuse a running GFramekeep/Framekeep worker. It shuts that worker down with both `X-VHotpot-IPC-Token` and `X-Framekeep-IPC-Token`.
+
+**Completed** — Packaged vHotpot 1.0.9 after the display-name and internal-ID rename. Built release `vHotpot.exe`, then `scripts/package_release.py`. Previous GFramekeep 1.0.9 artifacts were backed up to `.toolchains/dist-gframekeep-1.0.9/`. Packaging now also removes leftover `GFramekeep-*` files from `dist/`.
+
+**Current State** — Backend pytest: 341 passed, 1 skipped, 2 packaging tests excluded. Frontend Vitest: 54 passed. `tsc && vite build` succeeded. Rust unit tests: 10 passed. Isolated staged `vHotpot.exe` launched and reported app vHotpot / 1.0.9. The real patch applied to a simulated GFramekeep 1.0.8 install, wrote `backend/vhotpot`, retired `backend/framekeep`, and returned `already_applied` on the second run. Live `GFramekeep.exe` was left running and was not installed over.
+
+Artifacts in `dist/`:
+- `vHotpot-1.0.9-x64-setup.exe` SHA-256 `04cee98e37db09ee34df736d2cf4caea8ddd8bc7485cace574f073bb3336160f`
+- `vHotpot-1.0.9-patch.zip` SHA-256 `80f6cf0eb940ae042f8e810375b6e90678eceb16aa62a9da116fc37fc2a1f326`
+- `vHotpotCompanion-1.0.9-Xcode.zip` SHA-256 `c5785ddb2dbbf13d1cf7e23b3027798785014e46747f4fd6b1a02eede3d6f485`
+- `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
+
+**Next Step** — Close the live GFramekeep app, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS.
+
+**Watchouts** — A new iOS bundle ID installs as a new app, so the old companion Keychain does not carry over. Super User HKDF labels and vault AAD stay `framekeep-superuser-*` so an existing encrypted library can still unlock. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install or commit. Missing linker debug symbols were nonfatal.
+
+### vHotpot rebrand, 30 December 2026
+
+**Completed** — Renamed the user-facing app from GFramekeep to **vHotpot**. Display name, window/tray titles, companion copy, installer, patch names, docs, and default Bonjour name now say vHotpot. Internal IDs stay in place: Python package `framekeep`, `FRAMEKEEP_*` env vars, `X-Framekeep-*` headers, bundle IDs `com.gframekeep.*`, Bonjour `_gframekeep._tcp`, URL scheme `gframekeep`, Swift theme `GFramekeepTheme`, and source folders `companion/GFramekeep` plus `backend/framekeep`.
+- Data dirs migrate on launch: `%LOCALAPPDATA%\GFramekeep` or `Framekeep` → `%LOCALAPPDATA%\vHotpot`; `~/.gframekeep` / `~/.framekeep` → `~/.vhotpot`. If a legacy folder is locked, the app keeps using it so the catalogue is not split.
+- Desktop binary is `vHotpot.exe`. The installer targets `%LOCALAPPDATA%\Programs\vHotpot`. The cumulative patch also writes `GFramekeep.exe` so existing shortcuts keep working until the next full install.
+- Companion display name and Xcode product are vHotpot. Pairing still uses `gframekeep://`.
+- Tests: added `test_legacy_gframekeep_data_dir_auto_migration_to_vhotpot`. Schema stays 17. Version pins stay 1.0.9.
+
+**Current State** — Backend pytest: 339 passed, 1 skipped, 2 packaging tests excluded. Frontend Vitest: 54 passed. `tsc && vite build` succeeded. Rust unit tests: 10 passed; debug bin is `vHotpot`. Isolated Vite on 5173 showed the vHotpot sidebar brand, window title, Actresses, AI Settings, and Companion Devices. Live `GFramekeep.exe` and worker on 18421 were left running.
+
+**Next Step** — Close the live GFramekeep app, then install or rebuild so the next launch can rename `%LOCALAPPDATA%\GFramekeep` to `%LOCALAPPDATA%\vHotpot` and `%LOCALAPPDATA%\Programs\GFramekeep` can be replaced by a vHotpot install. Rename `F:\FramekeeperG` to `F:\vHotpot` after Cursor releases the workspace folder. Package only if asked.
+
+**Watchouts** — Live data and install folders were not renamed because `GFramekeep.exe` is running. `F:\FramekeeperG` is locked by the open workspace. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. Always use vHotpot in UI copy. Do not add a `.swift` file. No live install, commit, or package.
+
+### Library pipeline onboarding and close-match review, 30 December 2026
+
+**Completed** — Clarified Folder Scan and Analyze, Face Scanning, and Auto Grouping for new and returning users, and added a way for the user to decide unclear lookalikes and teach grouping.
+- `frontend/src/components/LibraryPipelineGuide.tsx` explains what each job does, what it does not do, and when to re-run it. Folders now separates everyday incremental scan from Full Scan and Analyze. Actresses labels Face Scan vs regroup, and empty Videos/Actresses copy points to the next step.
+- `GET /api/library/pipeline` returns catalogue counts and the next useful step. Close-match review now shows extra crops, sample titles, readable reasons, and Same person / Different people / Not sure yet.
+- Actresses **Help Auto Grouping** lists naming, pins, reference faces, Not this person, and lookalike labels. `GET /api/grouping/calibration/pairs?include_named=true` can sample named groups for teaching without changing cards. Different review decisions now store `|vids=` so adapter training can recover the pair.
+- Tests: `backend/tests/test_v117_pipeline_onboarding_and_review.py`, `frontend/src/test/pipeline-onboarding.test.tsx`. README Get started and companion AI copy were updated. Schema stays 17. Version pins stay 1.0.9.
+
+**Current State** — Backend pytest: 339 passed, 1 skipped, packaging tests excluded. Frontend Vitest: 54 passed. `tsc && vite build` succeeded. Isolated worker on 18422 plus Vite on 5173 confirmed Folders, Actresses, review, Help Auto Grouping, and empty Videos copy. Live worker on 18421 was left running and still lacks the new pipeline endpoint until restart.
+
+**Next Step** — Restart the desktop worker so the live app picks up the new endpoints, then walk a real library: Folder Scan, Face Scan, Review close matches, Help Auto Grouping labels, retrain, Auto-group saved faces. Package only if asked.
+
+**Watchouts** — Uncommitted 1.0.9 packaging pins from the previous session remain in the tree. Calibration labels stay isolated from review exclusions so threshold sweeps do not leak. Do not add a `.swift` file. Always use GFramekeep in UI copy. No live install, commit, or package.
+
+### GFramekeep 1.0.9 packages, 30 December 2026
+
+**Completed** — Packaged the work at `8946877` with local version updates to 1.0.9, companion build 1009 and unchanged schema 17. Updated version pins, fixtures and build metadata under `backend/`, `frontend/`, `src-tauri/` and `companion/GFramekeep/`, plus `README.md`, `docs/BUILD.md`, `docs/INSTALL_AND_UPDATE.md`, `scripts/create_patch.py`, `scripts/package_installer.nsi`, `scripts/package_release.py` and this handoff. The patch now accepts 1.0.8. Previous packages were backed up and verified in `.toolchains/dist-1.0.8/`.
+
+**Current State** — Frontend build and 53 tests passed. Rust release build and 10 tests passed. Backend had 338 passes and one skip. All six model packs and the isolated runtime passed checks. Verified all three artifacts against `dist/RELEASE_CHECKSUMS.txt` and `dist/RELEASE_MANIFEST.json`, checked both ZIPs and 36 patch payload hashes, and tested upgrading a temporary 1.0.8 payload followed by a repeat application that returned `already_applied`.
+
+**Next Step** — Test the installer on a clean Windows machine and compile and sign the companion in Xcode on macOS before distribution.
+
+**Watchouts** — No live install, commit or push. Artifacts are in `dist/` outside Git. NSIS needed an unsandboxed retry with `--skip-stage` after Windows error 623. Missing linker debug symbols were nonfatal.
+
+### Commit and push, 30 December 2026
 
 **Completed** — Included the pending changes across `backend/framekeep`, `backend/tests`, `frontend/src`, `companion/GFramekeep`, `src-tauri/src`, the incremental grouping benchmark script, `docs/BENCHMARK_RESULTS.json`, and this handoff. These include the Videos redesign and face scanning and grouping fixes.
 
@@ -12,7 +115,7 @@ Updated 30 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 **Next Step** — Verify the native desktop and companion changes on their target platforms.
 
-**Watchouts** — This commit is local. The preceding push check predates it. No packages were built.
+**Watchouts** — Pushed `8946877` and verified the matching GitHub `main` hash. All 53 frontend tests passed again. Only this handoff was updated locally after the push. No packages were built.
 
 ### Git push check, 30 December 2026
 

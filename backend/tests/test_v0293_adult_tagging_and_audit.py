@@ -12,16 +12,16 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime, create_fastapi_app
-from framekeep.media import find_ffmpeg_binary
-from framekeep.models_registry import PACKS_BY_ID
-from framekeep.vision_ai import (
+from vhotpot.api import VHotpotRuntime, create_fastapi_app
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.models_registry import PACKS_BY_ID
+from vhotpot.vision_ai import (
     LlamaServerBackend,
     StandardOnnxClassifier,
     StashTagOnnxTagger,
     _parse_vlm_json,
 )
-from framekeep.vocabulary import (
+from vhotpot.vocabulary import (
     canonicalize_tag,
     is_allowed_visual_tag,
     visual_vocabulary_entries,
@@ -72,7 +72,7 @@ class _FakeAdultVitSession:
 
 
 def test_no_duplicate_fastapi_routes(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "routes_data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "routes_data")
     try:
         app = create_fastapi_app(rt)
         seen: set[tuple[str, str]] = set()
@@ -100,7 +100,7 @@ def test_stashtag_registry_and_strict_readiness(tmp_path: Path):
     assert PACKS_BY_ID["adult-content-vit"].tagger_category == "adult"
     assert PACKS_BY_ID["multi-model-vision"].tagger_category == "review"
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "st_ready")
+    rt = VHotpotRuntime(data_dir=tmp_path / "st_ready")
     try:
         client = TestClient(rt.app)
         upd = client.put("/api/ai/settings", json={"selected_tagger": "stashtag-adult-onnx", "combine_adult_with_clip": False})
@@ -110,7 +110,7 @@ def test_stashtag_registry_and_strict_readiness(tmp_path: Path):
         assert data["settings"]["combine_adult_with_clip"] is False
         assert data["active_readiness"]["ready"] is False
         # Re-open settings verifies persistence of combine_adult_with_clip
-        r2 = FramekeepRuntime(data_dir=tmp_path / "st_ready")
+        r2 = VHotpotRuntime(data_dir=tmp_path / "st_ready")
         try:
             s2 = TestClient(r2.app).get("/api/ai/settings").json()
             assert s2["settings"]["selected_tagger"] == "stashtag-adult-onnx"
@@ -241,7 +241,7 @@ def test_analyzer_combines_stashtag_and_clip_transparently(tmp_path: Path, monke
     vocab_path.write_text(json.dumps({"classes": ["Blow_Job", "Cowgirl"]}), encoding="utf-8")
     (st_dir / "stashtag_model.onnx").write_bytes(b"X" * 2048)
 
-    import framekeep.models_registry as mr
+    import vhotpot.models_registry as mr
     monkeypatch.setattr(
         mr.ModelRegistry,
         "inspect_pack",
@@ -298,11 +298,11 @@ def test_analyzer_combines_stashtag_and_clip_transparently(tmp_path: Path, monke
         def tag_frames(self, _frames):
             return [{"tag": "Lingerie", "confidence": 0.77, "source": "visual", "model_used": "clip-vit-b32"}]
 
-    import framekeep.vision_ai as vai
+    import vhotpot.vision_ai as vai
     monkeypatch.setattr(vai, "StashTagOnnxTagger", _MockStashTag)
     monkeypatch.setattr(vai, "ClipViTB32Tagger", _MockClip)
 
-    rt = FramekeepRuntime(data_dir=data_dir)
+    rt = VHotpotRuntime(data_dir=data_dir)
     try:
         client = TestClient(rt.app)
         src = tmp_path / "media"

@@ -1,16 +1,16 @@
 [package]
-name = "framekeep"
-version = "1.0.8"
-description = "GFramekeep Windows-first video catalogue desktop shell"
-authors = ["Framekeep"]
+name = "vhotpot"
+version = "1.0.9"
+description = "vHotpot Windows-first video catalogue desktop shell"
+authors = ["vHotpot"]
 edition = "2021"
 
 [lib]
-name = "framekeep_lib"
+name = "vhotpot_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "GFramekeep"
+name = "vHotpot"
 path = "src/main.rs"
 
 [features]

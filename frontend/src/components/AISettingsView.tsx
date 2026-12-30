@@ -6,6 +6,9 @@ import {
 import { apiRequest, assetUrl, formatBytes, pickFolderNative } from '../api/client';
 import { invalidateProfileCache } from '../api/cache';
 import type { DownloadStatus, FaceEnsembleStack, ModelPack, ProfileId, SourceFolder } from '../types';
+import { AnimatedNumber } from './AnimatedNumber';
+import { ProgressFill } from './ProgressFill';
+import { SegmentedGlass } from './SegmentedGlass';
 
 interface AISettingsViewProps {
   profile: ProfileId;
@@ -498,9 +501,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     if (activeDl && dl) {
       return (
         <div className="ai-inline-progress" data-testid={`${testId}-progress`}>
-          <span>{state} · {dl.percent.toFixed(0)}%</span>
+          <span>{state} · <AnimatedNumber value={Math.round(dl.percent)} suffix="%" /></span>
           <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${Math.min(100, dl.percent)}%` }} />
+            <ProgressFill value={Math.min(100, dl.percent)} />
           </div>
           <button type="button" className="btn-quiet" onClick={() => setSettingsTab('models')}>
             Open Models &amp; Storage
@@ -655,16 +658,16 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           <div className="panel ai-how-it-works-body" data-testid="ai-feature-pipeline-overview">
             <h3>How each feature uses these settings</h3>
             <div className="ai-how-it-works-copy">
-              <div><strong>Folder Scanning</strong> does not run AI models. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full rescan then re-analyzes tags with the active tagger.</div>
-              <div><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. If no video needed a new scan, grouping is left to Auto-Group.</div>
-              <div><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 borderline pairs and only adds a merge on a confident match.</div>
+              <div><strong>Folder Scan and Analyze</strong> does not detect faces. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full Scan and Analyze revisits every video, then re-analyzes tags with the active tagger. Analyze can also run alone on this tab.</div>
+              <div><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. When at least one video is scanned, Face Scan finishes with Auto Grouping. If no video needed a new scan, grouping is left to Auto-Group.</div>
+              <div><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 close pairs and only adds a merge on a confident match. Unclear lookalikes go to Review close matches. Re-run Auto Grouping after names, pins, reference faces, or review decisions. Use Help Auto Grouping on Actresses to label lookalike pairs.</div>
               <div><strong>Auto Tagging</strong> uses the active tagger on the Auto-Tagging tab. CLIP ViT-B/32 is the default for general scenes. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT when StashTag is not installed. The 3-step vision pack is optional review tagging, not the bulk default.</div>
             </div>
           </div>
         )}
       </div>
 
-      <div className="segmented-glass ai-settings-tabs" role="tablist" aria-label="AI Settings sections" data-testid="ai-settings-subtabs">
+      <SegmentedGlass className="ai-settings-tabs" role="tablist" aria-label="AI Settings sections" data-testid="ai-settings-subtabs">
         {([
           ['tagging', 'Auto-Tagging', 'ai-settings-tab-tagging'],
           ['faces', 'Face & Grouping', 'ai-settings-tab-faces'],
@@ -682,7 +685,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
             {label}
           </button>
         ))}
-      </div>
+      </SegmentedGlass>
 
       {settingsTab === 'tagging' && (
         <div data-testid="ai-settings-panel-tagging">
@@ -1064,7 +1067,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
               </div>
               <div className="ai-review-block" data-testid="ai-calibration-panel">
                 <div className="ai-field-label">Threshold calibration</div>
-                <p className="ai-muted">Label face pairs as Same, Different, or Skip. GFramekeep then sweeps thresholds on a copy of the catalogue and prefers zero false merges.</p>
+                <p className="ai-muted">Label face pairs as Same, Different, or Skip without changing actress cards. vHotpot then sweeps thresholds on a copy of the catalogue and prefers zero false merges. The same teaching controls also live under Actresses → Help Auto Grouping.</p>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
@@ -1302,9 +1305,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   <div className="ai-inline-warn" data-testid="ai-vision-pack-warning">
                     <div>
                       {!visionRuntimeAvailable && multiModelPack && !multiModelPack.ready
-                        ? 'llama-server runtime is missing, and Multi-model weights are not installed yet. Download the pack now; Vision Review still needs the GFramekeep runtime.'
+                        ? 'llama-server runtime is missing, and Multi-model weights are not installed yet. Download the pack now; Vision Review still needs the vHotpot runtime.'
                         : !visionRuntimeAvailable
-                          ? 'llama-server runtime missing — install or reinstall GFramekeep to enable Multi-model Vision Review.'
+                          ? 'llama-server runtime missing — install or reinstall vHotpot to enable Multi-model Vision Review.'
                           : 'Multi-model weights are not installed yet. Download the pack to activate Vision Review.'}
                     </div>
                     {multiModelPack && !multiModelPack.ready && renderInlinePackAction(multiModelPack, 'ai-download-vision-pack-btn')}
@@ -1434,7 +1437,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
               {isCustomFolder && (
                 <button
                   onClick={() => saveSettings({ reset_model_folder: true }, 'Reset to default model folder.')}
-                  title="Reset to default GFramekeep models folder"
+                  title="Reset to default vHotpot models folder"
                 >
                   <RotateCcw size={13} /> Reset default
                 </button>
@@ -1482,7 +1485,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
           <div className="ai-packs-head">
             <h2>Local Model Packs ({visiblePacks.length})</h2>
-            <div className="segmented-glass" role="tablist" aria-label="Filter model packs">
+            <SegmentedGlass role="tablist" aria-label="Filter model packs">
               {([
                 ['all', 'All'],
                 ['tagging', 'Tagging'],
@@ -1498,7 +1501,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   {label}
                 </button>
               ))}
-            </div>
+            </SegmentedGlass>
           </div>
 
           <div className="ai-pack-list">
@@ -1603,11 +1606,11 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                           {eta ? ` · ${eta}` : ''}
                         </span>
                         <span>
-                          {formatBytes(dl.bytes_received)} / {formatBytes(dl.bytes_total)} ({dl.percent.toFixed(1)}%)
+                          {formatBytes(dl.bytes_received)} / {formatBytes(dl.bytes_total)} (<AnimatedNumber value={Number(dl.percent.toFixed(1))} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} suffix="%" />)
                         </span>
                       </div>
                       <div className="progress-track">
-                        <div className="progress-fill" style={{ width: `${Math.min(100, dl.percent)}%` }} />
+                        <ProgressFill value={Math.min(100, dl.percent)} />
                       </div>
                       {dl.error && <div className="ai-danger-text">{dl.error}</div>}
                     </div>

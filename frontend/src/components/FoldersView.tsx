@@ -3,6 +3,8 @@ import { FolderPlus, HardDrive, RefreshCw, RotateCcw, Trash2, WifiOff } from 'lu
 import { apiRequest, pickFolderNative } from '../api/client';
 import type { ProfileId, SourceFolder } from '../types';
 import type { DeleteTarget } from './Modals';
+import { LibraryPipelineGuide } from './LibraryPipelineGuide';
+import { AnimatedNumber } from './AnimatedNumber';
 
 interface FoldersViewProps {
   profile: ProfileId;
@@ -73,7 +75,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
         method: 'POST',
         body: JSON.stringify({ source_id: sourceId ?? null, blocking: false }),
       });
-      setNotice(mode === 'incremental' ? 'Started: Scan for new or changed videos.' : 'Started: Rescan and re-analyze all videos.');
+      setNotice(mode === 'incremental' ? 'Started: Scan for new or changed videos.' : 'Started: Full Scan and Analyze.');
     } catch (err: any) {
       setError(err?.message || 'Could not start scan');
     } finally {
@@ -138,14 +140,26 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
           <h1>Folders & Scanning</h1>
           <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
             Videos under 120 seconds are excluded from ingestion and counts; 120 seconds qualifies.
+            Folder Scan does not detect faces. After videos appear, run Face Scan on Actresses.
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      </div>
+
+      <LibraryPipelineGuide profile={profile} epoch={epoch} />
+
+      <div className="folder-scan-cards">
+        <div className="panel folder-scan-card">
+          <h3>Everyday update</h3>
+          <p>Use this after adding, renaming, or replacing files. It ingests new or changed videos only. It does not retag old files, detect faces, or regroup actresses.</p>
           <button className="btn-primary" disabled={busy} onClick={() => handleScan('incremental')}>
             <RefreshCw size={14} /> Scan for new or changed videos
           </button>
+        </div>
+        <div className="panel folder-scan-card">
+          <h3>Full Scan and Analyze</h3>
+          <p>Use this to rebuild every video, refresh unlocked previews, recheck duplicates, and re-run visual tagging. It still does not run Face Scan. After this, scan faces if actress groups need updating.</p>
           <button disabled={busy} onClick={() => handleScan('full')}>
-            <RotateCcw size={14} /> Rescan and re-analyze all videos
+            <RotateCcw size={14} /> Full Scan and Analyze
           </button>
         </div>
       </div>
@@ -171,7 +185,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {sources.length === 0 && (
           <div className="panel" style={{ color: 'var(--text-muted)' }}>
-            No source folders added yet. Add a local folder above, then run <strong>Scan for new or changed videos</strong>.
+            No source folders added yet. Add a local folder above, then run <strong>Scan for new or changed videos</strong>. After videos appear, open Actresses and run Face Scan.
           </div>
         )}
         {sources.map((s) => (
@@ -183,7 +197,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
                 <span className={`badge ${s.status === 'offline' ? 'badge-warn' : 'badge-green'}`}>
                   {s.status === 'offline' ? 'Offline' : 'Online'}
                 </span>
-                <span className="badge">{s.video_count} videos</span>
+                <span className="badge"><AnimatedNumber value={s.video_count} /> videos</span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{s.path}</div>
               {s.last_error && <div style={{ fontSize: 12, color: 'var(--warn-700)', marginTop: 2 }}>{s.last_error}</div>}
@@ -199,7 +213,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
                 </>
               )}
               <button disabled={busy} onClick={() => handleScan('incremental', s.id)}>Scan new/changed</button>
-              <button disabled={busy} onClick={() => handleScan('full', s.id)}>Rescan all</button>
+              <button disabled={busy} onClick={() => handleScan('full', s.id)} title="Rebuild this folder and re-analyze tags. Does not run Face Scan.">Full Scan and Analyze</button>
               <button
                 disabled={busy}
                 data-testid={`refresh-folder-thumbnails-${s.id}`}

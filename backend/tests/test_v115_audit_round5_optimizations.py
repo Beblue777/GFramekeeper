@@ -11,15 +11,15 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.duplicates import index_duplicates
-from framekeep.grouping import scan_video_faces
-from framekeep.jobs import JobManager
-from framekeep.sheets import generate_screenshot_sheet
-from framekeep.streaming import HLSStreamCache
-from framekeep.thumbnails import DetectedFace
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.duplicates import index_duplicates
+from vhotpot.grouping import scan_video_faces
+from vhotpot.jobs import JobManager
+from vhotpot.sheets import generate_screenshot_sheet
+from vhotpot.streaming import HLSStreamCache
+from vhotpot.thumbnails import DetectedFace
 
 
 def _unit(seed: int, dim: int) -> np.ndarray:
@@ -88,8 +88,8 @@ def test_streaming_sheet_generation_handles_leading_missing_frames(tmp_path: Pat
             return None
         return np.full((640, 360, 3), 120, dtype=np.uint8)
 
-    monkeypatch.setattr("framekeep.sheets.cv2.VideoCapture", _FakeCap)
-    monkeypatch.setattr("framekeep.sheets._extract_frame_ffmpeg", _fake_extract)
+    monkeypatch.setattr("vhotpot.sheets.cv2.VideoCapture", _FakeCap)
+    monkeypatch.setattr("vhotpot.sheets._extract_frame_ffmpeg", _fake_extract)
 
     try:
         res = generate_screenshot_sheet(
@@ -229,7 +229,7 @@ def test_scan_video_faces_uses_single_batched_ensemble_call(tmp_path: Path, monk
 
 
 def test_api_sheet_etag_sync_reset_bulk_dedup_and_sources_missing(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "rt_data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "rt_data")
     try:
         db = rt.db_for("default")
         sheet_dir = rt.config_store.profile_media_dir("default", "sheets")
@@ -300,8 +300,8 @@ def test_duplicates_does_not_persist_stale_hash_on_read_error(tmp_path: Path, mo
             quick_hash="new_qh2",
         )
 
-    monkeypatch.setattr("framekeep.duplicates.compute_full_sha256", lambda _p: (_ for _ in ()).throw(OSError("disk error")))
-    monkeypatch.setattr("framekeep.duplicates.compute_video_perceptual_sig", lambda _p, _d: [])
+    monkeypatch.setattr("vhotpot.duplicates.compute_full_sha256", lambda _p: (_ for _ in ()).throw(OSError("disk error")))
+    monkeypatch.setattr("vhotpot.duplicates.compute_video_perceptual_sig", lambda _p, _d: [])
 
     try:
         index_duplicates(db)
@@ -409,10 +409,10 @@ def test_batched_burst_tracklet_propagates_post_cut_id(tmp_path: Path, monkeypat
         def release(self):
             pass
 
-    monkeypatch.setattr("framekeep.grouping.cv2.VideoCapture", _BurstCap)
-    monkeypatch.setattr("framekeep.grouping.extract_frame_hwaccel", lambda *_a, **_kw: (None, "none"))
-    monkeypatch.setattr("framekeep.grouping._extract_frame_ffmpeg", lambda *_a, **_kw: None)
-    monkeypatch.setattr("framekeep.grouping.frame_is_dark_or_blurry", lambda _f: False)
+    monkeypatch.setattr("vhotpot.grouping.cv2.VideoCapture", _BurstCap)
+    monkeypatch.setattr("vhotpot.grouping.extract_frame_hwaccel", lambda *_a, **_kw: (None, "none"))
+    monkeypatch.setattr("vhotpot.grouping._extract_frame_ffmpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr("vhotpot.grouping.frame_is_dark_or_blurry", lambda _f: False)
 
     try:
         scan_video_faces(
@@ -441,8 +441,8 @@ def test_batched_burst_tracklet_propagates_post_cut_id(tmp_path: Path, monkeypat
 
 def test_scanner_incremental_detects_sidecar_mtime_and_stale_metadata_tag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Round-2 regression: same-size sidecar mtime change & removed metadata tag must trigger sync."""
-    from framekeep.scanner import scan_sources
-    from framekeep.thumbnails import FaceEngine
+    from vhotpot.scanner import scan_sources
+    from vhotpot.thumbnails import FaceEngine
 
     src_dir = tmp_path / "src"
     sub_dir = src_dir / "POV"
@@ -461,7 +461,7 @@ def test_scanner_incremental_detects_sidecar_mtime_and_stale_metadata_tag(tmp_pa
         status="ok", error=None, duration=180.0, width=1280, height=720,
         fps=30.0, bitrate=1000000, video_codec="h264", audio_codec="aac",
     )
-    monkeypatch.setattr("framekeep.scanner.probe_video", lambda _p: fake_probe)
+    monkeypatch.setattr("vhotpot.scanner.probe_video", lambda _p: fake_probe)
 
     try:
         fe = FaceEngine(cfg)
@@ -496,7 +496,7 @@ def test_scanner_incremental_detects_sidecar_mtime_and_stale_metadata_tag(tmp_pa
 def test_model_registry_accepts_non_bundled_upstream_override_and_atomic_update(tmp_path: Path) -> None:
     """Round-2 regression: non-bundled packs with upstream_override=True must pass inspect_pack()."""
     import hashlib
-    from framekeep.models_registry import PACKS_BY_ID, ModelRegistry
+    from vhotpot.models_registry import PACKS_BY_ID, ModelRegistry
 
     cfg = ConfigStore(tmp_path / "cfg_reg")
     model_dir = cfg.model_dir()

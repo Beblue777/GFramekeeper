@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { Grid, Maximize2, Play, X } from 'lucide-react';
+import { EASE_OUT, MOTION } from '../motion';
 import { apiRequest, assetUrl, formatDuration } from '../api/client';
 import { RATING_OPTIONS, type ProfileId, type RatingValue, type VideoDetail } from '../types';
 
-export const VideoQuickDrawer: React.FC<{
+export const VideoQuickDrawer = React.forwardRef<HTMLDivElement, {
   videoId: number;
   profile: ProfileId;
   onClose: () => void;
@@ -11,7 +13,8 @@ export const VideoQuickDrawer: React.FC<{
   onPlay: (video?: VideoDetail) => void;
   onOpenSheet?: (video: VideoDetail) => void;
   onMutated: () => void;
-}> = ({ videoId, profile, onClose, onExpand, onPlay, onOpenSheet, onMutated }) => {
+}>(({ videoId, profile, onClose, onExpand, onPlay, onOpenSheet, onMutated }, ref) => {
+  const reduceMotion = useReducedMotion();
   const [video, setVideo] = useState<VideoDetail | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -50,9 +53,26 @@ export const VideoQuickDrawer: React.FC<{
   };
 
   return (
-    <>
-      <div className="drawer-backdrop" onClick={onClose} aria-hidden="true" />
-      <aside className="video-quick-drawer" data-testid="video-quick-drawer" role="dialog" aria-label="Quick view">
+    <div ref={ref}>
+      <motion.div
+        className="drawer-backdrop"
+        onClick={onClose}
+        aria-hidden="true"
+        initial={reduceMotion ? false : { opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={reduceMotion ? undefined : { opacity: 0 }}
+        transition={{ duration: reduceMotion ? 0 : 0.18, ease: EASE_OUT }}
+      />
+      <motion.aside
+        className="video-quick-drawer"
+        data-testid="video-quick-drawer"
+        role="dialog"
+        aria-label="Quick view"
+        initial={reduceMotion ? false : { opacity: 0, x: 18 }}
+        animate={{ opacity: 1, x: 0 }}
+        exit={reduceMotion ? undefined : { opacity: 0, x: 14 }}
+        transition={{ duration: reduceMotion ? 0 : MOTION.modal, ease: EASE_OUT }}
+      >
         <div className="video-quick-drawer-head">
           <strong>{video?.title || 'Quick view'}</strong>
           <div style={{ display: 'flex', gap: 6 }}>
@@ -107,7 +127,7 @@ export const VideoQuickDrawer: React.FC<{
             )}
           </>
         )}
-      </aside>
-    </>
+      </motion.aside>
+    </div>
   );
-};
+});

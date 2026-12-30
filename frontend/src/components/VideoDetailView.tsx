@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Download, Eye, EyeOff, FolderOpen, Grid,
+  ArrowLeft, Check, ChevronLeft, ChevronRight, Download, Eye, EyeOff, FolderOpen, Grid,
   Lock, Pencil, Play, Plus, RefreshCw, RotateCcw, Sparkles, Trash2, Unlock, UserCheck, X,
 } from 'lucide-react';
 import {
@@ -11,6 +11,8 @@ import { RATING_OPTIONS, type ActressItem, type ProfileId, type RatingValue, typ
 import type { DeleteTarget } from './Modals';
 import { VideoPlayerModal } from './VideoPlayerModal';
 import { WatchProgressBar } from './WatchProgressBar';
+import { AnimatePresence } from 'motion/react';
+import { CopyButton } from './CopyButton';
 
 type NoticeState = { kind: 'info' | 'success' | 'error'; text: string } | null;
 
@@ -445,15 +447,6 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     }
   };
 
-  const handleCopyPath = async () => {
-    try {
-      await navigator.clipboard.writeText(video.path);
-      setNotice({ kind: 'success', text: 'File path copied to clipboard.' });
-    } catch {
-      setNotice({ kind: 'error', text: 'Could not copy path to clipboard.' });
-    }
-  };
-
   const handlePlayLocal = () => {
     setPlayerOpen(true);
   };
@@ -602,9 +595,15 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
             <span className="detail-path-sub">Path: {video.path}</span>
           </div>
           <div className="detail-file-meta">
-            <button type="button" className="btn-quiet" onClick={() => void handleCopyPath()} title="Copy file path">
-              <Copy size={13} /> Copy path
-            </button>
+            <CopyButton
+              value={video.path}
+              idleLabel="Copy path"
+              copiedLabel="Copied"
+              className="btn-quiet"
+              title="Copy file path"
+              onCopied={() => setNotice({ kind: 'success', text: 'File path copied to clipboard.' })}
+              onError={() => setNotice({ kind: 'error', text: 'Could not copy path to clipboard.' })}
+            />
             <span className="badge">{formatDuration(video.duration)}</span>
             <span className="badge">{video.width && video.height ? `${video.width}×${video.height}` : video.res_bucket.toUpperCase()}</span>
             <span className="badge">{video.ext.toUpperCase()}</span>
@@ -986,16 +985,19 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
           </div>
         </div>
       </div>
-      {playerOpen && (
-        <VideoPlayerModal
-          video={video}
-          onClose={() => {
-            setPlayerOpen(false);
-            void load();
-            notifyMutated();
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {playerOpen && (
+          <VideoPlayerModal
+            key="detail-player"
+            video={video}
+            onClose={() => {
+              setPlayerOpen(false);
+              void load();
+              notifyMutated();
+            }}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 };

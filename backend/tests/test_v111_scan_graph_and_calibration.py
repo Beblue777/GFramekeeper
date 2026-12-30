@@ -10,20 +10,20 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep import SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.face_quality import face_quality_score, observation_is_exemplar_quality
-from framekeep.face_sampling import plan_costar_sample_times, plan_scene_sample_times
-from framekeep.graph_cluster import cluster_groups_global_graph
-from framekeep.grouping import (
+from vhotpot import SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.face_quality import face_quality_score, observation_is_exemplar_quality
+from vhotpot.face_sampling import plan_costar_sample_times, plan_scene_sample_times
+from vhotpot.graph_cluster import cluster_groups_global_graph
+from vhotpot.grouping import (
     GroupProfile,
     _emb_to_bytes,
     _primary_backbone_sim,
     auto_group_saved_faces,
 )
-from framekeep.grouping_calibration import (
+from vhotpot.grouping_calibration import (
     apply_recommended_thresholds,
     revert_thresholds,
     run_threshold_sweep,
@@ -250,7 +250,7 @@ def test_auto_group_global_graph_writes_provenance(tmp_path: Path) -> None:
 
 def test_embedding_backfill_fills_missing_512d_from_saved_crops(tmp_path: Path) -> None:
     import cv2
-    from framekeep.grouping import _backfill_ensemble_embeddings
+    from vhotpot.grouping import _backfill_ensemble_embeddings
 
     cfg = ConfigStore(tmp_path / "data")
     db = ProfileDatabase("default", tmp_path / "data" / "default.db", encrypted=False)
@@ -341,7 +341,7 @@ def test_calibration_labels_sweep_apply_revert(tmp_path: Path) -> None:
 
 
 def test_calibration_api_and_settings(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     client = TestClient(rt.app)
     try:
         settings = client.get("/api/ai/settings").json()["settings"]

@@ -4,11 +4,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from framekeep import grouping
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.graph_cluster import cluster_groups_global_graph
-from framekeep.incremental_grouping import incremental_group_saved_faces
+from vhotpot import grouping
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.graph_cluster import cluster_groups_global_graph
+from vhotpot.incremental_grouping import incremental_group_saved_faces
 from test_v0301_grouping_audit_fixes import (
     _seed_actress, _seed_obs, _seed_source, _seed_video, _unit, _with_cos,
 )
@@ -171,8 +171,8 @@ def test_graph_excluded_neighbors_do_not_hide_next_valid_match():
 
 @pytest.mark.parametrize("width", [2, 3, 7])
 def test_graph_padded_tile_matches_individual_comparisons(width):
-    from framekeep.graph_cluster import _tile_proto_sims
-    from framekeep.prototypes import consensus_prototype_similarity
+    from vhotpot.graph_cluster import _tile_proto_sims
+    from vhotpot.prototypes import consensus_prototype_similarity
 
     # Two slots per identity. Vary the number of identities independently,
     # including the silent broadcasting case where width equals slot count.

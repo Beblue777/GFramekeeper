@@ -9,10 +9,10 @@ from pathlib import Path
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep import SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import (
+from vhotpot import SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import (
     GroupProfile,
     _borderline_hold_reason,
     _emb_to_bytes,
@@ -36,7 +36,7 @@ def _unit(rng: np.random.Generator, dim: int = 128) -> np.ndarray:
     return v / float(np.linalg.norm(v))
 
 
-def _seed_library(rt: FramekeepRuntime, tmp_path: Path) -> dict[str, int]:
+def _seed_library(rt: VHotpotRuntime, tmp_path: Path) -> dict[str, int]:
     db = rt.db_for("default")
     now = time.time()
     rng = np.random.default_rng(7)
@@ -142,7 +142,7 @@ def test_pinned_anchor_dominates_centroid() -> None:
 
 
 def test_review_queue_pin_and_bulk_actions(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         ids = _seed_library(rt, tmp_path)
         client = TestClient(rt.app)
@@ -227,7 +227,7 @@ def test_review_queue_pin_and_bulk_actions(tmp_path: Path) -> None:
 
 
 def test_same_person_resolve_merges_groups(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         ids = _seed_library(rt, tmp_path)
         db = rt.db_for("default")
@@ -267,7 +267,7 @@ def test_golden_eval_uses_disposable_copy(tmp_path: Path) -> None:
     assert metrics["false_merges"] == 1
     assert metrics["missed_pairs"] == 0
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         _seed_library(rt, tmp_path)
         src = rt.db_for("default").db_path
@@ -314,7 +314,7 @@ def test_schema_12_migrates_to_13(tmp_path: Path) -> None:
 
 
 def test_manual_merge_remaps_other_pending_suggestions(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         ids = _seed_library(rt, tmp_path)
         db = rt.db_for("default")
@@ -340,7 +340,7 @@ def test_manual_merge_remaps_other_pending_suggestions(tmp_path: Path) -> None:
 
 
 def test_orphan_pending_suggestions_are_pruned(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         ids = _seed_library(rt, tmp_path)
         db = rt.db_for("default")
@@ -380,7 +380,7 @@ def test_orphan_pending_suggestions_are_pruned(tmp_path: Path) -> None:
 
 
 def test_repin_at_cap_is_idempotent(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         ids = _seed_library(rt, tmp_path)
         client = TestClient(rt.app)

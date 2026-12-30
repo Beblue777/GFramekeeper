@@ -98,7 +98,7 @@ fn find_python_worker_command(port: u16) -> Option<(PathBuf, Vec<String>, PathBu
     if bundled_py.is_file() && bundled_backend.is_dir() {
         return Some((
             bundled_py,
-            vec!["-m".into(), "framekeep.main".into(), "--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string()],
+            vec!["-m".into(), "vhotpot.main".into(), "--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string()],
             bundled_backend,
         ));
     }
@@ -111,7 +111,7 @@ fn find_python_worker_command(port: u16) -> Option<(PathBuf, Vec<String>, PathBu
         if venv_py.is_file() && dev_backend.is_dir() {
             return Some((
                 venv_py,
-                vec!["-m".into(), "framekeep.main".into(), "--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string()],
+                vec!["-m".into(), "vhotpot.main".into(), "--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string()],
                 dev_backend,
             ));
         }
@@ -122,14 +122,42 @@ fn find_python_worker_command(port: u16) -> Option<(PathBuf, Vec<String>, PathBu
     None
 }
 
+fn migrate_legacy_dir(legacy: &Path, target: &Path) -> bool {
+    if !legacy.is_dir() || target.exists() {
+        return false;
+    }
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::rename(legacy, target).is_ok()
+}
+
+fn resolve_data_dir(base: PathBuf, target_name: &str, legacy_names: &[&str]) -> PathBuf {
+    let target = base.join(target_name);
+    if target.exists() {
+        return target;
+    }
+    for name in legacy_names {
+        let legacy = base.join(name);
+        if !legacy.is_dir() {
+            continue;
+        }
+        if migrate_legacy_dir(&legacy, &target) {
+            return target;
+        }
+        return legacy;
+    }
+    target
+}
+
 fn data_dir_path() -> Option<PathBuf> {
-    let dir = if let Some(override_dir) = std::env::var_os("FRAMEKEEP_DATA_DIR") {
+    let dir = if let Some(override_dir) = std::env::var_os("VHOTPOT_DATA_DIR").or_else(|| std::env::var_os("FRAMEKEEP_DATA_DIR")) {
         PathBuf::from(override_dir)
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        resolve_data_dir(PathBuf::from(local), "vHotpot", &["GFramekeep", "Framekeep"])
     } else {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".gframekeep")))?;
-        base.join("GFramekeep")
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+        resolve_data_dir(PathBuf::from(home), ".vhotpot", &[".gframekeep", ".framekeep"])
     };
     let _ = fs::create_dir_all(&dir);
     Some(dir)
@@ -185,7 +213,7 @@ fn verify_ipc_secret(port: u16, ipc_secret: &str) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let auth_hdr = if !ipc_secret.is_empty() {
-        format!("X-Framekeep-IPC-Token: {ipc_secret}\r\n")
+        format!("X-VHotpot-IPC-Token: {ipc_secret}\r\nX-Framekeep-IPC-Token: {ipc_secret}\r\n")
     } else {
         String::new()
     };
@@ -204,7 +232,7 @@ fn verify_ipc_secret(port: u16, ipc_secret: &str) -> bool {
     parsed.get("pc_session").is_some()
 }
 
-fn probe_existing_framekeep_version(port: u16) -> Option<String> {
+fn probe_existing_vhotpot_worker(port: u16) -> Option<(String, String)> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
@@ -217,15 +245,18 @@ fn probe_existing_framekeep_version(port: u16) -> Option<String> {
     let _ = stream.read_to_string(&mut raw);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     let parsed: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    let is_gfk = parsed.get("app").and_then(|v| v.as_str()) == Some("GFramekeep")
+    let app_name = parsed.get("app").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let is_gfk = matches!(app_name.as_str(), "vHotpot" | "GFramekeep" | "Framekeep")
         || parsed.get("pc_session").is_some();
     if !is_gfk {
         return None;
     }
-    parsed
+    let version = parsed
         .get("version")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .unwrap_or("")
+        .to_string();
+    Some((app_name, version))
 }
 
 fn send_shutdown_request(port: u16, ipc_secret: &str) {
@@ -234,7 +265,7 @@ fn send_shutdown_request(port: u16, ipc_secret: &str) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let auth_hdr = if !ipc_secret.is_empty() {
-            format!("X-Framekeep-IPC-Token: {ipc_secret}\r\n")
+            format!("X-VHotpot-IPC-Token: {ipc_secret}\r\nX-Framekeep-IPC-Token: {ipc_secret}\r\n")
         } else {
             String::new()
         };
@@ -255,11 +286,13 @@ fn resolve_ipc_port_for(preferred: u16) -> (u16, bool, String) {
         .map(|(_, s)| s)
         .unwrap_or_default();
 
-    if std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() == Some("1") {
+    if std::env::var("VHOTPOT_EXTERNAL_WORKER").ok().as_deref() == Some("1")
+        || std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() == Some("1")
+    {
         return (preferred, true, saved_secret);
     }
-    if let Some(ver) = probe_existing_framekeep_version(preferred) {
-        if ver == env!("CARGO_PKG_VERSION") {
+    if let Some((app_name, ver)) = probe_existing_vhotpot_worker(preferred) {
+        if app_name == "vHotpot" && ver == env!("CARGO_PKG_VERSION") {
             if verify_ipc_secret(preferred, &saved_secret) {
                 return (preferred, true, saved_secret);
             }
@@ -292,8 +325,9 @@ fn resolve_ipc_port_for(preferred: u16) -> (u16, bool, String) {
 }
 
 fn resolve_ipc_port() -> (u16, bool, String) {
-    let preferred = std::env::var("FRAMEKEEP_IPC_PORT")
+    let preferred = std::env::var("VHOTPOT_IPC_PORT")
         .ok()
+        .or_else(|| std::env::var("FRAMEKEEP_IPC_PORT").ok())
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(18421);
@@ -319,7 +353,10 @@ fn spawn_python_worker(
     job_object: Option<&ChildJobObject>,
     append_log: bool,
 ) -> Option<Child> {
-    if reuse_existing || std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() == Some("1") {
+    if reuse_existing
+        || std::env::var("VHOTPOT_EXTERNAL_WORKER").ok().as_deref() == Some("1")
+        || std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() == Some("1")
+    {
         return None;
     }
 
@@ -332,15 +369,15 @@ fn spawn_python_worker(
         .env("PYTHONPATH", &backend_dir)
         .env("PYTHONUTF8", "1");
     if !ipc_secret.is_empty() {
-        cmd.env("FRAMEKEEP_IPC_SECRET", ipc_secret);
+        cmd.env("VHOTPOT_IPC_SECRET", ipc_secret);
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            cmd.env("FRAMEKEEP_APP_DIR", dir);
+            cmd.env("VHOTPOT_APP_DIR", dir);
             let bundled_models = dir.join("models_bundled");
             if bundled_models.is_dir() {
-                cmd.env("FRAMEKEEP_BUNDLED_MODELS_DIR", bundled_models);
+                cmd.env("VHOTPOT_BUNDLED_MODELS_DIR", bundled_models);
             }
         }
     }
@@ -454,9 +491,9 @@ async fn open_sheet_viewer_window(
     let safe_profile = if profile == "superuser" { "superuser" } else { "default" };
     let label = format!("sheet-{safe_profile}-{video_id}");
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.set_title(&format!("GFramekeep Sheet — {title}"));
+        let _ = existing.set_title(&format!("vHotpot Sheet — {title}"));
         let reload_js = format!(
-            "window.dispatchEvent(new CustomEvent('fk-sheet-reload', {{ detail: {{ epoch: {epoch}, profile: '{safe_profile}' }} }}));"
+            "window.dispatchEvent(new CustomEvent('vh-sheet-reload', {{ detail: {{ epoch: {epoch}, profile: '{safe_profile}' }} }}));"
         );
         let _ = existing.eval(&reload_js);
         let _ = existing.unminimize();
@@ -472,12 +509,12 @@ async fn open_sheet_viewer_window(
         "index.html?sheetVideoId={video_id}&title={encoded_title}&profile={encoded_profile}&epoch={epoch}"
     );
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title(format!("GFramekeep Sheet — {title}"))
+        .title(format!("vHotpot Sheet — {title}"))
         .inner_size(960.0, 740.0)
         .min_inner_size(480.0, 360.0)
         .resizable(true)
         .initialization_script(format!(
-            "window.__FRAMEKEEP_API_BASE__ = 'http://127.0.0.1:{ipc_port}'; window.__FRAMEKEEP_IPC_TOKEN__ = '{ipc_secret}';"
+            "window.__VHOTPOT_API_BASE__ = 'http://127.0.0.1:{ipc_port}'; window.__VHOTPOT_IPC_TOKEN__ = '{ipc_secret}';"
         ))
         .build()
         .map_err(|e| format!("Failed to open sheet viewer window: {e}"))?;
@@ -642,7 +679,10 @@ pub fn run() {
     });
 
     // Background supervisor: auto-restart worker with exponential backoff (resets after 5m healthy uptime)
-    if !reuse_existing && std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() != Some("1") {
+    if !reuse_existing
+        && std::env::var("VHOTPOT_EXTERNAL_WORKER").ok().as_deref() != Some("1")
+        && std::env::var("FRAMEKEEP_EXTERNAL_WORKER").ok().as_deref() != Some("1")
+    {
         let ws = Arc::clone(&worker_state);
         std::thread::spawn(move || {
             let addr: SocketAddr = ([127, 0, 0, 1], ipc_port).into();
@@ -701,7 +741,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .append_invoke_initialization_script(format!(
-            "window.__FRAMEKEEP_API_BASE__ = 'http://127.0.0.1:{ipc_port}'; window.__FRAMEKEEP_IPC_TOKEN__ = '{ipc_secret}';"
+            "window.__VHOTPOT_API_BASE__ = 'http://127.0.0.1:{ipc_port}'; window.__VHOTPOT_IPC_TOKEN__ = '{ipc_secret}';"
         ))
         .manage(worker_state)
         .manage(SheetWindowGeometryState {
@@ -711,13 +751,13 @@ pub fn run() {
             minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
         })
         .setup(|app| {
-            let open_item = MenuItem::with_id(app, "open", "Open GFramekeep", true, None::<&str>)?;
+            let open_item = MenuItem::with_id(app, "open", "Open vHotpot", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide_tray", "Hide to Tray (Server Mode)", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit GFramekeep", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit vHotpot", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &hide_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("gframekeep-tray")
-                .tooltip("GFramekeep — iOS Companion Server")
+            let mut tray_builder = TrayIconBuilder::with_id("vhotpot-tray")
+                .tooltip("vHotpot — iOS Companion Server")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -800,7 +840,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building GFramekeep Tauri application");
+        .expect("error while building vHotpot Tauri application");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
@@ -831,7 +871,7 @@ mod tests {
     #[test]
     fn runtime_ipc_json_roundtrip_and_conditional_remove() {
         let tmp_path = std::env::temp_dir().join(format!(
-            "gframekeep_ipc_test_{}.json",
+            "vhotpot_ipc_test_{}.json",
             std::process::id()
         ));
         write_runtime_ipc_to_path(&tmp_path, 19421, "abc123secret");

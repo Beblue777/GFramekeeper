@@ -1,4 +1,4 @@
-"""Tests for GFramekeep 0.29.1:
+"""Tests for vHotpot 0.29.1:
 - Real ONNX inference on bundled SCRFD-10GF, ArcFace WebFace600K R50 (Flip-TTA),
   Face Occluder (FIQA), and Age-Free Performer Role filter (strictly NO age output).
 - AdaFace IR-101 registered as separate downloadable pack (not bundled).
@@ -22,9 +22,9 @@ import httpx
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep import APP_VERSION, SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.grouping import (
+from vhotpot import APP_VERSION, SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.grouping import (
     GroupProfile,
     _assign_within_video_groups,
     _audit_and_separate_misgrouped_videos,
@@ -37,15 +37,15 @@ from framekeep.grouping import (
     _retrieve_candidates_0153,
     cluster_face_groups_0153,
 )
-from framekeep.models_registry import PACKS_BY_ID
-from framekeep.thumbnails import (
+from vhotpot.models_registry import PACKS_BY_ID
+from vhotpot.thumbnails import (
     FaceEngine,
     _rotate_image_expanded,
     _map_points_affine,
     align_face_5pt,
     select_ort_providers,
 )
-from framekeep.vision_ai import MultiModelVisionReviewer, build_face_montage_bgr
+from vhotpot.vision_ai import MultiModelVisionReviewer, build_face_montage_bgr
 
 
 def _rand_unit(rng: np.random.Generator, dim: int = 128) -> np.ndarray:
@@ -62,10 +62,10 @@ def _perturb(base: np.ndarray, rng: np.random.Generator, target_cos: float) -> n
 
 
 def test_029_version_bundled_packs_and_real_onnx_inference(tmp_path: Path):
-    assert APP_VERSION == "1.0.8"
+    assert APP_VERSION == "1.0.9"
     assert SCHEMA_VERSION == 17
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "d029")
+    rt = VHotpotRuntime(data_dir=tmp_path / "d029")
     try:
         client = TestClient(rt.app)
         ai = client.get("/api/ai/settings").json()
@@ -159,7 +159,7 @@ def test_029_unified_update_check_all_included_and_downloadable_and_override(tmp
             return httpx.Response(200, content=override_bytes, headers={"ETag": f'"{override_sha}"', "Content-Length": str(len(override_bytes))})
         return httpx.Response(404)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "upd029", download_transport=httpx.MockTransport(_handler))
+    rt = VHotpotRuntime(data_dir=tmp_path / "upd029", download_transport=httpx.MockTransport(_handler))
     try:
         client = TestClient(rt.app)
         # Check ALL models (both included & downloadable)
@@ -192,7 +192,7 @@ def test_029_unified_update_check_all_included_and_downloadable_and_override(tmp
 
 
 def test_029_male_costar_priority_and_hide_toggle(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "role029")
+    rt = VHotpotRuntime(data_dir=tmp_path / "role029")
     try:
         client = TestClient(rt.app)
         db = rt.db_for("default")
@@ -280,7 +280,7 @@ def test_029_512d_ensemble_clustering_and_vlm_2x2_montage(tmp_path: Path):
             captured["count"] = len(images_b64)
             return {"verdict": "match", "confidence": 0.91, "reason": "matching nose bridge and eye spacing"}
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "vlm029", vision_backend=_FakeBackend())
+    rt = VHotpotRuntime(data_dir=tmp_path / "vlm029", vision_backend=_FakeBackend())
     try:
         mm_dir = rt.config_store.model_dir() / "multi-model-vision"
         mm_dir.mkdir(parents=True, exist_ok=True)
@@ -315,7 +315,7 @@ def test_0291_scrfd_closeup_zoom_out_and_session_caching(tmp_path: Path):
     data = fetch_olivetti_faces(data_home=str(root / ".toolchains" / "olivetti_cache"), shuffle=False)
     bgr = _olivetti_to_bgr(data.images[0])
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "cache0291")
+    rt = VHotpotRuntime(data_dir=tmp_path / "cache0291")
     try:
         faces = rt.face_engine.detect_faces(bgr, score_threshold=0.45)
         assert faces, "Expected face detection on Olivetti sample"
@@ -378,7 +378,7 @@ def test_0291_w600k_wired_through_within_video_audit_and_rival_comember(tmp_path
     assert len(res["final_clusters"]) == 1, "Unmerged W600K co-members must not block each other as rivals"
 
     # 3. _audit_and_separate_misgrouped_videos Step C uses W600K to eject outlier & retain true match
-    rt = FramekeepRuntime(data_dir=tmp_path / "audit0291")
+    rt = VHotpotRuntime(data_dir=tmp_path / "audit0291")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -445,7 +445,7 @@ def test_0291_512d_ivf_retrieval_above_8000_exemplars():
 
 
 def test_0291_actress_serialization_includes_female_prob_and_merge_respects_role_filter(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "ser0291")
+    rt = VHotpotRuntime(data_dir=tmp_path / "ser0291")
     try:
         client = TestClient(rt.app)
         db = rt.db_for("default")
@@ -501,7 +501,7 @@ def test_0291_actress_serialization_includes_female_prob_and_merge_respects_role
 
 def test_0292_clip_update_check_does_not_corrupt_vocab_npz(tmp_path: Path):
     """Ensure CLIP ViT-B/32 online update check ignores local .npz vocab and preserves it on visual update."""
-    from framekeep.vision_ai import ClipViTB32Tagger
+    from vhotpot.vision_ai import ClipViTB32Tagger
 
     clip_spec = PACKS_BY_ID["clip-vit-b32"]
     vis_spec = next(f for f in clip_spec.files if f.filename == "clip-vit-b32-visual.onnx")
@@ -528,7 +528,7 @@ def test_0292_clip_update_check_does_not_corrupt_vocab_npz(tmp_path: Path):
                     return httpx.Response(200, content=vis_bytes, headers={"ETag": f'"{fake_new_etag}"', "Content-Length": str(len(vis_bytes))})
         return httpx.Response(200, headers={"ETag": '"same"', "Content-Length": "1024"})
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "clip0292", download_transport=httpx.MockTransport(_handler))
+    rt = VHotpotRuntime(data_dir=tmp_path / "clip0292", download_transport=httpx.MockTransport(_handler))
     try:
         client = TestClient(rt.app)
         chk1 = client.post("/api/ai/models/check-updates", json={"pack_ids": ["clip-vit-b32"]}).json()
@@ -562,9 +562,9 @@ def test_0292_clip_update_check_does_not_corrupt_vocab_npz(tmp_path: Path):
 
 def test_0292_scan_new_invalidates_legacy_0290_face_sig_and_skips_unchanged_sheet_read(tmp_path: Path, monkeypatch):
     """Legacy 0.29.0 face_scanned_sig without :det0292 must auto-rescan; unchanged sheet skips read_bytes()."""
-    from framekeep.grouping import FACE_DETECTOR_SCAN_REV, scan_video_faces
+    from vhotpot.grouping import FACE_DETECTOR_SCAN_REV, scan_video_faces
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "sig0292")
+    rt = VHotpotRuntime(data_dir=tmp_path / "sig0292")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -629,14 +629,14 @@ def test_0292_scan_new_invalidates_legacy_0290_face_sig_and_skips_unchanged_shee
 def test_0292_directml_provider_and_analyzer_cache_invalidation(tmp_path: Path):
     import os
     import onnxruntime as ort
-    from framekeep.thumbnails import create_ort_session
+    from vhotpot.thumbnails import create_ort_session
 
     if os.name == "nt":
         assert "DmlExecutionProvider" in ort.get_available_providers()
     assert "CPUExecutionProvider" in select_ort_providers(prefer_gpu=False)
     assert select_ort_providers(prefer_gpu=False) == ["CPUExecutionProvider"]
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "dml0292")
+    rt = VHotpotRuntime(data_dir=tmp_path / "dml0292")
     try:
         client = TestClient(rt.app)
         # Verify prefer_gpu=False creates CPU-only session

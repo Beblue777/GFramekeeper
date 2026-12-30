@@ -6,6 +6,11 @@ import { apiRequest, assetUrl, formatDuration, openSheetViewerNative, sheetImage
 import { fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage, type FetchCachedResult } from '../api/cache';
 import { CatalogueStatus, type PageState } from './CatalogueStatus';
 import { WatchProgressBar } from './WatchProgressBar';
+import { LibraryPipelineGuide } from './LibraryPipelineGuide';
+import { AnimatePresence } from 'motion/react';
+import { AnimatedNumber } from './AnimatedNumber';
+import { ModalFrame } from './ModalFrame';
+import { SegmentedGlass } from './SegmentedGlass';
 import {
   PAGE_SIZE_OPTIONS,
   type ActressItem,
@@ -26,10 +31,25 @@ type NoticeState = { kind: 'info' | 'success' | 'error'; text: string } | null;
 
 const MAX_ANCHOR_FACES = 5;
 
-function humanizeMergeReason(reason: string): string {
-  const cleaned = (reason || '').replace(/_/g, ' ').trim();
-  if (!cleaned) return 'Borderline match';
+function humanizeMergeReason(reason: string, reasonLabel?: string): string {
+  if (reasonLabel && reasonLabel.trim()) return reasonLabel.trim();
+  const cleaned = (reason || '').split('|', 1)[0].replace(/_/g, ' ').trim();
+  if (!cleaned) return 'Close match that Auto Grouping would not decide alone';
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+interface TeachPair {
+  video_a: number;
+  video_b: number;
+  filename_a: string;
+  filename_b: string;
+  actress_a: number | null;
+  actress_b: number | null;
+  name_a?: string;
+  name_b?: string;
+  crop_a: string | null;
+  crop_b: string | null;
+  score: number;
 }
 
 interface ActressesViewProps {
@@ -74,7 +94,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
 
   const [sortBy, setSortBy] = useState<ActressSortBy>(() => {
     try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('fk_actress_sort_by') : null;
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('vh_actress_sort_by') : null;
       if (saved === 'videos' || saved === 'name' || saved === 'recent') return saved;
       return 'videos';
     } catch {
@@ -86,7 +106,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const setAndPersistSortBy = (next: ActressSortBy) => {
     setSortBy(next);
     onPageChange(1);
-    try { window.localStorage.setItem('fk_actress_sort_by', next); } catch { /* ignore */ }
+    try { window.localStorage.setItem('vh_actress_sort_by', next); } catch { /* ignore */ }
   };
 
   // Online lookup state
@@ -126,11 +146,17 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [reviewIndex, setReviewIndex] = useState(0);
   const [resolveBusy, setResolveBusy] = useState(false);
   const reviewCardRef = useRef<HTMLDivElement | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [teachPairs, setTeachPairs] = useState<TeachPair[]>([]);
+  const [teachIndex, setTeachIndex] = useState(0);
+  const [teachBusy, setTeachBusy] = useState(false);
+  const [teachNotice, setTeachNotice] = useState('');
+  const [adapterNote, setAdapterNote] = useState('');
 
   const [aliasDraft, setAliasDraft] = useState('');
   const [actressViewMode, setActressViewMode] = useState<'small' | 'medium' | 'large' | 'list'>(() => {
     try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('fk_actress_view_mode') : null;
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('vh_actress_view_mode') : null;
       if (saved === 'small' || saved === 'medium' || saved === 'large' || saved === 'list') return saved;
       return 'medium';
     } catch {
@@ -139,7 +165,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   });
   const setAndPersistActressViewMode = (mode: 'small' | 'medium' | 'large' | 'list') => {
     setActressViewMode(mode);
-    try { window.localStorage.setItem('fk_actress_view_mode', mode); } catch { /* ignore */ }
+    try { window.localStorage.setItem('vh_actress_view_mode', mode); } catch { /* ignore */ }
   };
 
   // Sequence counter & debounce prevent stale/late responses from overwriting newer page/search state!
@@ -535,9 +561,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
 
   const lookupModals = (
     <>
+      <AnimatePresence>
       {lookupConfirm && (
-        <div className="modal-backdrop" onClick={() => !lookupBusy && setLookupConfirm(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <ModalFrame key="lookup-confirm" onBackdropClick={() => !lookupBusy && setLookupConfirm(null)}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <h2 style={{ margin: 0 }}>Confirm online performer lookup</h2>
               <button className="btn-quiet" disabled={lookupBusy} onClick={() => setLookupConfirm(null)} aria-label="Close">
@@ -570,13 +596,13 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 {lookupBusy ? 'Searching…' : 'Search & auto-name if corroborated'}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalFrame>
       )}
+      </AnimatePresence>
 
+      <AnimatePresence>
       {lookupResult && (
-        <div className="modal-backdrop" onClick={() => !lookupBusy && setLookupResult(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <ModalFrame key="lookup-result" onBackdropClick={() => !lookupBusy && setLookupResult(null)}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <h2 style={{ margin: 0 }}>Online lookup candidates</h2>
               <button className="btn-quiet" disabled={lookupBusy} onClick={() => setLookupResult(null)} aria-label="Close">
@@ -629,9 +655,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button disabled={lookupBusy} onClick={() => setLookupResult(null)}>Close</button>
             </div>
-          </div>
-        </div>
+        </ModalFrame>
       )}
+      </AnimatePresence>
     </>
   );
 
@@ -1192,7 +1218,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             ) : (
               <>
                 <p style={{ color: 'var(--text-secondary)' }}>
-                  GFramekeep found {splitPreview.clusters.length} face groups. The largest anchored group stays on this actress.
+                  vHotpot found {splitPreview.clusters.length} face groups. The largest anchored group stays on this actress.
                 </p>
                 {splitPreview.clusters.map((cluster, idx) => (
                   <div key={idx} className="glass-well" style={{ marginBottom: 8, padding: 10 }}>
@@ -1258,13 +1284,19 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         <div>
           <h1>Actresses</h1>
           <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-            {showGallery && `${total} named and unnamed face groups · `}Sheet-aware visual ensemble grouping
+            {showGallery && `${total} named and unnamed face groups · `}
+            Face Scan finds faces, then Auto Grouping builds these cards. Re-run Auto Grouping after you correct a group.
           </div>
         </div>
         <div className="actress-toolbar-groups">
           {/* Group 1: Face Scan */}
           <div className="actress-toolbar-group" role="group" aria-label="Face scan actions">
-            <button className="btn-primary" disabled={jobBusy} onClick={() => void triggerFaceJob('/api/faces/scan-new')}>
+            <button
+              className="btn-primary"
+              disabled={jobBusy}
+              title="Detect faces on videos that are new or changed, then Auto Group. Folder Scan must already have ingested the files."
+              onClick={() => void triggerFaceJob('/api/faces/scan-new')}
+            >
               <ScanFace size={14} /> Scan new videos for faces
             </button>
             <select
@@ -1277,9 +1309,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </select>
             <button
               disabled={jobBusy}
+              title="Revisit every video in the chosen folder. Use after a face-model change or missed faces."
               onClick={() => void triggerFaceJob('/api/faces/scan-folder', scanFolderId ? { source_id: Number(scanFolderId) } : {})}
             >
-              Scan all videos in folder for faces
+              Rescan faces in folder
             </button>
           </div>
 
@@ -1289,8 +1322,8 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               disabled={jobBusy}
               onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
               title={enableIncrementalGrouping
-                ? 'Runs incremental Auto-group using saved face prototypes and index (switch off in AI Settings for full regroup)'
-                : 'Separates & re-checks misgrouped unlocked videos, then re-groups saved faces using multi-view centroid matching, folder structure, and filename patterns'}
+                ? 'Match new saved faces onto existing groups. Does not re-detect faces.'
+                : 'Regroup saved faces across the catalogue. Does not re-detect faces. Use after naming, pinning, or review.'}
             >
               <Sparkles size={14} /> Auto-group saved faces
               <span className="badge actress-group-pill">
@@ -1307,26 +1340,39 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   setReviewIndex(0);
                   setReviewOpen(true);
                 } catch (err: any) {
-                  setNotice({ kind: 'error', text: err?.message || 'Could not load suggested merges' });
+                  setNotice({ kind: 'error', text: err?.message || 'Could not load close matches' });
                 }
               }}
             >
-              Review suggested merges{suggested.length ? ` (${suggested.length})` : ''}
+              Review close matches{suggested.length ? ` (${suggested.length})` : ''}
+            </button>
+            <button
+              data-testid="help-auto-grouping"
+              className={helpOpen ? 'btn-accent-pill' : ''}
+              onClick={() => setHelpOpen((open) => !open)}
+            >
+              Help Auto Grouping
             </button>
           </div>
         </div>
       </div>
+
+      <LibraryPipelineGuide profile={profile} epoch={epoch} refreshToken={refreshToken} compact />
 
       {renderNoticeBanner()}
 
       {reviewOpen && (
         <div className="panel" data-testid="suggested-merge-review">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <h2 style={{ margin: 0 }}>Review suggested merges</h2>
+            <h2 style={{ margin: 0 }}>Review close matches</h2>
             <button className="btn-quiet" onClick={() => setReviewOpen(false)} aria-label="Close review"><X size={16} /></button>
           </div>
+          <p style={{ color: 'var(--text-secondary)', marginTop: 0, fontSize: 13 }}>
+            Auto Grouping found two cards that look alike but were not clear enough to merge. Your decision updates the catalogue
+            and becomes training data for later grouping. Inspect both cards if one crop is not enough.
+          </p>
           {suggested.length === 0 ? (
-            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>No borderline pairs are waiting. Run Auto-group saved faces to refresh suggestions.</p>
+            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>No close matches are waiting. Run Auto-group saved faces to refresh this list.</p>
           ) : (
             (() => {
               const clampedIdx = Math.min(reviewIndex, suggested.length - 1);
@@ -1344,12 +1390,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   setReviewIndex((idx) => Math.min(idx, Math.max(0, next.length - 1)));
                   invalidateProfileCache(profile);
                   if (action === 'same_person') refreshGallery();
+                  if (action === 'same_person' || action === 'different') {
+                    setNotice({
+                      kind: 'success',
+                      text: action === 'same_person'
+                        ? 'Merged as the same person. Re-run Auto-group saved faces after several decisions, then retrain the grouping adapter in Help Auto Grouping.'
+                        : 'Kept as different people. Auto Grouping will not merge this pair again.',
+                    });
+                  }
                 } catch (err: any) {
-                  setNotice({ kind: 'error', text: err?.message || 'Could not resolve suggestion' });
+                  setNotice({ kind: 'error', text: err?.message || 'Could not resolve this close match' });
                 } finally {
                   setResolveBusy(false);
                 }
               };
+              const extraCrops = (crops: string[] | undefined, primary: string | null) =>
+                (crops || []).filter((crop) => crop && crop !== primary).slice(0, 3);
               return (
                 <div
                   ref={reviewCardRef}
@@ -1361,60 +1417,207 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     if (e.key === 's' || e.key === 'S') { e.preventDefault(); void resolve('same_person'); }
                     if (e.key === 'd' || e.key === 'D') { e.preventDefault(); void resolve('different'); }
                     if (e.key === 'k' || e.key === 'K' || e.key === ' ') { e.preventDefault(); void resolve('skip'); }
+                    if (e.key === 'ArrowRight') { e.preventDefault(); setReviewIndex((idx) => Math.min(suggested.length - 1, idx + 1)); }
+                    if (e.key === 'ArrowLeft') { e.preventDefault(); setReviewIndex((idx) => Math.max(0, idx - 1)); }
                     if (e.key === 'Escape') setReviewOpen(false);
                   }}
                 >
                   <div style={{ color: 'var(--text-secondary)', fontSize: 12.5, marginBottom: 8 }}>
-                    {clampedIdx + 1} of {suggested.length} · score {pair.score.toFixed(3)} · {humanizeMergeReason(pair.reason)}
+                    {clampedIdx + 1} of {suggested.length} · match {pair.score.toFixed(3)} · {humanizeMergeReason(pair.reason, pair.reason_label)}
                   </div>
-                  <div style={{ display: 'flex', gap: 20, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 20, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                     <div>
                       {pair.crop_a ? (
-                        <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 96, height: 96, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
+                        <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 112, height: 112, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
                       ) : (
-                        <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>
+                        <div className="media-placeholder" style={{ width: 112, height: 112 }}>No crop</div>
                       )}
-                      <div><strong>{pair.name_a}</strong></div>
+                      <div className="review-crop-row">
+                        {extraCrops(pair.crops_a, pair.crop_a).map((crop) => (
+                          <img key={crop} src={assetUrl(profile, crop)} alt="" />
+                        ))}
+                      </div>
+                      <div><strong>{pair.name_a}</strong>{pair.named_a ? '' : ' · unnamed'}</div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                         {pair.videos_a} {pair.videos_a === 1 ? 'video' : 'videos'}
+                        {pair.video_a ? ` · ${pair.video_a.title}` : ''}
                       </div>
                       <button
                         className="btn-quiet"
                         style={{ padding: '2px 0', fontSize: 11.5 }}
                         onClick={() => onSelectActress(pair.actress_a)}
                       >
-                        Inspect
+                        Inspect card
                       </button>
                     </div>
                     <div>
                       {pair.crop_b ? (
-                        <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 96, height: 96, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
+                        <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 112, height: 112, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
                       ) : (
-                        <div className="media-placeholder" style={{ width: 96, height: 96 }}>No crop</div>
+                        <div className="media-placeholder" style={{ width: 112, height: 112 }}>No crop</div>
                       )}
-                      <div><strong>{pair.name_b}</strong></div>
+                      <div className="review-crop-row">
+                        {extraCrops(pair.crops_b, pair.crop_b).map((crop) => (
+                          <img key={crop} src={assetUrl(profile, crop)} alt="" />
+                        ))}
+                      </div>
+                      <div><strong>{pair.name_b}</strong>{pair.named_b ? '' : ' · unnamed'}</div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                         {pair.videos_b} {pair.videos_b === 1 ? 'video' : 'videos'}
+                        {pair.video_b ? ` · ${pair.video_b.title}` : ''}
                       </div>
                       <button
                         className="btn-quiet"
                         style={{ padding: '2px 0', fontSize: 11.5 }}
                         onClick={() => onSelectActress(pair.actress_b)}
                       >
-                        Inspect
+                        Inspect card
                       </button>
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
                     <button className="btn-primary" disabled={resolveBusy} onClick={() => void resolve('same_person')}>Same person</button>
-                    <button disabled={resolveBusy} onClick={() => void resolve('different')}>Different</button>
-                    <button disabled={resolveBusy} onClick={() => void resolve('skip')}>Skip</button>
+                    <button disabled={resolveBusy} onClick={() => void resolve('different')}>Different people</button>
+                    <button disabled={resolveBusy} onClick={() => void resolve('skip')}>Not sure yet</button>
+                    <button disabled={resolveBusy || clampedIdx <= 0} onClick={() => setReviewIndex((idx) => Math.max(0, idx - 1))}>Previous</button>
+                    <button disabled={resolveBusy || clampedIdx >= suggested.length - 1} onClick={() => setReviewIndex((idx) => Math.min(suggested.length - 1, idx + 1))}>Next</button>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>Keys: S same person, D different, Space skip.</div>
+                  <div className="review-action-help">
+                    <div><strong>Same person</strong> merges the cards and teaches grouping they are one identity.</div>
+                    <div><strong>Different people</strong> keeps them apart and teaches grouping they are lookalikes.</div>
+                    <div><strong>Not sure yet</strong> hides the pair without teaching grouping. Use Inspect card, extra crops, or pin a clearer face first.</div>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>Keys: S same person, D different, Space not sure, arrows move, Esc close.</div>
                 </div>
               );
             })()
           )}
+        </div>
+      )}
+
+      {helpOpen && (
+        <div className="panel" data-testid="help-auto-grouping-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h2 style={{ margin: 0 }}>Help Auto Grouping</h2>
+            <button className="btn-quiet" onClick={() => setHelpOpen(false)} aria-label="Close grouping help"><X size={16} /></button>
+          </div>
+          <p style={{ color: 'var(--text-secondary)', marginTop: 0, fontSize: 13 }}>
+            Auto Grouping improves when you add identity evidence. These actions do not rescan videos. After several labels,
+            retrain the grouping adapter, then run Auto-group saved faces.
+          </p>
+          <div className="help-grouping-grid">
+            <div><strong>Name a group</strong> so two different named people cannot merge.</div>
+            <div><strong>Pin up to 5 anchors</strong> on a named card. Clear frontal crops weigh more than weak poses.</div>
+            <div><strong>Upload a reference face</strong> when the scan never captured a clean portrait.</div>
+            <div><strong>Not this person</strong> on a video ejects a wrong credit and blocks that mix later.</div>
+            <div><strong>Review close matches</strong> when two cards look alike but the automatic merge is unclear.</div>
+            <div><strong>Teach lookalike pairs</strong> below without changing cards. Same / Different labels help threshold calibration.</div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+            <button
+              data-testid="teach-grouping-load"
+              disabled={teachBusy}
+              onClick={async () => {
+                setTeachBusy(true);
+                setTeachNotice('');
+                try {
+                  const res = await apiRequest<{ pairs: TeachPair[] }>('/api/grouping/calibration/pairs?include_named=true');
+                  const loaded = res.pairs || [];
+                  setTeachPairs(loaded);
+                  setTeachIndex(0);
+                  setTeachNotice(loaded.length ? '' : 'No unlabeled lookalike pairs are available yet. Run Face Scan first.');
+                } catch (err: any) {
+                  setTeachNotice(err?.message || 'Could not load lookalike pairs.');
+                } finally {
+                  setTeachBusy(false);
+                }
+              }}
+            >
+              Load lookalike pairs
+            </button>
+            <button
+              data-testid="teach-grouping-retrain"
+              disabled={teachBusy}
+              onClick={async () => {
+                setTeachBusy(true);
+                try {
+                  const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
+                  const adapter = res.adapter || {};
+                  setAdapterNote(adapter.active ? `Adapter active v${adapter.version || 1}` : (adapter.reason || 'Adapter not trained yet'));
+                  setTeachNotice('Grouping adapter retrained from your Same, Different, Split, and pin labels.');
+                } catch (err: any) {
+                  setTeachNotice(err?.message || 'Could not retrain the grouping adapter.');
+                } finally {
+                  setTeachBusy(false);
+                }
+              }}
+            >
+              Retrain from my labels
+            </button>
+            <button
+              disabled={jobBusy || teachBusy}
+              onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+            >
+              Re-run Auto Grouping
+            </button>
+          </div>
+          {adapterNote && <div style={{ marginTop: 8, fontSize: 12.5 }}>{adapterNote}</div>}
+          {teachPairs[teachIndex] && (
+            <div data-testid="teach-grouping-pair" style={{ marginTop: 12 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Pair {teachIndex + 1} of {teachPairs.length} · match {teachPairs[teachIndex].score}
+                {' · '}{teachPairs[teachIndex].name_a || teachPairs[teachIndex].filename_a}
+                {' vs '}{teachPairs[teachIndex].name_b || teachPairs[teachIndex].filename_b}
+              </div>
+              <div style={{ display: 'flex', gap: 12, marginTop: 8 }}>
+                {teachPairs[teachIndex].crop_a && (
+                  <img src={assetUrl(profile, teachPairs[teachIndex].crop_a!)} alt={teachPairs[teachIndex].filename_a} style={{ width: 80, height: 80, objectFit: 'cover', borderRadius: 8 }} />
+                )}
+                {teachPairs[teachIndex].crop_b && (
+                  <img src={assetUrl(profile, teachPairs[teachIndex].crop_b!)} alt={teachPairs[teachIndex].filename_b} style={{ width: 80, height: 80, objectFit: 'cover', borderRadius: 8 }} />
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                {(['same', 'different', 'skip'] as const).map((label) => (
+                  <button
+                    key={label}
+                    disabled={teachBusy}
+                    onClick={async () => {
+                      const pair = teachPairs[teachIndex];
+                      setTeachBusy(true);
+                      try {
+                        await apiRequest('/api/grouping/calibration/label', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            video_a: pair.video_a,
+                            video_b: pair.video_b,
+                            actress_a: pair.actress_a,
+                            actress_b: pair.actress_b,
+                            score: pair.score,
+                            crop_a: pair.crop_a,
+                            crop_b: pair.crop_b,
+                            label,
+                          }),
+                        });
+                        const nextIdx = teachIndex + 1;
+                        setTeachIndex(nextIdx);
+                        setTeachNotice(nextIdx >= teachPairs.length
+                          ? 'All loaded pairs labeled. Retrain from my labels, then re-run Auto Grouping. Threshold sweep stays in AI Settings.'
+                          : '');
+                      } catch (err: any) {
+                        setTeachNotice(err?.message || 'Could not save this label.');
+                      } finally {
+                        setTeachBusy(false);
+                      }
+                    }}
+                  >
+                    {label === 'same' ? 'Same person' : label === 'different' ? 'Different people' : 'Not sure yet'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {teachNotice && <div data-testid="teach-grouping-notice" style={{ marginTop: 8, fontSize: 12.5 }}>{teachNotice}</div>}
         </div>
       )}
 
@@ -1454,7 +1657,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               <option value="name">Name (A–Z)</option>
               <option value="recent">Recently updated</option>
             </select>
-            <div className="segmented-glass" role="group" aria-label="Actresses layout mode" data-testid="actress-view-mode-switch">
+            <SegmentedGlass role="group" aria-label="Actresses layout mode" data-testid="actress-view-mode-switch">
               <button
                 className={actressViewMode === 'small' ? 'is-active' : ''}
                 onClick={() => setAndPersistActressViewMode('small')}
@@ -1483,7 +1686,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               >
                 <List size={13} /> List
               </button>
-            </div>
+            </SegmentedGlass>
           </div>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1567,7 +1770,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           <Users size={28} style={{ color: 'var(--text-muted)', marginBottom: 8 }} />
           <h2 style={{ marginBottom: 6 }}>No actresses match right now</h2>
           <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
-            Run <strong>Scan new videos for faces</strong> to detect performers, or clear your search and filters.
+            First ingest videos under Folders, then run <strong>Scan new videos for faces</strong>. Face Scan saves faces and Auto Grouping builds these cards.
           </p>
           {(searchQuery || favoritesOnly || namedFilter !== 'all') && (
             <button onClick={() => {
@@ -1688,9 +1891,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       )}
 
       {/* Merge Confirmation Modal */}
+      <AnimatePresence>
       {mergeConfirmOpen && mergeSelected.length === 2 && (
-        <div className="modal-backdrop" onClick={() => !mergeBusy && setMergeConfirmOpen(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <ModalFrame key="merge-confirm" onBackdropClick={() => !mergeBusy && setMergeConfirmOpen(false)}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <h2 style={{ margin: 0 }}>Confirm actress merge</h2>
               <button className="btn-quiet" disabled={mergeBusy} onClick={() => setMergeConfirmOpen(false)} aria-label="Close">
@@ -1718,9 +1921,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 {mergeBusy ? 'Merging…' : 'Confirm merge'}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalFrame>
       )}
+      </AnimatePresence>
 
       {/* Pagination Bar */}
       {showGallery && (
@@ -1737,7 +1940,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button disabled={page <= 1} onClick={() => onPageChange(page - 1)}>Previous</button>
-            <span data-testid="actress-page-indicator">Page {page} of {totalPages}</span>
+            <span data-testid="actress-page-indicator">Page <AnimatedNumber value={page} /> of <AnimatedNumber value={totalPages} /></span>
             <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>Next</button>
           </div>
         </div>

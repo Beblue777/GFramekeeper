@@ -10,12 +10,12 @@ from typing import Any
 
 import numpy as np
 
-from framekeep.api import FramekeepRuntime
-from framekeep.grouping import run_face_scan_job
-from framekeep.media import find_ffmpeg_binary
-from framekeep.scanner import scan_sources
-from framekeep.vision_ai import MultiModelVisionReviewer, _evenly_spaced_frames
-from framekeep.vocabulary import extract_metadata_tags
+from vhotpot.api import VHotpotRuntime
+from vhotpot.grouping import run_face_scan_job
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.scanner import scan_sources
+from vhotpot.vision_ai import MultiModelVisionReviewer, _evenly_spaced_frames
+from vhotpot.vocabulary import extract_metadata_tags
 
 
 def _make_mp4(path: Path, dur: float = 122.0) -> None:
@@ -66,7 +66,7 @@ def test_metadata_ignores_generic_filename_tokens() -> None:
 def test_analyze_prunes_stale_metadata_and_keeps_filename_provenance(tmp_path: Path, monkeypatch: Any) -> None:
     video = tmp_path / "shower_scene.mp4"
     _make_mp4(video)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         sid = _add_source(db, tmp_path, "lib")
@@ -96,7 +96,7 @@ def test_analyze_prunes_stale_metadata_and_keeps_filename_provenance(tmp_path: P
                 0,
             ),
         )
-        monkeypatch.setattr("framekeep.vision_ai._sample_video_frames", lambda *_a, **_k: [np.zeros((16, 16, 3), dtype=np.uint8)])
+        monkeypatch.setattr("vhotpot.vision_ai._sample_video_frames", lambda *_a, **_k: [np.zeros((16, 16, 3), dtype=np.uint8)])
         rt.analyzer.analyze_video(db, vid, is_reanalyze=False)
         with db.read() as conn:
             tags = {r["tag"]: dict(r) for r in conn.execute("SELECT tag, source FROM video_tags WHERE video_id = ?", (vid,)).fetchall()}
@@ -113,7 +113,7 @@ def test_scan_relinks_move_across_sources_and_duplicate_survivor(tmp_path: Path)
     moved = src_a / "cross.mp4"
     _make_mp4(moved)
     src_b.mkdir()
-    rt = FramekeepRuntime(data_dir=tmp_path / "data_cross")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data_cross")
     try:
         db = rt.db_for("default")
         _add_source(db, src_a, "A")
@@ -144,7 +144,7 @@ def test_scan_relinks_move_across_sources_and_duplicate_survivor(tmp_path: Path)
     _make_mp4(first)
     second = lib / "dup_b.mp4"
     shutil.copy2(first, second)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data_dups")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data_dups")
     try:
         db = rt.db_for("default")
         sid = _add_source(db, lib, "dups")
@@ -175,7 +175,7 @@ def test_scan_relinks_move_across_sources_and_duplicate_survivor(tmp_path: Path)
 
 
 def test_face_scan_skips_grouping_when_no_video_was_scanned(tmp_path: Path, monkeypatch: Any) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -190,7 +190,7 @@ def test_face_scan_skips_grouping_when_no_video_was_scanned(tmp_path: Path, monk
                 "INSERT INTO face_observations (video_id, actress_id, source_kind, embedding, det_score, sharpness, eligible_cross_video, created_at) VALUES (?, ?, 'frame', ?, 0.9, 50, 1, ?)",
                 (vid, aid, np.ones(128, dtype=np.float32).tobytes(), now),
             )
-        import framekeep.grouping as gmod
+        import vhotpot.grouping as gmod
         monkeypatch.setattr(gmod, "scan_video_faces", lambda **_kw: {"skipped": True, "face_detections": 0})
         grouped = {"called": False}
 
@@ -211,8 +211,8 @@ def test_face_scan_skips_grouping_when_no_video_was_scanned(tmp_path: Path, monk
 
 
 def test_vlm_tagging_uses_evenly_spaced_frames(tmp_path: Path) -> None:
-    from framekeep.config import ConfigStore
-    from framekeep.models_registry import ModelRegistry
+    from vhotpot.config import ConfigStore
+    from vhotpot.models_registry import ModelRegistry
 
     cs = ConfigStore(tmp_path / "cfg")
     reviewer = MultiModelVisionReviewer(ModelRegistry(cs))
@@ -226,7 +226,7 @@ def test_vlm_tagging_uses_evenly_spaced_frames(tmp_path: Path) -> None:
     def _stage(*_a: Any, **_k: Any) -> dict[str, Any]:
         return {"tags": [{"tag": "Indoor", "confidence": 0.9}], "uncertain": False, "confidence": 0.9}
 
-    import framekeep.vision_ai as vai
+    import vhotpot.vision_ai as vai
     orig = vai._encode_bgr_to_jpeg_b64
     vai._encode_bgr_to_jpeg_b64 = _encode  # type: ignore[assignment]
     reviewer._call_stage = _stage  # type: ignore[method-assign]
@@ -261,7 +261,7 @@ def test_scan_does_not_relink_from_offline_source(tmp_path: Path) -> None:
     video = src_a / "clip.mp4"
     _make_mp4(video)
     src_b.mkdir()
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         sid_a = _add_source(db, src_a, "A")
@@ -282,7 +282,7 @@ def test_scan_does_not_relink_from_offline_source(tmp_path: Path) -> None:
 
 
 def test_face_scan_resumes_grouping_after_cancelled_face_job(tmp_path: Path, monkeypatch: Any) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -290,7 +290,7 @@ def test_face_scan_resumes_grouping_after_cancelled_face_job(tmp_path: Path, mon
                 "INSERT INTO job_history (id, job_type, status, stage, progress, summary_json, error, started_at, finished_at) "
                 "VALUES ('j1', 'face_scan_new', 'cancelled', 'Cancelled', 1, '{}', NULL, 1, 2)"
             )
-        import framekeep.grouping as gmod
+        import vhotpot.grouping as gmod
         calls: list[int] = []
         orig = gmod.auto_group_saved_faces
 
@@ -310,8 +310,8 @@ def test_face_scan_resumes_grouping_after_cancelled_face_job(tmp_path: Path, mon
 
 
 def test_vlm_tagging_normalizes_confidence(tmp_path: Path) -> None:
-    from framekeep.config import ConfigStore
-    from framekeep.models_registry import ModelRegistry
+    from vhotpot.config import ConfigStore
+    from vhotpot.models_registry import ModelRegistry
 
     reviewer = MultiModelVisionReviewer(ModelRegistry(ConfigStore(tmp_path / "cfg")))
     reviewer._require_ready_files = lambda _mode: {"f": "p"}  # type: ignore[method-assign]

@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { X } from 'lucide-react';
+import { EASE_OUT, MOTION } from '../motion';
 import { apiRequest, formatDuration, getApiBase, getClientSession, openLocalVideoNative, withIpcToken } from '../api/client';
 import { pcStreamRequest, webViewCanDirectPlay } from '../playback';
 import type { VideoItem } from '../types';
@@ -27,10 +29,11 @@ function absolutize(url: string): string {
   return withIpcToken(`${getApiBase()}${url.startsWith('/') ? url : `/${url}`}`);
 }
 
-const HLS_NOTE = 'Playing through a local HLS stream so watch progress stays in GFramekeep.';
+const HLS_NOTE = 'Playing through a local HLS stream so watch progress stays in vHotpot.';
 const FAIL_NOTE = 'This video could not be played in the app. Open it in the PC media player instead.';
 
-export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClose }) => {
+export const VideoPlayerModal = React.forwardRef<HTMLDivElement, VideoPlayerModalProps>(({ video, onClose }, ref) => {
+  const reduceMotion = useReducedMotion();
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<HlsHandle | null>(null);
   const tokenRef = useRef<string | null>(null);
@@ -61,8 +64,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
         method: 'PUT',
         skipEpochHeaders: true,
         headers: {
-          'X-Framekeep-Profile': pinned.profile,
-          'X-Framekeep-Epoch': String(pinned.epoch),
+          'X-VHotpot-Profile': pinned.profile,
+          'X-VHotpot-Epoch': String(pinned.epoch),
         },
         body: JSON.stringify({ position_sec: position, duration_sec: duration ?? video.duration ?? undefined }),
       });
@@ -245,10 +248,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
   };
 
   return (
-    <div className="modal-backdrop" onClick={handleClose} data-testid="pc-video-player" data-playback-mode={error ? 'failed' : mode}>
-      <div
+    <motion.div
+      ref={ref}
+      className="modal-backdrop"
+      onClick={handleClose}
+      data-testid="pc-video-player"
+      data-playback-mode={error ? 'failed' : mode}
+      initial={reduceMotion ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={reduceMotion ? undefined : { opacity: 0 }}
+      transition={{ duration: reduceMotion ? 0 : 0.2, ease: EASE_OUT }}
+    >
+      <motion.div
         className="pc-video-player"
         onClick={(e) => e.stopPropagation()}
+        initial={reduceMotion ? false : { opacity: 0, y: 12, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={reduceMotion ? undefined : { opacity: 0, y: 8, scale: 0.985 }}
+        transition={{ duration: reduceMotion ? 0 : MOTION.modal, ease: EASE_OUT }}
       >
         <div className="pc-video-player-bar">
           <strong>{video.title}</strong>
@@ -309,7 +326,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({ video, onClo
           />
         )}
         {!ready && !error && <div className="pc-video-player-loading">Preparing playback…</div>}
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
-};
+});

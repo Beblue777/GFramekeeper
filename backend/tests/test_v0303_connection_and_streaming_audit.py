@@ -1,4 +1,4 @@
-"""Comprehensive tests for GFramekeep 0.30.3 iOS<->PC connection, security, TLS, and AV1/HEVC fMP4 HLS fixes."""
+"""Comprehensive tests for vHotpot 0.30.3 iOS<->PC connection, security, TLS, and AV1/HEVC fMP4 HLS fixes."""
 
 from __future__ import annotations
 
@@ -15,15 +15,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.crypto import compute_cert_pins, ensure_tls_certificate
-from framekeep.lan_server import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.crypto import compute_cert_pins, ensure_tls_certificate
+from vhotpot.lan_server import (
     _HTTPStreamOnlyASGIWrapper,
     list_network_adapters,
     pick_primary_lan_ip,
 )
-from framekeep.media import find_ffmpeg_binary
-from framekeep.streaming import compute_rendition_dimensions
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.streaming import compute_rendition_dimensions
 
 
 def _make_video(path: Path, *, width: int = 1280, height: int = 720, duration: float = 20.0) -> None:
@@ -50,7 +50,7 @@ def _probe_streams(path: Path) -> list[dict]:
     return json.loads(res.stdout)["streams"]
 
 
-def _seed_video(rt: FramekeepRuntime, src_dir: Path, vpath: Path, *, duration: float = 124.0, width: int = 1280, height: int = 720, ext: str = "mp4", video_codec: str = "h264", audio_codec: str = "aac", bitrate: int = 2_600_000, profile: str = "default") -> int:
+def _seed_video(rt: VHotpotRuntime, src_dir: Path, vpath: Path, *, duration: float = 124.0, width: int = 1280, height: int = 720, ext: str = "mp4", video_codec: str = "h264", audio_codec: str = "aac", bitrate: int = 2_600_000, profile: str = "default") -> int:
     db = rt.db_for(profile)
     now = time.time()
     with db.tx() as conn:
@@ -95,8 +95,8 @@ def test_tls_cert_validity_730_days_and_upgrades_legacy_3650_preserving_spki(tmp
         .sign(priv, hashes.SHA256())
     )
     legacy_pem = legacy_cert.public_bytes(serialization.Encoding.PEM)
-    (tls_dir / "framekeep-lan.crt.pem").write_bytes(legacy_pem)
-    (tls_dir / "framekeep-lan.key.pem").write_bytes(
+    (tls_dir / "vhotpot-lan.crt.pem").write_bytes(legacy_pem)
+    (tls_dir / "vhotpot-lan.key.pem").write_bytes(
         priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     )
     _, legacy_spki = compute_cert_pins(legacy_pem)
@@ -107,11 +107,11 @@ def test_tls_cert_validity_730_days_and_upgrades_legacy_3650_preserving_spki(tmp
     assert span_days <= 731
     assert info.spki_sha256 == legacy_spki
     dns_names = set(new_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName))
-    assert "gframekeep.local" in dns_names
+    assert "vhotpot.local" in dns_names
 
 
 def test_http_compat_wrapper_allows_only_stream_get_head(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_wrap")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_wrap")
     try:
         wrapped = _HTTPStreamOnlyASGIWrapper(rt.app)
         c = TestClient(wrapped)
@@ -142,8 +142,8 @@ def test_vpn_adapter_deprioritized_over_physical_lan():
         "Tailscale": SimpleNamespace(isup=True),
         "Ethernet": SimpleNamespace(isup=True),
     }
-    with patch("framekeep.lan_server.psutil.net_if_addrs", return_value=fake_addrs), patch(
-        "framekeep.lan_server.psutil.net_if_stats", return_value=fake_stats
+    with patch("vhotpot.lan_server.psutil.net_if_addrs", return_value=fake_addrs), patch(
+        "vhotpot.lan_server.psutil.net_if_stats", return_value=fake_stats
     ):
         adapters = list_network_adapters()
         assert adapters[1]["name"] == "Ethernet"
@@ -153,10 +153,10 @@ def test_vpn_adapter_deprioritized_over_physical_lan():
 
 
 def test_profiles_status_returns_401_not_500_and_port_bounds_checked(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_status")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_status")
     try:
         c = TestClient(rt.app)
-        r = c.get("/api/profiles/status", headers={"Authorization": "Bearer dead-token", "X-Framekeep-Client": "companion"})
+        r = c.get("/api/profiles/status", headers={"Authorization": "Bearer dead-token", "X-VHotpot-Client": "companion"})
         assert r.status_code == 401
         assert c.put("/api/companion/settings", json={"port": 65535}).status_code == 400
         assert c.put("/api/companion/settings", json={"port": 0}).status_code == 400
@@ -177,7 +177,7 @@ def test_mpegts_pts_continuity_monotonic(tmp_path: Path):
     vpath = src_dir / "clip.mp4"
     _make_video(vpath, width=640, height=360, duration=14.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_ts")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_ts")
     try:
         vid = _seed_video(rt, src_dir, vpath, duration=14.0, width=640, height=360)
         c = TestClient(rt.app)
@@ -204,7 +204,7 @@ def test_av1_and_hevc_fmp4_hls_end_to_end_and_seek(tmp_path: Path):
     vpath = src_dir / "hd.mp4"
     _make_video(vpath, width=1280, height=720, duration=20.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_fmp4")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_fmp4")
     try:
         vid = _seed_video(rt, src_dir, vpath, duration=20.0, width=1280, height=720)
         c = TestClient(rt.app)
@@ -259,7 +259,7 @@ def test_direct_play_for_share_no_prewarm_and_token_ttl_sliding(tmp_path: Path):
     vpath = src_dir / "native_h264.mp4"
     _make_video(vpath, width=640, height=360, duration=12.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_dp")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_dp")
     try:
         vid = _seed_video(rt, src_dir, vpath, duration=3600.0, width=640, height=360, ext="mp4", video_codec="h264", audio_codec="aac")
         c = TestClient(rt.app)
@@ -305,7 +305,7 @@ def test_superuser_hls_cache_isolated_and_purged_on_lock(tmp_path: Path):
     vpath = src_dir / "private.mp4"
     _make_video(vpath, width=640, height=360, duration=8.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_su")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_su")
     try:
         c = TestClient(rt.app)
         setup = c.post("/api/profiles/superuser/setup", json={"password": "SuperSecretPassword1!", "confirm_password": "SuperSecretPassword1!"})

@@ -197,12 +197,19 @@ export interface SuggestedMerge {
   actress_b: number;
   name_a: string;
   name_b: string;
+  named_a?: boolean;
+  named_b?: boolean;
   videos_a: number;
   videos_b: number;
   score: number;
   reason: string;
+  reason_label?: string;
   crop_a: string | null;
   crop_b: string | null;
+  crops_a?: string[];
+  crops_b?: string[];
+  video_a?: { id: number; filename: string; title: string } | null;
+  video_b?: { id: number; filename: string; title: string } | null;
 }
 
 export interface SavedCollection {

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models_bundled"
 FONTS_DIR = ROOT / "frontend" / "public" / "fonts"
 sys.path.insert(0, str(ROOT / "backend"))
-from framekeep.models_registry import MODEL_PACKS, ModelRegistry  # noqa: E402
+from vhotpot.models_registry import MODEL_PACKS, ModelRegistry  # noqa: E402
 
 
 def sha256_file(path: Path) -> str:
@@ -41,7 +41,7 @@ def build_clip_vocab_embeddings(clip_dir: Path) -> None:
     """Compute genuine CLIP ViT-B/32 512-D text embeddings for our controlled vocabulary."""
     import numpy as np
     import onnxruntime as ort
-    from framekeep.vocabulary import visual_vocabulary_entries
+    from vhotpot.vocabulary import visual_vocabulary_entries
 
     out_npz = clip_dir / "clip-vit-b32-vocab-embeddings.npz"
     text_onnx = clip_dir / "clip-vit-b32-text.onnx"

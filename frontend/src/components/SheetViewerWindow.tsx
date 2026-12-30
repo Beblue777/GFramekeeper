@@ -68,8 +68,8 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
       setNaturalSize(null);
       setRetryTick((t) => t + 1);
     };
-    window.addEventListener('fk-sheet-reload', onReload);
-    return () => window.removeEventListener('fk-sheet-reload', onReload);
+    window.addEventListener('vh-sheet-reload', onReload);
+    return () => window.removeEventListener('vh-sheet-reload', onReload);
   }, [onClose]);
 
   useEffect(() => {
@@ -82,12 +82,12 @@ export const SheetViewerWindow: React.FC<SheetViewerProps> = ({
     setErrorMsg('');
     setStatusNote('Loading full-resolution screenshot sheet…');
     const url = sheetImageUrl(videoId, false, false, Date.now());
-    const ipcTok = (window as any).__FRAMEKEEP_IPC_TOKEN__;
+    const ipcTok = (window as any).__VHOTPOT_IPC_TOKEN__;
     const headers: Record<string, string> = {
-      'X-Framekeep-Profile': profile,
-      'X-Framekeep-Epoch': String(activeEpoch),
+      'X-VHotpot-Profile': profile,
+      'X-VHotpot-Epoch': String(activeEpoch),
     };
-    if (ipcTok) headers['X-Framekeep-IPC-Token'] = ipcTok;
+    if (ipcTok) headers['X-VHotpot-IPC-Token'] = ipcTok;
     fetch(url, { headers, signal: ac.signal })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);

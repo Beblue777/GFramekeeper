@@ -1,4 +1,4 @@
-"""Regression tests for GFramekeep 0.30.4 Video Details audit fixes."""
+"""Regression tests for vHotpot 0.30.4 Video Details audit fixes."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from framekeep import APP_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
-from framekeep.thumbnails import DetectedFace, generate_ai_cover_for_video
+from vhotpot import APP_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.thumbnails import DetectedFace, generate_ai_cover_for_video
 
 
 def _make_sample_video(path: Path, duration_sec: int = 125) -> None:
@@ -41,7 +41,7 @@ def _setup_scanned_video(tmp_path: Path):
     vid_path = src / "Demo_Movie_HD.mp4"
     _make_sample_video(vid_path, duration_sec=125)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_data")
     client = TestClient(rt.app)
     assert client.post("/api/sources", json={"path": str(src), "name": "Demo"}).status_code == 200
     assert client.post("/api/scan/incremental", json={"blocking": True}).status_code == 200
@@ -51,7 +51,7 @@ def _setup_scanned_video(tmp_path: Path):
 
 
 def test_v0304_slash_tag_delete_reject_restore_and_legacy_routes(tmp_path: Path):
-    assert APP_VERSION == "1.0.8"
+    assert APP_VERSION == "1.0.9"
     rt, client, vid, _src, _vp = _setup_scanned_video(tmp_path)
     try:
         # 1. Manual slash tag via query-param routes

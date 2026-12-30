@@ -463,11 +463,11 @@ namespace FkNative {
     }
 }
 "@
-    $selected = [FkNative.FolderPicker]::Pick("Select folder for GFramekeep")
+    $selected = [FkNative.FolderPicker]::Pick("Select folder for vHotpot")
 } catch {
     Add-Type -AssemblyName System.Windows.Forms
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = "Select folder for GFramekeep"
+    $dlg.Description = "Select folder for vHotpot"
     $dlg.UseDescriptionForTitle = $true
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $selected = $dlg.SelectedPath

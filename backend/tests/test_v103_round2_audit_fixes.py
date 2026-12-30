@@ -1,4 +1,4 @@
-"""GFramekeep 1.0.3 Round-2 adversarial audit regression tests."""
+"""vHotpot 1.0.3 Round-2 adversarial audit regression tests."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from framekeep import APP_VERSION, SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.file_actions import delete_folder
-from framekeep.online_lookup import API_KEY_SECRET_NAME, run_online_performer_lookup, set_online_lookup_enabled
-from framekeep.sessions import RequestContext
-from framekeep.streaming import HLSStreamCache
+from vhotpot import APP_VERSION, SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.file_actions import delete_folder
+from vhotpot.online_lookup import API_KEY_SECRET_NAME, run_online_performer_lookup, set_online_lookup_enabled
+from vhotpot.sessions import RequestContext
+from vhotpot.streaming import HLSStreamCache
 
 
 def _seed_video(db, source_id: int, path: str, *, duration: float = 180.0, size_bytes: int = 10_000, mtime_ns: int = 1, quick_hash: str = "qh1") -> int:
@@ -57,12 +57,12 @@ def _seed_actress(db, name: str = "Test Actress", cover_rel: str | None = None) 
 
 
 def test_version_and_schema():
-    assert APP_VERSION == "1.0.8"
+    assert APP_VERSION == "1.0.9"
     assert SCHEMA_VERSION == 17
 
 
 def test_cors_exposes_etag_and_content_disposition(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         resp = client.get("/api/health", headers={"Origin": "http://tauri.localhost"})
@@ -75,7 +75,7 @@ def test_cors_exposes_etag_and_content_disposition(tmp_path: Path):
 
 
 def test_patch_actress_cover_asset_rel_blocks_traversal_and_allows_cache(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         aid = _seed_actress(db, "Cover Guard")
@@ -98,7 +98,7 @@ def test_patch_actress_cover_asset_rel_blocks_traversal_and_allows_cache(tmp_pat
 
 
 def test_online_lookup_rejects_crop_outside_cache(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         aid = _seed_actress(db, "Lookup Guard", cover_rel="catalogue.db")
@@ -120,7 +120,7 @@ def test_online_lookup_rejects_crop_outside_cache(tmp_path: Path):
 
 
 def test_reference_face_missing_actress_returns_404_without_writing_crop(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         img = np.full((64, 64, 3), 120, dtype=np.uint8)
         ok, jpg = cv2.imencode(".jpg", img)
@@ -140,7 +140,7 @@ def test_reference_face_missing_actress_returns_404_without_writing_crop(tmp_pat
 
 
 def test_empty_selection_vision_ai_does_not_analyze_whole_catalogue(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         sid = _seed_source(db, str(tmp_path))
@@ -165,7 +165,7 @@ def test_empty_selection_vision_ai_does_not_analyze_whole_catalogue(tmp_path: Pa
 
 
 def test_sync_delta_snapshot_start_rev_is_preserved(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         sid = _seed_source(db, str(tmp_path))
@@ -195,7 +195,7 @@ def test_sync_delta_snapshot_start_rev_is_preserved(tmp_path: Path):
 
 
 def test_reconnect_source_blocks_overlap_and_preserves_sibling_prefix(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         src_a = tmp_path / "Movies"
@@ -228,7 +228,7 @@ def test_reconnect_source_blocks_overlap_and_preserves_sibling_prefix(tmp_path: 
 
 
 def test_delete_folder_allows_subfolder_under_drive_root_source(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         drive_root = tmp_path.anchor or "C:\\"
@@ -254,7 +254,7 @@ def test_delete_folder_allows_subfolder_under_drive_root_source(tmp_path: Path):
 
 
 def test_pc_local_superuser_stream_token_invalidated_on_lock_and_returns_401(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         # Initialize & unlock Super User on PC
@@ -293,7 +293,7 @@ def test_pc_local_superuser_stream_token_invalidated_on_lock_and_returns_401(tmp
 
 
 def test_bounded_wal_reader_pool_drains_and_raises_after_close(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     db = rt.db_for("default")
     assert db._reader_pool_max == 8
     with db.read() as conn:

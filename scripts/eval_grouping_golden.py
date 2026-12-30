@@ -37,9 +37,9 @@ from typing import Any, Iterable, Optional
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from framekeep.config import ConfigStore  # noqa: E402
-from framekeep.db import ProfileDatabase  # noqa: E402
-from framekeep.grouping import auto_group_saved_faces  # noqa: E402
+from vhotpot.config import ConfigStore  # noqa: E402
+from vhotpot.db import ProfileDatabase  # noqa: E402
+from vhotpot.grouping import auto_group_saved_faces  # noqa: E402
 
 
 def _video_key(value: Any) -> str:

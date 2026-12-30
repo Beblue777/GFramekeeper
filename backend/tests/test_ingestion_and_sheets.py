@@ -14,9 +14,9 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
-from framekeep.sheets import compute_sheet_geometry, compute_sheet_timestamps, iter_sheet_fullres_tiles
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.sheets import compute_sheet_geometry, compute_sheet_timestamps, iter_sheet_fullres_tiles
 
 
 def _make_video(path: Path, duration_sec: float, width: int = 320, height: int = 180, color: str = "0x2b5a45") -> None:
@@ -52,7 +52,7 @@ def test_duration_boundary_sidecars_changed_missing_and_offline_source(tmp_path:
     _make_video(v_offline, 125.0)
     v_corrupt.write_bytes(b"NOT A VALID MP4 CONTAINER")
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_data")
     client = TestClient(rt.app)
 
     s1 = client.post("/api/sources", json={"path": str(src_dir), "name": "LocalA"}).json()["source"]
@@ -177,7 +177,7 @@ def test_screenshot_sheets_cadence_portrait_partial_rows_legacy_and_same_filenam
     v_port = src_dir / "portrait_test.mp4"
     _make_video(v_port, 280.0, width=180, height=320)  # 4 panels -> 3 cols x 2 rows (partial final row!)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_sheets")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_sheets")
     client = TestClient(rt.app)
     client.post("/api/sources", json={"path": str(src_dir)})
     client.post("/api/scan/incremental", json={"blocking": True})

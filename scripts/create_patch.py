@@ -1,4 +1,4 @@
-"""Build GFramekeep-1.0.8-patch.zip containing the combined 0.15.1–1.0.8 backend modules,
+"""Build vHotpot-1.0.9-patch.zip containing the combined 0.15.1–1.0.9 backend modules,
 desktop binary (when built), atomic patch applier, and SHA-256 compatibility manifest.
 """
 
@@ -22,13 +22,13 @@ def sha256_file(path: Path) -> str:
 
 def build_patch_zip(out_path: Path) -> dict[str, object]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    backend_pkg = ROOT / "backend" / "framekeep"
+    backend_pkg = ROOT / "backend" / "vhotpot"
     py_files = sorted(backend_pkg.glob("*.py"))
 
     manifest_files = []
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fpath in py_files:
-            rel = f"backend/framekeep/{fpath.name}"
+            rel = f"backend/vhotpot/{fpath.name}"
             zf.write(fpath, f"payload/{rel}")
             manifest_files.append({
                 "rel_path": rel,
@@ -48,20 +48,22 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
                 "allowed_base_sha256": [],
             })
 
-        exe_path = ROOT / "src-tauri" / "target" / "release" / "GFramekeep.exe"
+        exe_path = ROOT / "src-tauri" / "target" / "release" / "vHotpot.exe"
         if exe_path.is_file():
-            rel_exe = "GFramekeep.exe"
-            zf.write(exe_path, f"payload/{rel_exe}")
-            manifest_files.append({
-                "rel_path": rel_exe,
-                "new_sha256": sha256_file(exe_path),
-                "size_bytes": exe_path.stat().st_size,
-                "allowed_base_sha256": [],
-            })
+            exe_sha = sha256_file(exe_path)
+            exe_size = exe_path.stat().st_size
+            for rel_exe in ("vHotpot.exe", "GFramekeep.exe"):
+                zf.write(exe_path, f"payload/{rel_exe}")
+                manifest_files.append({
+                    "rel_path": rel_exe,
+                    "new_sha256": exe_sha,
+                    "size_bytes": exe_size,
+                    "allowed_base_sha256": [],
+                })
 
         manifest = {
-            "patch_id": "gframekeep-1.0.8-cumulative",
-            "target_version": "1.0.8",
+            "patch_id": "vhotpot-1.0.9-cumulative",
+            "target_version": "1.0.9",
             "includes": [
                 "0.15.1 scalable actress grouping improvements",
                 "0.15.2 remote-setting persistence across relaunch and forced kill",
@@ -98,9 +100,11 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
                 "1.0.6 Actress Auto Grouping keeps co-stars separate, preserves manual corrections during rescans, and avoids reprocessing unchanged face data. Large groups use less memory.",
                 "1.0.7 Face Scan snaps Video Details face thumbnails from the scanned frame timestamps. PC and iOS resume playback from the saved position after an app restart.",
                 "1.0.8 Face review queue, pinned face anchors, Videos tab catalogue controls, AI Settings tabs, PC HLS playback fallback, and Continue Watching resume.",
+                "1.0.9 Face Scan recovery, Auto Grouping calibration and accuracy updates, redesigned Videos controls, vHotpot display name, and vHotpot internal IDs.",
             ],
-            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7"],
-            "required_markers": ["backend/framekeep/__init__.py"],
+            "compatible_base_versions": ["0.15.0", "0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"],
+            "required_markers": ["backend/vhotpot/__init__.py"],
+            "legacy_required_markers": ["backend/framekeep/__init__.py"],
             "unsupported_modules": ["legacy_v012_monolith.dll", "unsupported_custom_worker.pyd"],
             "files": manifest_files,
         }
@@ -116,5 +120,5 @@ def build_patch_zip(out_path: Path) -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    info = build_patch_zip(ROOT / "dist" / "GFramekeep-1.0.8-patch.zip")
+    info = build_patch_zip(ROOT / "dist" / "vHotpot-1.0.9-patch.zip")
     print(json.dumps(info, indent=2))

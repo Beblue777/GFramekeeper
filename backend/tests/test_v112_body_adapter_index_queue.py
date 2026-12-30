@@ -9,18 +9,18 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep import SCHEMA_VERSION
-from framekeep.api import FramekeepRuntime
-from framekeep.appearance import appearance_descriptor, body_cue_can_link
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.face_scan_queue import claim_next, enqueue_scan, queue_status, restore_interrupted, set_queue_control
-from framekeep.grouping import _emb_to_bytes
-from framekeep.grouping_adapter import collect_training_pairs, load_adapter, reset_adapter, save_adapter, train_adapter
-from framekeep.hwaccel import extract_frame_hwaccel
-from framekeep.incremental_grouping import incremental_group_saved_faces
-from framekeep.prototypes import build_prototypes, consensus_prototype_similarity, persist_actress_prototypes
-from framekeep.vector_index import VectorIndex, rebuild_index_from_db
+from vhotpot import SCHEMA_VERSION
+from vhotpot.api import VHotpotRuntime
+from vhotpot.appearance import appearance_descriptor, body_cue_can_link
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.face_scan_queue import claim_next, enqueue_scan, queue_status, restore_interrupted, set_queue_control
+from vhotpot.grouping import _emb_to_bytes
+from vhotpot.grouping_adapter import collect_training_pairs, load_adapter, reset_adapter, save_adapter, train_adapter
+from vhotpot.hwaccel import extract_frame_hwaccel
+from vhotpot.incremental_grouping import incremental_group_saved_faces
+from vhotpot.prototypes import build_prototypes, consensus_prototype_similarity, persist_actress_prototypes
+from vhotpot.vector_index import VectorIndex, rebuild_index_from_db
 
 
 def _unit(seed: int, dim: int = 128) -> np.ndarray:
@@ -204,8 +204,8 @@ def test_hwaccel_falls_back_to_software(monkeypatch, tmp_path: Path) -> None:
         called["sw"] += 1
         return np.zeros((8, 8, 3), dtype=np.uint8)
 
-    monkeypatch.setattr("framekeep.thumbnails._extract_frame_ffmpeg", fake_sw)
-    monkeypatch.setattr("framekeep.hwaccel.probe_hwaccels", lambda: [])
+    monkeypatch.setattr("vhotpot.thumbnails._extract_frame_ffmpeg", fake_sw)
+    monkeypatch.setattr("vhotpot.hwaccel.probe_hwaccels", lambda: [])
     frame, method = extract_frame_hwaccel(tmp_path / "missing.mp4", 1.0, prefer_hwaccel=True)
     assert frame is not None
     assert method == "software"
@@ -244,7 +244,7 @@ def test_queue_pause_resume_restart(tmp_path: Path) -> None:
 
 
 def test_adapter_and_queue_api(tmp_path: Path) -> None:
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     client = TestClient(rt.app)
     try:
         settings = client.get("/api/ai/settings").json()["settings"]

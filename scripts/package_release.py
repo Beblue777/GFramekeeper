@@ -1,10 +1,10 @@
-"""Build and verify ALL GFramekeep 1.0.8 release artifacts:
+"""Build and verify ALL vHotpot 1.0.9 release artifacts:
 
 1. Clean-PC self-contained staging directory (Tauri exe + standalone Python 3.12 + runtime packages +
    FFmpeg/FFprobe + llama-server GGUF runtime + bundled YuNet/SFace/SCRFD/ArcFace W600K/Face Occluder/Role/CLIP models + notices & docs) — verified via isolated launch!
-2. Single Windows x64 NSIS installer: `dist/GFramekeep-1.0.8-x64-setup.exe`.
-3. Cumulative atomic patch archive: `dist/GFramekeep-1.0.8-patch.zip`.
-4. Universal iPhone/iPad Xcode project archive: `dist/GFramekeepCompanion-1.0.8-Xcode.zip`.
+2. Single Windows x64 NSIS installer: `dist/vHotpot-1.0.9-x64-setup.exe`.
+3. Cumulative atomic patch archive: `dist/vHotpot-1.0.9-patch.zip`.
+4. Universal iPhone/iPad Xcode project archive: `dist/vHotpotCompanion-1.0.9-Xcode.zip`.
 5. Master `dist/RELEASE_CHECKSUMS.txt` & `dist/RELEASE_MANIFEST.json`.
 """
 
@@ -26,13 +26,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from download_bundled_models import prepare_models  # noqa: E402
 
 DIST = ROOT / "dist"
-STAGE = ROOT / "packaging" / "staging" / "GFramekeep-1.0.8"
+STAGE = ROOT / "packaging" / "staging" / "vHotpot-1.0.9"
 CHUNK_BYTES = 30 * 1024 * 1024  # ~30 MB per numbered part ZIP
 
 # Exclude dev-only / test-only packages from clean-PC runtime bundle
 DEV_ONLY_PREFIXES = (
     "pytest", "_pytest", "pluggy", "iniconfig", "sklearn", "scikit_learn", "scikit-learn",
-    "joblib", "threadpoolctl", "pip", "setuptools", "wheel", "pkg_resources", "framekeep_backend",
+    "joblib", "threadpoolctl", "pip", "setuptools", "wheel", "pkg_resources", "vhotpot_backend",
 )
 
 
@@ -73,13 +73,13 @@ def stage_clean_pc_bundle() -> Path:
     STAGE.mkdir(parents=True, exist_ok=True)
 
     # 1. Tauri desktop executable
-    exe_src = ROOT / "src-tauri" / "target" / "release" / "GFramekeep.exe"
+    exe_src = ROOT / "src-tauri" / "target" / "release" / "vHotpot.exe"
     if not exe_src.is_file():
-        raise FileNotFoundError(f"Release GFramekeep.exe not found at {exe_src}")
-    shutil.copy2(exe_src, STAGE / "GFramekeep.exe")
+        raise FileNotFoundError(f"Release vHotpot.exe not found at {exe_src}")
+    shutil.copy2(exe_src, STAGE / "vHotpot.exe")
 
     # 2. Backend Python package
-    shutil.copytree(ROOT / "backend" / "framekeep", STAGE / "backend" / "framekeep", ignore=_ignore_junk)
+    shutil.copytree(ROOT / "backend" / "vhotpot", STAGE / "backend" / "vhotpot", ignore=_ignore_junk)
 
     # 3. Relocatable standalone CPython 3.12 runtime + production site-packages
     py_roots = sorted((ROOT / ".toolchains" / "python-installs").glob("cpython-3.12*"))
@@ -139,10 +139,10 @@ def stage_clean_pc_bundle() -> Path:
     (STAGE / "VERSION.json").write_text(
         json.dumps(
             {
-                "app": "GFramekeep",
-                "version": "1.0.8",
-                "includes": ["0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"],
-                "applied_patches": ["gframekeep-1.0.8-full-rebuild"],
+                "app": "vHotpot",
+                "version": "1.0.9",
+                "includes": ["0.15.1", "0.15.2", "0.15.3", "0.16.0", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.28.1", "0.29.0", "0.29.1", "0.29.2", "0.29.3", "0.30.0", "0.30.1", "0.30.2", "0.30.3", "0.30.4", "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"],
+                "applied_patches": ["vhotpot-1.0.9-full-rebuild"],
                 "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
             indent=2,
@@ -155,20 +155,20 @@ def stage_clean_pc_bundle() -> Path:
     env = os.environ.copy()
     env.pop("VIRTUAL_ENV", None)
     env["PYTHONPATH"] = str(STAGE / "backend")
-    env["FRAMEKEEP_APP_DIR"] = str(STAGE)
-    env["FRAMEKEEP_BUNDLED_MODELS_DIR"] = str(STAGE / "models_bundled")
+    env["VHOTPOT_APP_DIR"] = str(STAGE)
+    env["VHOTPOT_BUNDLED_MODELS_DIR"] = str(STAGE / "models_bundled")
     smoke_code = (
         "import tempfile; from pathlib import Path; "
         "import sqlcipher3, cv2, onnxruntime, fastapi, uvicorn; "
         "assert 'DmlExecutionProvider' in onnxruntime.get_available_providers(), f'Missing DirectML: {onnxruntime.get_available_providers()}'; "
-        "from framekeep.api import FramekeepRuntime; "
-        "from framekeep.media import find_ffmpeg_binary; "
-        "from framekeep.vision_ai import LlamaServerBackend; "
+        "from vhotpot.api import VHotpotRuntime; "
+        "from vhotpot.media import find_ffmpeg_binary; "
+        "from vhotpot.vision_ai import LlamaServerBackend; "
         "ff = find_ffmpeg_binary('ffmpeg'); "
         "assert 'packaging' in ff or 'runtime' in ff, f'Unexpected ffmpeg: {ff}'; "
         "ll = LlamaServerBackend().find_llama_server() or ''; "
         "d = Path(tempfile.mkdtemp()); "
-        "rt = FramekeepRuntime(data_dir=d); "
+        "rt = VHotpotRuntime(data_dir=d); "
         f"assert all(rt.registry.inspect_pack(pid)['ready'] for pid in {list(models)!r}); "
         "assert not rt.registry.inspect_pack('adaface-ir101')['ready']; "
         "rt.shutdown(); "
@@ -202,7 +202,7 @@ def stage_clean_pc_bundle() -> Path:
 
 def build_nsis_installer(stage_dir: Path) -> Path:
     DIST.mkdir(parents=True, exist_ok=True)
-    out_exe = DIST / "GFramekeep-1.0.8-x64-setup.exe"
+    out_exe = DIST / "vHotpot-1.0.9-x64-setup.exe"
     makensis = ROOT / ".toolchains" / "nsis" / "makensis.exe"
     if not makensis.is_file():
         raise FileNotFoundError(f"makensis.exe not found at {makensis}")
@@ -337,7 +337,7 @@ echo.
 echo Ready! You can now run {base_name}.
 pause
 """
-    (parts_dir / "Reassemble-GFramekeep-Installer.bat").write_text(bat_content, encoding="utf-8")
+    (parts_dir / "Reassemble-vHotpot-Installer.bat").write_text(bat_content, encoding="utf-8")
 
     # LIVE VERIFICATION: Copy delivered parts to a clean temp dir, run reassemble_windows.ps1, assert exact match!
     print(f"[verify] Testing actual Windows reassembly of {len(parts_info)} numbered ~30 MB ZIP parts...")
@@ -373,19 +373,19 @@ pause
 
 
 def package_companion_xcode_zip() -> dict[str, object]:
-    out_zip = DIST / "GFramekeepCompanion-1.0.8-Xcode.zip"
-    comp_root = ROOT / "companion" / "GFramekeep"
-    if not (comp_root / "GFramekeep.xcodeproj" / "project.pbxproj").is_file():
-        raise FileNotFoundError("GFramekeep.xcodeproj not found")
+    out_zip = DIST / "vHotpotCompanion-1.0.9-Xcode.zip"
+    comp_root = ROOT / "companion" / "vHotpot"
+    if not (comp_root / "vHotpot.xcodeproj" / "project.pbxproj").is_file():
+        raise FileNotFoundError("vHotpot.xcodeproj not found")
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fpath in sorted(comp_root.rglob("*")):
             if fpath.is_file():
-                arc = Path("GFramekeep") / fpath.relative_to(comp_root)
+                arc = Path("vHotpot") / fpath.relative_to(comp_root)
                 zf.write(fpath, str(arc).replace("\\", "/"))
-        zf.write(ROOT / "docs" / "BUILD.md", "GFramekeep/BUILD.md")
-        zf.write(ROOT / "docs" / "INSTALL_AND_UPDATE.md", "GFramekeep/INSTALL_AND_UPDATE.md")
-        zf.write(ROOT / "THIRD_PARTY_NOTICES.md", "GFramekeep/THIRD_PARTY_NOTICES.md")
+        zf.write(ROOT / "docs" / "BUILD.md", "vHotpot/BUILD.md")
+        zf.write(ROOT / "docs" / "INSTALL_AND_UPDATE.md", "vHotpot/INSTALL_AND_UPDATE.md")
+        zf.write(ROOT / "THIRD_PARTY_NOTICES.md", "vHotpot/THIRD_PARTY_NOTICES.md")
 
     info = {
         "filename": out_zip.name,
@@ -399,7 +399,7 @@ def package_companion_xcode_zip() -> dict[str, object]:
 
 def main() -> None:
     import argparse
-    parser = argparse.ArgumentParser(description="Package GFramekeep 1.0.8 release artifacts")
+    parser = argparse.ArgumentParser(description="Package vHotpot 1.0.9 release artifacts")
     parser.add_argument("--skip-stage", action="store_true")
     parser.add_argument("--skip-nsis", action="store_true")
     parser.add_argument("--split-parts", action="store_true", help="Optionally split installer into ~30 MB numbered parts")
@@ -416,13 +416,13 @@ def main() -> None:
         stage_clean_pc_bundle()
 
     DIST.mkdir(parents=True, exist_ok=True)
-    # Remove any superseded Framekeep / 0.15.x-1.0.7 artifacts in dist/
-    for pat in ("Framekeep-*", "FramekeepCompanion-*", "*0.15.*", "*0.16.*", "*0.17.*", "*0.18.*", "*0.19.*", "*0.20.*", "*0.21.*", "*0.22.*", "*0.23.*", "*0.24.*", "*0.25.*", "*0.26.*", "*0.27.*", "*0.28.0*", "*0.28.1*", "*0.29.0*", "*0.29.1*", "*0.29.2*", "*0.29.3*", "*0.30.0*", "*0.30.1*", "*0.30.2*", "*0.30.3*", "*0.30.4*", "*1.0.0*", "*1.0.1*", "*1.0.2*", "*1.0.3*", "*1.0.4*", "*1.0.5*", "*1.0.6*", "*1.0.7*"):
+    # Remove superseded Framekeep / GFramekeep / 0.15.x-1.0.8 artifacts in dist/
+    for pat in ("Framekeep-*", "FramekeepCompanion-*", "GFramekeep-*", "GFramekeepCompanion-*", "*0.15.*", "*0.16.*", "*0.17.*", "*0.18.*", "*0.19.*", "*0.20.*", "*0.21.*", "*0.22.*", "*0.23.*", "*0.24.*", "*0.25.*", "*0.26.*", "*0.27.*", "*0.28.0*", "*0.28.1*", "*0.29.0*", "*0.29.1*", "*0.29.2*", "*0.29.3*", "*0.30.0*", "*0.30.1*", "*0.30.2*", "*0.30.3*", "*0.30.4*", "*1.0.0*", "*1.0.1*", "*1.0.2*", "*1.0.3*", "*1.0.4*", "*1.0.5*", "*1.0.6*", "*1.0.7*", "*1.0.8*"):
         for old in DIST.glob(pat):
             if old.is_file():
                 old.unlink()
 
-    installer_exe = (DIST / "GFramekeep-1.0.8-x64-setup.exe") if args.skip_nsis else build_nsis_installer(STAGE)
+    installer_exe = (DIST / "vHotpot-1.0.9-x64-setup.exe") if args.skip_nsis else build_nsis_installer(STAGE)
     if not installer_exe.is_file():
         raise FileNotFoundError(f"Installer executable not found: {installer_exe}")
 
@@ -444,12 +444,12 @@ def main() -> None:
             "reassembly_verified": False,
         }
 
-    patch_info = create_patch.build_patch_zip(DIST / "GFramekeep-1.0.8-patch.zip")
+    patch_info = create_patch.build_patch_zip(DIST / "vHotpot-1.0.9-patch.zip")
     comp_info = package_companion_xcode_zip()
 
     checksum_lines = [
         f"{installer_sha}  {installer_exe.name}",
-        f"{patch_info['sha256']}  GFramekeep-1.0.8-patch.zip",
+        f"{patch_info['sha256']}  vHotpot-1.0.9-patch.zip",
         f"{comp_info['sha256']}  {comp_info['filename']}",
     ]
     for p in parts_report["parts"]:
@@ -457,15 +457,15 @@ def main() -> None:
 
     (DIST / "RELEASE_CHECKSUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
     manifest = {
-        "app": "GFramekeep",
-        "version": "1.0.8",
+        "app": "vHotpot",
+        "version": "1.0.9",
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "windows_installer": parts_report,
         "patch_archive": patch_info,
         "companion_xcode_zip": comp_info,
     }
     (DIST / "RELEASE_MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print("\n[SUCCESS] All GFramekeep 1.0.8 release artifacts built and verified in dist/!")
+    print("\n[SUCCESS] All vHotpot 1.0.9 release artifacts built and verified in dist/!")
 
 
 if __name__ == "__main__":

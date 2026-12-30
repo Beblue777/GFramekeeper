@@ -11,9 +11,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
-from framekeep.streaming import compute_rendition_dimensions
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.streaming import compute_rendition_dimensions
 
 
 def _make_rich_video(path: Path, *, width: int, height: int, bitrate: str, duration: float = 122.0) -> None:
@@ -58,7 +58,7 @@ def test_exact_vs_reencode_duplicates_and_safe_delete_actions(tmp_path: Path):
         timeout=90,
     )
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_dup")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_dup")
     client = TestClient(rt.app)
     s = client.post("/api/sources", json={"path": str(src_dir)}).json()["source"]
     client.post("/api/scan/incremental", json={"blocking": True})
@@ -139,7 +139,7 @@ def test_hls_streaming_no_upscale_seeking_revocable_external_urls_and_share(tmp_
     vpath = src_dir / "stream_clip_720p.mp4"
     _make_rich_video(vpath, width=640, height=360, bitrate="400k", duration=124.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_stream")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_stream")
     client = TestClient(rt.app)
     client.post("/api/sources", json={"path": str(src_dir)})
     client.post("/api/scan/incremental", json={"blocking": True})
@@ -153,7 +153,7 @@ def test_hls_streaming_no_upscale_seeking_revocable_external_urls_and_share(tmp_
         "device_id": dev["device_id"], "device_secret": dev["device_secret"],
         "username": "iosuser", "password": "iospassword1",
     }).json()["token"]
-    hdrs = {"Authorization": f"Bearer {tok}", "X-Framekeep-Client": "companion"}
+    hdrs = {"Authorization": f"Bearer {tok}", "X-VHotpot-Client": "companion"}
 
     # Unencrypted HTTP streaming blocked unless explicitly opted-in!
     blocked_http = client.post(f"/api/videos/{vid}/stream-url", headers=hdrs, json={"quality": "auto", "use_insecure_http": True})

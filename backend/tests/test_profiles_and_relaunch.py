@@ -15,8 +15,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.crypto import FKENC_MAGIC, write_profile_asset
+from vhotpot.api import VHotpotRuntime
+from vhotpot.crypto import VHENC_MAGIC, write_profile_asset
 
 
 def _free_port() -> int:
@@ -27,7 +27,7 @@ def _free_port() -> int:
 
 def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     data_dir = tmp_path / "fk_data"
-    rt = FramekeepRuntime(data_dir=data_dir)
+    rt = VHotpotRuntime(data_dir=data_dir)
     client = TestClient(rt.app)
 
     # 1. Launches passwordless Default immediately with zero background jobs / scans
@@ -51,7 +51,7 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     # Insert private collection & encrypted preview into Super User
     col = client.post(
         "/api/collections",
-        headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_epoch)},
+        headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_epoch)},
         json={"name": "SuperSecretVaultCollection", "filters": {"rating": "Best"}},
     )
     assert col.status_code == 200
@@ -66,7 +66,7 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     )
     # Verify encrypted preview on disk is NOT plaintext JPEG
     raw_disk = thumb_path.read_bytes()
-    assert raw_disk.startswith(FKENC_MAGIC)
+    assert raw_disk.startswith(VHENC_MAGIC)
     assert b"SUPERSECRET" not in raw_disk
 
     # Verify Super User DB on disk is genuinely SQLCipher-encrypted (NOT plaintext SQLite!)
@@ -88,14 +88,14 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     # Default cannot see Super User collections
     def_cols = client.get(
         "/api/collections",
-        headers={"X-Framekeep-Profile": "default", "X-Framekeep-Epoch": str(def_epoch)},
+        headers={"X-VHotpot-Profile": "default", "X-VHotpot-Epoch": str(def_epoch)},
     ).json()["collections"]
     assert def_cols == []
 
     # Stale request from old Super User epoch MUST be rejected (409) and never expose/modify Default!
     stale = client.get(
         "/api/collections",
-        headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_epoch)},
+        headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_epoch)},
     )
     assert stale.status_code == 409
 
@@ -103,7 +103,7 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     rel = str(thumb_path.relative_to(rt.config_store.profile_dir("superuser"))).replace("\\", "/")
     cross = client.get(
         f"/api/assets/superuser/{rel}",
-        headers={"X-Framekeep-Profile": "default", "X-Framekeep-Epoch": str(def_epoch)},
+        headers={"X-VHotpot-Profile": "default", "X-VHotpot-Epoch": str(def_epoch)},
     )
     assert cross.status_code == 403
 
@@ -116,7 +116,7 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
 
     asset_ok = client.get(
         f"/api/assets/superuser/{rel}",
-        headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_ep2)},
+        headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_ep2)},
     )
     assert asset_ok.status_code == 200
     assert asset_ok.content == b"\xff\xd8\xff\xe0FAKE_JPEG_PAYLOAD_SUPERSECRET"
@@ -127,23 +127,23 @@ def test_default_launch_no_autoscan_and_superuser_encryption(tmp_path: Path):
     assert stale_img.status_code == 409
 
     # Generic AAD fallback decryption succeeds cleanly for valid encrypted asset, and still rejects wrong key
-    from framekeep.crypto import read_profile_asset
+    from vhotpot.crypto import read_profile_asset
     assert read_profile_asset(thumb_path, profile="superuser", preview_key=pkey, aad_label="wrong-caller-aad") == b"\xff\xd8\xff\xe0FAKE_JPEG_PAYLOAD_SUPERSECRET"
     rt.shutdown()
 
 
 def test_companion_profile_isolation_and_single_device_revocation(tmp_path: Path):
-    rt = FramekeepRuntime(data_dir=tmp_path / "fk_comp")
+    rt = VHotpotRuntime(data_dir=tmp_path / "fk_comp")
     client = TestClient(rt.app)
 
     # Setup Super User + Companion credentials
     client.post("/api/profiles/superuser/setup", json={"password": "SuperPassword123!", "confirm_password": "SuperPassword123!"})
     su_ep = client.get("/api/profiles/status").json()["epoch"]
-    client.post("/api/collections", headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_ep)}, json={"name": "SU_Only_Col", "filters": {}})
+    client.post("/api/collections", headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_ep)}, json={"name": "SU_Only_Col", "filters": {}})
     # Return PC to Default
     client.post("/api/profiles/switch", json={"profile": "default"})
     def_ep = client.get("/api/profiles/status").json()["epoch"]
-    client.post("/api/collections", headers={"X-Framekeep-Profile": "default", "X-Framekeep-Epoch": str(def_ep)}, json={"name": "Default_Only_Col", "filters": {}})
+    client.post("/api/collections", headers={"X-VHotpot-Profile": "default", "X-VHotpot-Epoch": str(def_ep)}, json={"name": "Default_Only_Col", "filters": {}})
 
     client.post("/api/companion/credentials", json={"username": "admin", "password": "lanpassword99"})
 
@@ -167,7 +167,7 @@ def test_companion_profile_isolation_and_single_device_revocation(tmp_path: Path
     # Device A unlocks Super User while PC stays on Default and Device B stays on Default!
     su_a = client.post(
         "/api/profiles/switch",
-        headers={"Authorization": f"Bearer {tok_a}", "X-Framekeep-Client": "companion"},
+        headers={"Authorization": f"Bearer {tok_a}", "X-VHotpot-Client": "companion"},
         json={"profile": "superuser", "password": "SuperPassword123!"},
     )
     assert su_a.status_code == 200
@@ -177,20 +177,20 @@ def test_companion_profile_isolation_and_single_device_revocation(tmp_path: Path
     assert client.get("/api/profiles/status").json()["profile"] == "default"
 
     # Device A sees SU_Only_Col; Device B sees Default_Only_Col!
-    cols_a = client.get("/api/collections", headers={"Authorization": f"Bearer {tok_a}", "X-Framekeep-Client": "companion"}).json()["collections"]
-    cols_b = client.get("/api/collections", headers={"Authorization": f"Bearer {tok_b}", "X-Framekeep-Client": "companion"}).json()["collections"]
+    cols_a = client.get("/api/collections", headers={"Authorization": f"Bearer {tok_a}", "X-VHotpot-Client": "companion"}).json()["collections"]
+    cols_b = client.get("/api/collections", headers={"Authorization": f"Bearer {tok_b}", "X-VHotpot-Client": "companion"}).json()["collections"]
     assert [c["name"] for c in cols_a] == ["SU_Only_Col"]
     assert [c["name"] for c in cols_b] == ["Default_Only_Col"]
 
     # Companion cannot administer pairing (PC-only!)
-    forbid = client.post("/api/companion/pair/start", headers={"Authorization": f"Bearer {tok_a}", "X-Framekeep-Client": "companion"})
+    forbid = client.post("/api/companion/pair/start", headers={"Authorization": f"Bearer {tok_a}", "X-VHotpot-Client": "companion"})
     assert forbid.status_code == 403
 
     # Revoke Device A -> Device A immediately loses access while Device B stays usable!
     rev = client.post(f"/api/companion/devices/{dev_a['device_id']}/revoke")
     assert rev.status_code == 200
-    assert client.get("/api/collections", headers={"Authorization": f"Bearer {tok_a}", "X-Framekeep-Client": "companion"}).status_code == 401
-    assert client.get("/api/collections", headers={"Authorization": f"Bearer {tok_b}", "X-Framekeep-Client": "companion"}).status_code == 200
+    assert client.get("/api/collections", headers={"Authorization": f"Bearer {tok_a}", "X-VHotpot-Client": "companion"}).status_code == 401
+    assert client.get("/api/collections", headers={"Authorization": f"Bearer {tok_b}", "X-VHotpot-Client": "companion"}).status_code == 200
     rt.shutdown()
 
 
@@ -202,9 +202,9 @@ def test_remote_setting_persistence_across_relaunch_and_forced_kill(tmp_path: Pa
 
     def _spawn():
         env = os.environ.copy()
-        env["FRAMEKEEP_DATA_DIR"] = str(data_dir)
+        env["VHOTPOT_DATA_DIR"] = str(data_dir)
         return subprocess.Popen(
-            [sys.executable, "-m", "framekeep.main", "--host", "127.0.0.1", "--port", str(local_port), "--data-dir", str(data_dir)],
+            [sys.executable, "-m", "vhotpot.main", "--host", "127.0.0.1", "--port", str(local_port), "--data-dir", str(data_dir)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -297,7 +297,7 @@ def test_legacy_single_library_explicit_migration_and_unavailable_lan_port(tmp_p
     # Also test older config missing `remote.enabled` -> stays OFF until explicitly enabled!
     (data_dir / "config.json").write_text(json.dumps({"version": "0.14.0", "remote": {"port": 9443}}), encoding="utf-8")
 
-    rt = FramekeepRuntime(data_dir=data_dir)
+    rt = VHotpotRuntime(data_dir=data_dir)
     client = TestClient(rt.app)
 
     assert rt.config_store.config.remote.enabled is False
@@ -313,7 +313,7 @@ def test_legacy_single_library_explicit_migration_and_unavailable_lan_port(tmp_p
 
     # Verify video is in Super User with preserved manual Watched & Best rating, NOT in Default
     su_ep = client.get("/api/profiles/status").json()["epoch"]
-    su_vids = client.get("/api/videos", headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_ep)}).json()["items"]
+    su_vids = client.get("/api/videos", headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_ep)}).json()["items"]
     assert len(su_vids) == 1
     assert su_vids[0]["watched"] is True
     assert su_vids[0]["rating"] == "Best"
@@ -328,15 +328,15 @@ def test_legacy_single_library_explicit_migration_and_unavailable_lan_port(tmp_p
         assert res["remote"]["running"] is False
         assert res["remote"]["last_error"] is not None
         # Local catalogue remains completely usable!
-        assert client.get("/api/videos", headers={"X-Framekeep-Profile": "superuser", "X-Framekeep-Epoch": str(su_ep)}).status_code == 200
+        assert client.get("/api/videos", headers={"X-VHotpot-Profile": "superuser", "X-VHotpot-Epoch": str(su_ep)}).status_code == 200
     finally:
         blocker.close()
         rt.shutdown()
 
 
 def test_legacy_framekeep_data_dir_auto_migration_to_gframekeep(tmp_path: Path, monkeypatch):
-    """0.19.0: Automatically rename %LOCALAPPDATA%\\Framekeep -> GFramekeep & update default paths."""
-    from framekeep.config import ConfigStore, get_default_data_dir
+    """Automatically rename %LOCALAPPDATA%\\Framekeep -> vHotpot & update default paths."""
+    from vhotpot.config import ConfigStore, get_default_data_dir
 
     local_app = tmp_path / "LocalAppData"
     legacy_dir = local_app / "Framekeep"
@@ -351,11 +351,11 @@ def test_legacy_framekeep_data_dir_auto_migration_to_gframekeep(tmp_path: Path, 
         encoding="utf-8",
     )
 
-    monkeypatch.delenv("FRAMEKEEP_DATA_DIR", raising=False)
+    monkeypatch.delenv("VHOTPOT_DATA_DIR", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(local_app))
 
     resolved = get_default_data_dir()
-    assert resolved == (local_app / "GFramekeep").resolve()
+    assert resolved == (local_app / "vHotpot").resolve()
     assert resolved.is_dir()
     assert not legacy_dir.exists()
     assert (resolved / "models" / "marker.bin").is_file()
@@ -363,7 +363,7 @@ def test_legacy_framekeep_data_dir_auto_migration_to_gframekeep(tmp_path: Path, 
     cs = ConfigStore()
     assert cs.data_dir == resolved
     assert Path(cs.config.ai.model_folder) == (resolved / "models").resolve()
-    assert cs.config.remote.bonjour_name == "GFramekeep PC"
+    assert cs.config.remote.bonjour_name == "vHotpot PC"
 
     # Custom model folder must remain untouched!
     custom_dir = tmp_path / "CustomModels"
@@ -371,3 +371,62 @@ def test_legacy_framekeep_data_dir_auto_migration_to_gframekeep(tmp_path: Path, 
     cs.update_ai(model_folder=str(custom_dir))
     reloaded = ConfigStore()
     assert Path(reloaded.config.ai.model_folder) == custom_dir.resolve()
+
+
+def test_legacy_vhotpot_data_dir_auto_migration_to_vhotpot(tmp_path: Path, monkeypatch):
+    """Rename %LOCALAPPDATA%\\GFramekeep -> vHotpot and prefer it over leftover Framekeep."""
+    from vhotpot.config import ConfigStore, get_default_data_dir
+
+    local_app = tmp_path / "LocalAppData"
+    leftover = local_app / "Framekeep"
+    leftover.mkdir(parents=True)
+    (leftover / "stale.bin").write_bytes(b"old")
+    legacy_dir = local_app / "GFramekeep"
+    (legacy_dir / "models").mkdir(parents=True)
+    (legacy_dir / "models" / "marker.bin").write_bytes(b"weights")
+    (legacy_dir / "config.json").write_text(
+        json.dumps({
+            "version": "1.0.9",
+            "ai": {"model_folder": str(legacy_dir / "models")},
+            "remote": {"enabled": False, "recorded_explicitly": True, "bonjour_name": "GFramekeep PC"},
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("VHOTPOT_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+
+    resolved = get_default_data_dir()
+    assert resolved == (local_app / "vHotpot").resolve()
+    assert resolved.is_dir()
+    assert not legacy_dir.exists()
+    assert leftover.is_dir()
+    assert (resolved / "models" / "marker.bin").is_file()
+
+    cs = ConfigStore()
+    assert cs.data_dir == resolved
+    assert Path(cs.config.ai.model_folder) == (resolved / "models").resolve()
+    assert cs.config.remote.bonjour_name == "vHotpot PC"
+
+
+def test_legacy_fkenc_superuser_asset_still_decrypts(tmp_path: Path):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from vhotpot.crypto import (
+        LEGACY_VHENC_MAGIC,
+        derive_superuser_keys,
+        generate_salt,
+        read_profile_asset,
+        resolve_encrypted_asset_path,
+    )
+
+    keys = derive_superuser_keys("CorrectHorse99!", generate_salt())
+    plain = b"\xff\xd8\xff\xe0LEGACY_SUPERUSER_PREVIEW"
+    aad = b"superuser:thumb:1:v1_secret.jpg"
+    nonce = b"\x11" * 12
+    blob = LEGACY_VHENC_MAGIC + nonce + AESGCM(keys.preview_key).encrypt(nonce, plain, aad)
+    legacy_path = tmp_path / "v1_secret.jpg.fkenc"
+    legacy_path.write_bytes(blob)
+
+    resolved = resolve_encrypted_asset_path(tmp_path / "v1_secret.jpg")
+    assert resolved == legacy_path
+    assert read_profile_asset(resolved, profile="superuser", preview_key=keys.preview_key, aad_label="thumb:1:v1_secret.jpg") == plain

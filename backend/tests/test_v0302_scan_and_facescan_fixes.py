@@ -1,4 +1,4 @@
-"""Regression tests for GFramekeep 0.30.2 Folder Scan & Face Scanning audit fixes (all 15 findings)."""
+"""Regression tests for vHotpot 0.30.2 Folder Scan & Face Scanning audit fixes (all 15 findings)."""
 from __future__ import annotations
 
 import subprocess
@@ -12,17 +12,17 @@ import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from framekeep.api import FramekeepRuntime
-from framekeep.grouping import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.grouping import (
     FACE_DETECTOR_SCAN_REV,
     auto_group_saved_faces,
     run_face_scan_job,
     scan_video_faces,
 )
-from framekeep.media import find_ffmpeg_binary
-from framekeep.scanner import scan_sources
-from framekeep.sheets import generate_screenshot_sheet
-from framekeep.thumbnails import (
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.scanner import scan_sources
+from vhotpot.sheets import generate_screenshot_sheet
+from vhotpot.thumbnails import (
     FaceEngine,
     discover_sidecars_for_video,
     extract_frame_at,
@@ -53,7 +53,7 @@ def _unit(seed: int, dim: int = 128) -> np.ndarray:
 
 def test_0302_01_cancel_face_scan_does_not_shatter_groups(tmp_path: Path) -> None:
     """Cancelling run_face_scan_job or auto_group_saved_faces must never split existing groups."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -82,7 +82,7 @@ def test_0302_01_cancel_face_scan_does_not_shatter_groups(tmp_path: Path) -> Non
 
 def test_0302_02_single_video_exception_does_not_abort_face_scan_job(tmp_path: Path, monkeypatch: Any) -> None:
     """One video raising inside scan_video_faces must be recorded in video_errors while others continue."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         now = time.time()
@@ -91,7 +91,7 @@ def test_0302_02_single_video_exception_does_not_abort_face_scan_job(tmp_path: P
             v1 = int(conn.execute("INSERT INTO videos (source_id, path, filename, title, ext, size_bytes, mtime_ns, quick_hash, probe_status, duration, is_missing, added_at, updated_at) VALUES (?, ?, 'bad.mp4', 'bad', 'mp4', 100, 1, 'q', 'ok', 150, 0, ?, ?)", (sid, str(tmp_path / "bad.mp4"), now, now)).lastrowid)
             v2 = int(conn.execute("INSERT INTO videos (source_id, path, filename, title, ext, size_bytes, mtime_ns, quick_hash, probe_status, duration, is_missing, added_at, updated_at) VALUES (?, ?, 'ok.mp4', 'ok', 'mp4', 100, 1, 'q', 'ok', 150, 0, ?, ?)", (sid, str(tmp_path / "ok.mp4"), now, now)).lastrowid)
 
-        import framekeep.grouping as gmod
+        import vhotpot.grouping as gmod
         orig = gmod.scan_video_faces
 
         def _flaky(**kw: Any) -> dict[str, Any]:
@@ -118,7 +118,7 @@ def test_0302_03_nested_source_rejected_and_cross_source_no_crash(tmp_path: Path
     child.mkdir(parents=True)
     _make_mp4(child / "clip.mp4", 122.0)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         r_parent = client.post("/api/sources", json={"path": str(parent)})
@@ -142,7 +142,7 @@ def test_0302_04_offline_face_scan_rescans_after_drive_reconnect(tmp_path: Path)
     """Offline face scan stamps :offline before :det0292 so reconnect automatically scans video frames."""
     ext_dir = tmp_path / "ext"
     _make_mp4(ext_dir / "ext.mp4", 122.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -197,7 +197,7 @@ def test_0302_06_deleted_sidecar_sheet_clears_videos_sheet_path(tmp_path: Path) 
     sheet_file = lib / "scene_a-sheet.jpg"
     Image.new("RGB", (640, 1400), (30, 40, 50)).save(sheet_file)
 
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -225,7 +225,7 @@ def test_0302_07_changed_video_invalidates_generated_sheet_and_ai_tags(tmp_path:
     lib = tmp_path / "lib"
     vp = lib / "clip.mp4"
     _make_mp4(vp, 122.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -258,7 +258,7 @@ def test_0302_08_full_rescan_runs_duplicates_and_ai_reanalysis_without_thumb_blo
     lib = tmp_path / "lib"
     _make_mp4(lib / "a.mp4", 122.0)
     _make_mp4(lib / "b.mp4", 122.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         client.post("/api/sources", json={"path": str(lib)})
@@ -287,7 +287,7 @@ def test_0302_08_full_rescan_runs_duplicates_and_ai_reanalysis_without_thumb_blo
 
 def test_0302_09_empty_frame_detection_avoids_15_call_explosion(tmp_path: Path) -> None:
     """When SCRFD is active, an empty frame runs <= 6 SCRFD calls and 0 YuNet calls."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         fe = rt.face_engine
         blank = np.full((720, 1280, 3), 120, dtype=np.uint8)
@@ -328,7 +328,7 @@ def test_0302_10_db_read_not_starved_during_scan_and_sheet_generation(tmp_path: 
     """Concurrent db.read() queries must stay fast (< 50 ms) during scan_sources and generate_screenshot_sheet."""
     lib = tmp_path / "lib"
     _make_mp4(lib / "clip.mp4", 125.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -364,7 +364,7 @@ def test_0302_11_single_videocapture_for_thumbnails_and_ffmpeg_fallback(tmp_path
     """generate_thumbnails_for_video opens VideoCapture ONCE; extract_frame_at falls back to FFmpeg when OpenCV fails."""
     vp = tmp_path / "clip.mp4"
     _make_mp4(vp, 125.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -416,7 +416,7 @@ def test_0302_12_face_rescan_prunes_orphaned_crop_files(tmp_path: Path) -> None:
         check=True,
         timeout=60,
     )
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -442,7 +442,7 @@ def test_0302_13_sheet_only_face_scan_and_vision_toggle_skip_video_redecode(tmp_
     """Adding a sheet to an already-scanned video opens 0 VideoCapture handles; toggling use_vision_for_faces skips video re-decode."""
     lib = tmp_path / "lib"
     _make_mp4(lib / "v.mp4", 122.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         with db.tx() as conn:
@@ -478,7 +478,7 @@ def test_0302_13_sheet_only_face_scan_and_vision_toggle_skip_video_redecode(tmp_
 
 def test_0302_14_single_flight_exclusive_group_rejects_overlapping_scans(tmp_path: Path) -> None:
     """Overlapping folder_scan or face_scan jobs must be rejected with HTTP 409 Conflict."""
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         db = rt.db_for("default")
         started = threading.Event()

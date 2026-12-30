@@ -235,7 +235,7 @@ describe('UI Audit Round 5 optimizations & fixes', () => {
       }
       if (url.includes('/playback') && init?.method === 'PUT') {
         const headers = new Headers(init.headers);
-        playbackWrites.push({ url, profile: headers.get('X-Framekeep-Profile') });
+        playbackWrites.push({ url, profile: headers.get('X-VHotpot-Profile') });
         return jsonResp({ ok: true });
       }
       if (url.includes('/revoke')) return jsonResp({ ok: true });

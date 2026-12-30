@@ -10,9 +10,9 @@ import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 
-from framekeep.api import FramekeepRuntime
-from framekeep.media import find_ffmpeg_binary
-from framekeep.thumbnails import (
+from vhotpot.api import VHotpotRuntime
+from vhotpot.media import find_ffmpeg_binary
+from vhotpot.thumbnails import (
     INITIAL_KEEP_COUNT,
     _crop_face_oriented_thumb,
     build_initial_sample_positions,
@@ -94,7 +94,7 @@ def test_generate_and_detail_hide_duplicate_face_thumbnails(tmp_path: Path) -> N
     lib = tmp_path / "lib"
     video_path = lib / "clip.mp4"
     _make_mp4(video_path, 125.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         client.post("/api/sources", json={"path": str(lib)})
@@ -168,7 +168,7 @@ def test_face_scan_timestamps_refresh_video_details_thumbnails(tmp_path: Path) -
     lib = tmp_path / "lib"
     video_path = lib / "clip.mp4"
     _make_mp4(video_path, 125.0)
-    rt = FramekeepRuntime(data_dir=tmp_path / "data")
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
     try:
         client = TestClient(rt.app)
         client.post("/api/sources", json={"path": str(lib)})

@@ -11,13 +11,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from framekeep import SCHEMA_VERSION
-from framekeep.config import ConfigStore
-from framekeep.db import ProfileDatabase
-from framekeep.grouping import _emb_to_bytes, auto_group_saved_faces
-from framekeep.grouping_adapter import collect_training_pairs, train_adapter
-from framekeep.incremental_grouping import incremental_group_saved_faces
-from framekeep.vector_index import VectorIndex, rebuild_index_from_db
+from vhotpot import SCHEMA_VERSION
+from vhotpot.config import ConfigStore
+from vhotpot.db import ProfileDatabase
+from vhotpot.grouping import _emb_to_bytes, auto_group_saved_faces
+from vhotpot.grouping_adapter import collect_training_pairs, train_adapter
+from vhotpot.incremental_grouping import incremental_group_saved_faces
+from vhotpot.vector_index import VectorIndex, rebuild_index_from_db
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = Path("/tmp/gfk-audit-out/olivetti_emb.npz")
