@@ -31,13 +31,13 @@ def _make_app_and_client(tmp_path: Path) -> tuple[VHotpotRuntime, TestClient]:
 
 def test_v102_version_schema_indexes_and_actress_rename_changelog(tmp_path: Path) -> None:
     assert APP_VERSION == "1.0.9"
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
 
     db = ProfileDatabase("default", tmp_path / "default" / "catalogue.db", encrypted=False)
     try:
         with db.read() as conn:
             ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            assert ver == 17
+            assert ver == 18
 
             indexes = {
                 row[0]

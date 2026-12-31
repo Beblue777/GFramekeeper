@@ -40,10 +40,10 @@ def _with_cos(base: np.ndarray, target_cos: float, seed: int) -> np.ndarray:
 
 
 def test_schema_fresh_and_15_to_16(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
     db = ProfileDatabase("default", tmp_path / "fresh.db", encrypted=False)
     try:
-        assert db.schema_version == 17
+        assert db.schema_version == 18
         with db.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             cols = {r[1] for r in conn.execute("PRAGMA table_info(face_observations)")}
@@ -66,7 +66,7 @@ def test_schema_fresh_and_15_to_16(tmp_path: Path) -> None:
     raw.close()
     migrated = ProfileDatabase("default", db_path, encrypted=False)
     try:
-        assert migrated.schema_version == 17
+        assert migrated.schema_version == 18
         with migrated.read() as conn:
             names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "face_scan_queue" in names

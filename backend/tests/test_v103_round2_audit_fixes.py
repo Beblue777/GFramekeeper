@@ -58,7 +58,7 @@ def _seed_actress(db, name: str = "Test Actress", cover_rel: str | None = None) 
 
 def test_version_and_schema():
     assert APP_VERSION == "1.0.9"
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
 
 
 def test_cors_exposes_etag_and_content_disposition(tmp_path: Path):

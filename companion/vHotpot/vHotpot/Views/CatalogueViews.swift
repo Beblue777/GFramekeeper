@@ -2068,6 +2068,7 @@ struct CompanionActressesView: View {
     @State private var reviewMergedCount = 0
     @State private var reviewDifferentCount = 0
     @State private var reviewSkippedCount = 0
+    @State private var lastReviewHistoryID: Int?
     @State private var renamingActress: ActressDTO?
     @State private var renameDraft = ""
     @State private var notice: String?
@@ -2330,6 +2331,28 @@ struct CompanionActressesView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
+                            if let compare = pair.compare_pairs, !compare.isEmpty {
+                                VStack(spacing: 6) {
+                                    ForEach(Array(compare.enumerated()), id: \.offset) { _, row in
+                                        HStack(spacing: 8) {
+                                            AuthenticatedRemoteImage(
+                                                path: row.crop_a.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                                contentMode: .fill,
+                                                alignment: .top
+                                            )
+                                            .frame(width: 56, height: 56)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            AuthenticatedRemoteImage(
+                                                path: row.crop_b.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                                contentMode: .fill,
+                                                alignment: .top
+                                            )
+                                            .frame(width: 56, height: 56)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        }
+                                    }
+                                }
+                            }
 
                             HStack(alignment: .top, spacing: 14) {
                                 VStack(spacing: 6) {
@@ -2461,7 +2484,27 @@ struct CompanionActressesView: View {
                                     .buttonStyle(.bordered)
                                     .disabled(reviewResolveBusy)
                                 }
+                                Button("Partly the same") {
+                                    showReviewSheet = false
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(reviewResolveBusy)
                             }
+                            .gesture(
+                                DragGesture(minimumDistance: 40)
+                                    .onEnded { value in
+                                        guard !reviewResolveBusy else { return }
+                                        if value.translation.width > 60 {
+                                            if pair.named_a == true && pair.named_b == true && pair.name_a != pair.name_b {
+                                                namedReview = pair
+                                            } else {
+                                                Task { await resolveSuggestedMerge(pair, action: "same_person") }
+                                            }
+                                        } else if value.translation.width < -60 {
+                                            Task { await resolveSuggestedMerge(pair, action: "different") }
+                                        }
+                                    }
+                            )
                             HStack {
                                 Button("Previous") {
                                     if idx == 0 { changeReviewPage(reviewPage - 1, last: true) }
@@ -2473,8 +2516,14 @@ struct CompanionActressesView: View {
                                     else { selectReviewIndex(idx + 1) }
                                 }.disabled(reviewResolveBusy || (idx + 1 >= suggestedMerges.count && reviewPage == reviewPages))
                             }
-                            Text(reviewingSkipped ? "Skipped pairs do not train grouping until you decide." : "Not Sure moves this pair to Skipped. Next moves on without deciding.")
+                            Text(reviewingSkipped ? "Skipped pairs do not train grouping until you decide." : "Not Sure parks this pair. Swipe right for Same, left for Different.")
                                 .font(.caption)
+                            if lastReviewHistoryID != nil {
+                                Button("Undo last decision") {
+                                    Task { await undoLastReview() }
+                                }
+                                .font(.caption)
+                            }
                             if reviewCount > 0 {
                                 Text("\(reviewCount) reviewed · \(reviewMergedCount) merged · \(reviewDifferentCount) different · \(reviewSkippedCount) skipped")
                                     .font(.caption2)
@@ -2801,7 +2850,7 @@ struct CompanionActressesView: View {
         var crops: [String] = []
         for crop in [primary].compactMap({ $0 }) + (extras ?? []) where !crop.isEmpty && !crops.contains(crop) {
             crops.append(crop)
-            if crops.count == 4 { break }
+            if crops.count == 6 { break }
         }
         return crops
     }
@@ -2851,6 +2900,26 @@ struct CompanionActressesView: View {
         }
     }
 
+    private func undoLastReview() async {
+        guard let historyID = lastReviewHistoryID, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["history_id": historyID])
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/grouping/review/undo",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            lastReviewHistoryID = nil
+            await loadSuggestedMerges()
+            await load(forceSync: true)
+        } catch {
+            reviewLoadFailed = true
+        }
+    }
+
     private func resolveSuggestedMerge(_ pair: SuggestedMergeDTO, action: String, winnerID: Int? = nil) async {
         guard suggestedMerges.indices.contains(reviewIndex), suggestedMerges[reviewIndex] == pair else { return }
         guard !reviewResolveBusy, !reviewLoading, !reviewLoadFailed, let client = appState.apiClient, let tok = appState.sessionToken else { return }
@@ -2867,7 +2936,7 @@ struct CompanionActressesView: View {
                 if let winnerID { payload["winner_id"] = winnerID }
             }
             let body = try JSONSerialization.data(withJSONObject: payload)
-            let _: ResolveSuggestedMergeResponse = try await client.request(
+            let resolved: ResolveSuggestedMergeResponse = try await client.request(
                 path: "/api/actresses/suggested-merges/\(pair.id)/resolve",
                 method: "POST",
                 body: body,
@@ -2875,6 +2944,7 @@ struct CompanionActressesView: View {
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
             )
+            lastReviewHistoryID = resolved.history_id
             guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             if action != "restore" { reviewCount += 1 }
             if action == "same_person" { reviewMergedCount += 1 }

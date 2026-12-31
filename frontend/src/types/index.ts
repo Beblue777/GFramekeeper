@@ -98,6 +98,18 @@ export interface VideoItem {
   centroid_sim?: number | null;
   is_outlier?: boolean;
   centroid_crop_rel?: string | null;
+  group_rule?: string;
+  group_rule_label?: string;
+  matched_crop?: string | null;
+  match_score?: number | null;
+  faces?: Array<{
+    observation_id: number;
+    actress_id: number | null;
+    crop_asset_rel: string;
+    pose_yaw?: number;
+    pose_pitch?: number;
+    det_score?: number;
+  }>;
 }
 
 export interface ThumbnailCandidate {
@@ -213,6 +225,31 @@ export interface SuggestedMerge {
   crops_b?: string[];
   video_a?: { id: number; filename: string; title: string } | null;
   video_b?: { id: number; filename: string; title: string } | null;
+  uncertainty?: number;
+  compare_pairs?: Array<{
+    crop_a: string | null;
+    crop_b: string | null;
+    pose_delta?: number | null;
+  }>;
+}
+
+export interface ReviewHistoryItem {
+  id: number;
+  kind: string;
+  suggestion_id?: number | null;
+  actress_a?: number | null;
+  actress_b?: number | null;
+  created_at: number;
+  reversed: boolean;
+}
+
+export interface ReviewLearningStats {
+  new_labels: number;
+  retrain_recommended: boolean;
+  label_counter_text: string;
+  wrong_merge_corrections_this_week: number;
+  videos_auto_assigned: number;
+  videos_corrected: number;
 }
 
 export interface SavedCollection {

@@ -63,7 +63,7 @@ def _perturb(base: np.ndarray, rng: np.random.Generator, target_cos: float) -> n
 
 def test_029_version_bundled_packs_and_real_onnx_inference(tmp_path: Path):
     assert APP_VERSION == "1.0.9"
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
 
     rt = VHotpotRuntime(data_dir=tmp_path / "d029")
     try:

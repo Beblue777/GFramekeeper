@@ -672,6 +672,29 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ALTER TABLE grouping_adapter ADD COLUMN dim INTEGER NOT NULL DEFAULT 0",
         ],
     ),
+    (
+        18,
+        "Close-match review history, undo snapshots, and Different-pair evidence",
+        [
+            "ALTER TABLE borderline_suggestions ADD COLUMN decision_score REAL",
+            "ALTER TABLE borderline_suggestions ADD COLUMN decision_evidence REAL",
+            """
+            CREATE TABLE IF NOT EXISTS grouping_review_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                suggestion_id INTEGER,
+                actress_a INTEGER,
+                actress_b INTEGER,
+                video_ids_json TEXT,
+                observation_ids_json TEXT,
+                snapshot_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                reversed_at REAL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_review_history_created ON grouping_review_history(created_at DESC, id DESC)",
+        ],
+    ),
 ]
 
 

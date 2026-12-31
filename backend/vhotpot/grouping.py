@@ -349,24 +349,50 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
     for (a, b), pair in sorted(best.items(), key=lambda item: -_priority(item[1])):
         if len(eligible) >= MAX_BORDERLINE_PAIRS:
             break
-        if conn.execute(
+        excluded = conn.execute(
             "SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? LIMIT 1",
             (a, b),
-        ).fetchone():
-            continue
+        ).fetchone()
         ra = conn.execute("SELECT id FROM actresses WHERE id = ?", (a,)).fetchone()
         rb = conn.execute("SELECT id FROM actresses WHERE id = ?", (b,)).fetchone()
         if not ra or not rb:
             continue
         existing = conn.execute(
-            "SELECT id, status FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
+            "SELECT * FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
             (a, b),
         ).fetchone()
-        if existing and str(existing["status"]) in ("different", "skipped", "same"):
+        if existing and str(existing["status"]) in ("skipped", "same"):
             continue
-        eligible.append((_priority(pair), a, b, pair, existing))
+        reopen_different = False
+        if existing and str(existing["status"]) == "different":
+            from .review_ops import different_evidence_changed, pair_prototype_similarity
+            new_score = float(pair.get("score") or 0.0)
+            new_evidence = pair_prototype_similarity(conn, a, b)
+            keys = existing.keys()
+            stored_score = existing["decision_score"] if "decision_score" in keys else None
+            stored_evidence = existing["decision_evidence"] if "decision_evidence" in keys else None
+            if stored_score is None:
+                stored_score = existing["score"]
+            if not different_evidence_changed(
+                new_score=new_score,
+                new_evidence=new_evidence,
+                decision_score=stored_score,
+                decision_evidence=stored_evidence,
+            ):
+                continue
+            reopen_different = True
+        elif excluded:
+            continue
+        if excluded and not reopen_different:
+            continue
+        eligible.append((_priority(pair), a, b, pair, existing, reopen_different))
 
-    for _prio, a, b, pair, existing in eligible:
+    for _prio, a, b, pair, existing, reopen_different in eligible:
+        if reopen_different:
+            conn.execute(
+                "DELETE FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? AND reason = 'manual_separation' AND COALESCE(video_id, 0) = 0",
+                (a, b),
+            )
         if existing:
             conn.execute(
                 """
@@ -570,9 +596,8 @@ def list_borderline_suggestions(
                (SELECT COUNT(*) FROM videos v WHERE v.primary_actress_id = s.actress_b AND v.probe_status = 'ok' AND v.is_missing = 0) AS videos_b
         {_REVIEWABLE_PAIRS} {by_id}
         ORDER BY s.score DESC, s.id ASC
-        LIMIT ? OFFSET ?
         """,
-        ("skipped" if skipped else "pending", *params, REVIEW_PAGE_SIZE, (max(page, 1) - 1) * REVIEW_PAGE_SIZE),
+        ("skipped" if skipped else "pending", *params),
     ).fetchall()
     if not rows:
         return []
@@ -599,7 +624,7 @@ def list_borderline_suggestions(
                        ROW_NUMBER() OVER (PARTITION BY actress_id ORDER BY video_rank, quality DESC, first_id) AS rn
                 FROM per_video
             )
-            SELECT actress_id, crop_asset_rel FROM ranked WHERE rn <= 4 ORDER BY actress_id, rn
+            SELECT actress_id, crop_asset_rel FROM ranked WHERE rn <= 6 ORDER BY actress_id, rn
             """,
             chunk,
         ):
@@ -669,6 +694,13 @@ def list_borderline_suggestions(
             for side, aid in (("a", actress_a), ("b", actress_b))
             for key, value in portraits(aid, r[f"crop_{side}"]).items()
         }
+        from .review_ops import match_crops_by_pose, review_uncertainty
+        pose_a = _crop_pose_rows(conn, actress_a, evidence.get("crops_a") or [])
+        pose_b = _crop_pose_rows(conn, actress_b, evidence.get("crops_b") or [])
+        compare_pairs = match_crops_by_pose(pose_a, pose_b)
+        evidence["compare_pairs"] = compare_pairs
+        evidence["crop_poses_a"] = pose_a
+        evidence["crop_poses_b"] = pose_b
         # Derive the same revision for a paged read and a single-pair check in the write transaction.
         snapshot = json.dumps([dict(r), evidence], sort_keys=True)
         revision = hashlib.sha256(snapshot.encode()).hexdigest()
@@ -685,11 +717,36 @@ def list_borderline_suggestions(
             "score": float(r["score"]),
             "reason": r["reason"],
             "reason_label": humanize_borderline_reason(str(r["reason"] or "")),
+            "uncertainty": review_uncertainty(float(r["score"]), str(r["reason"] or "")),
             **evidence,
             "revision": revision,
             "created_at": r["created_at"],
         })
+    if suggestion_id is None:
+        from .review_ops import cluster_review_pairs
+        items = cluster_review_pairs(items)
+        start = (max(page, 1) - 1) * REVIEW_PAGE_SIZE
+        items = items[start:start + REVIEW_PAGE_SIZE]
     return items
+
+
+def _crop_pose_rows(conn: Any, actress_id: int, crops: list[str]) -> list[dict[str, Any]]:
+    rows = []
+    for crop in crops:
+        pose = conn.execute(
+            """
+            SELECT pose_yaw, pose_pitch FROM face_observations
+            WHERE actress_id = ? AND crop_asset_rel = ?
+            ORDER BY det_score DESC, id LIMIT 1
+            """,
+            (actress_id, crop),
+        ).fetchone()
+        rows.append({
+            "crop": crop,
+            "yaw": float(pose["pose_yaw"] or 0.0) if pose else 0.0,
+            "pitch": float(pose["pose_pitch"] or 0.0) if pose else 0.0,
+        })
+    return rows
 
 
 def library_pipeline_status(conn: Any) -> dict[str, Any]:
@@ -838,6 +895,15 @@ def resolve_borderline_suggestion(
             "UPDATE borderline_suggestions SET status = 'different', reason = ?, resolved_at = ? WHERE id = ?",
             (base_reason, now, suggestion_id),
         )
+        try:
+            from .review_ops import pair_prototype_similarity
+            evidence = pair_prototype_similarity(conn, a, b)
+            conn.execute(
+                "UPDATE borderline_suggestions SET decision_score = ?, decision_evidence = ? WHERE id = ?",
+                (float(row["score"] or 0.0), float(evidence or 0.0), suggestion_id),
+            )
+        except Exception:
+            pass
         result["status"] = "different"
         return result
 
@@ -6209,6 +6275,11 @@ def merge_actress_records(
         remap_borderline_after_merges(conn, [(winner_id, absorbed_id, 0.0)], {absorbed_id})
     conn.execute("DELETE FROM actresses WHERE id = ?", (absorbed_id,))
     cleanup_orphaned_borderline_suggestions(conn)
+    try:
+        from .review_ops import refresh_pending_scores_for_actress
+        refresh_pending_scores_for_actress(conn, winner_id)
+    except Exception:
+        pass
     return {"winner_id": winner_id, "absorbed_id": absorbed_id, "merged": True}
 
 

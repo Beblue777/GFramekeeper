@@ -246,7 +246,7 @@ def test_index_search_survives_mixed_dims(tmp_path: Path) -> None:
 
 
 def test_schema_upgrades_from_13_15_16(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
     for start, drops in (
         (13, ["grouping_merge_events", "grouping_calibration_labels", "actress_prototypes", "grouping_adapter", "face_scan_queue"]),
         (15, ["actress_prototypes", "grouping_adapter", "face_scan_queue"]),
@@ -263,7 +263,7 @@ def test_schema_upgrades_from_13_15_16(tmp_path: Path) -> None:
         raw.close()
         migrated = ProfileDatabase("default", db_path, encrypted=False)
         try:
-            assert migrated.schema_version == 17
+            assert migrated.schema_version == 18
             with migrated.read() as conn:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(grouping_adapter)")}
             assert "dim" in cols
