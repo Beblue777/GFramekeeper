@@ -4,6 +4,31 @@ Updated 31 December 2026. Google Antigravity and OpenAI Codex share this workspa
 
 ## Start here
 
+### Close Match Review upgrades and wrong-group flagging, 31 December 2026
+
+**Completed** — Built on the existing Close Match Review, Skipped queue, revision checks, survivor-name/alias flow, batch removal, and adapter v5 learning loop. Schema is now **18** (fresh init and 17→18 covered). Version stays 1.0.9 / companion build 1009. No packaging.
+
+Already present and left in place: larger paired previews, Pending/Skipped paging, revision/stale-decision checks, named-card survivor choice with alias retention, Not sure as the existing skip/park action, multi-select removal, outlier badges/filter, keyboard repeat protection, and companion review/batch-remove parity.
+
+New work:
+- Side-by-side compare now returns up to 6 pose-matched crops, score, and the suggestion reason.
+- Pending/Skipped queues sort by uncertainty and keep pairs that share an actress consecutive. Bulk accept for clearly same (`score >= 0.60`) or clearly different (`score <= 0.47`) requires one confirm and still rejects stale revisions.
+- Same / Different / Not sure / Split / flag write `grouping_review_history` snapshots. Undo toast and History reverse a decision and restore cards, exclusions, and training rows.
+- **Partly the same** opens Split actress pre-filled. **Not sure** still parks to Skipped.
+- After a merge, remaining pairs that touch the winner are re-scored from current prototypes. A Different pair stays closed unless score rises by **0.08** and prototype evidence rises by **0.06**.
+- Actress detail can sort least-similar first, flag multi-select Not this person / Move to… / Make new actress, click a co-star face so only that person's observations move, show why a video was grouped, and offer Also likely wrong after a flag.
+- Desktop `X` / `M` / `N` ignore repeats and typing. Companion review cards swipe right/left; video rows have swipe actions.
+- Review shows the new-label counter and weekly correction stats. Flags feed the existing adapter path; calibration holdout labels stay untouched.
+- Restored the missing `@app.post("/api/actresses/{actress_id}/reference-face")` decorator so reference-face upload is registered again.
+
+Files: `backend/vhotpot/{__init__,db,api,grouping,review_ops}.py`, `backend/tests/test_review_upgrade.py` plus schema-pin updates, `frontend/src/components/ActressesView.tsx`, `frontend/src/types/index.ts`, `frontend/src/styles/theme.css`, `frontend/src/test/{ui-review-upgrade,catalogue-ux}.test.tsx`, `companion/vHotpot/vHotpot/Models/Models.swift`, `companion/vHotpot/vHotpot/Views/{CatalogueViews,ActressAndMediaViews}.swift`.
+
+**Current State** — Targeted backend review/schema/grouping tests: 52 passed. Full backend pytest on this Linux VM: 363 passed, 2 skipped, 18 failed because bundled ONNX packs, CUDA/NVENC, and related host fixtures are missing. Frontend Vitest: 68 passed. `tsc && vite build` succeeded. Live preview confirmed compare, outlier-first, and flag panel. Swift was reviewed only; this host cannot compile Xcode.
+
+**Next Step** — On Windows, open Actresses → Review close matches, try Same/Different/Not sure/Partly the same, Undo, History, and bulk accept. On an actress card, sort least similar first, multi-select Move/New, click a co-star face, and confirm Also likely wrong. Compile the companion in Xcode and check swipe on a review card and a video row. Restart the desktop worker so schema 18 migrates.
+
+**Watchouts** — Keep `project.pbxproj` unchanged. Old clients can still resolve without a revision. Calibration labels stay isolated from review/flag feedback. Super User HKDF labels stay `framekeep-superuser-*`. No packaging.
+
 ### vHotpot 1.0.9 packages, 31 December 2026
 
 **Completed** — Rebuilt the Windows installer, cumulative patch ZIP, and companion Xcode ZIP from the current 1.0.9 working tree, including the review, audit, and UI follow-ups after `b49efef`. Those follow-ups and their regression tests were then committed together. Previous `dist/` artifacts were backed up to `.toolchains/dist-vhotpot-1.0.9-pre-package/`. Frontend production build, `scripts/build_tauri.ps1 -RunTests -Release`, and `scripts/package_release.py` all completed. Version stays 1.0.9, companion build 1009, schema 17.

@@ -507,8 +507,18 @@ struct VideoDTO: Codable, Identifiable, Hashable, Sendable {
     let rejected_tags: [String]?
     let centroid_sim: Double?
     let is_outlier: Bool?
+    let group_rule_label: String?
+    let matched_crop: String?
+    let match_score: Double?
+    let faces: [VideoFaceDTO]?
     let added_at: Double?
     let updated_at: Double?
+}
+
+struct VideoFaceDTO: Codable, Hashable, Sendable {
+    let observation_id: Int
+    let actress_id: Int?
+    let crop_asset_rel: String
 }
 
 struct BatchSeparateResponse: Codable, Sendable {
@@ -545,6 +555,14 @@ struct SuggestedMergeDTO: Codable, Identifiable, Hashable, Sendable {
     let crops_b: [String]?
     let video_a: SuggestedMergeVideoDTO?
     let video_b: SuggestedMergeVideoDTO?
+    let uncertainty: Double?
+    let compare_pairs: [CompareCropPairDTO]?
+}
+
+struct CompareCropPairDTO: Codable, Hashable, Sendable {
+    let crop_a: String?
+    let crop_b: String?
+    let pose_delta: Double?
 }
 
 struct SuggestedMergesResponse: Codable, Sendable {
@@ -561,6 +579,46 @@ struct ResolveSuggestedMergeResponse: Codable, Sendable {
     let id: Int
     let action: String
     let status: String
+    let history_id: Int?
+    let label_counter_text: String?
+}
+
+struct ReviewHistoryItemDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let kind: String
+    let reversed: Bool
+}
+
+struct ReviewHistoryResponse: Codable, Sendable {
+    let items: [ReviewHistoryItemDTO]
+    let new_labels: Int?
+    let label_counter_text: String?
+    let wrong_merge_corrections_this_week: Int?
+    let videos_auto_assigned: Int?
+    let videos_corrected: Int?
+}
+
+struct FlagVideosResponse: Codable, Sendable {
+    let history_id: Int?
+    let learning_recorded: Bool?
+    let label_counter_text: String?
+    let also_likely_wrong: [LikelyWrongVideoDTO]?
+}
+
+struct LikelyWrongVideoDTO: Codable, Hashable, Sendable {
+    let video_id: Int
+    let title: String
+    let score: Double
+}
+
+struct MoveTargetDTO: Codable, Hashable, Sendable {
+    let actress_id: Int
+    let name: String
+    let score: Double
+}
+
+struct MoveTargetsResponse: Codable, Sendable {
+    let items: [MoveTargetDTO]
 }
 
 struct KeywordFacetDTO: Codable, Hashable, Identifiable, Sendable {

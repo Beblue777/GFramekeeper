@@ -217,7 +217,7 @@ describe('Actress suggested merge review', () => {
     fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowRight' });
     fireEvent.keyDown(screen.getByTestId('suggested-merge-card'), { key: 'ArrowLeft' });
     expect(resolves).toEqual([]);
-    fireEvent.click(screen.getByRole('button', { name: 'Not sure yet' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Not sure' }));
     await waitFor(() => expect(resolves).toEqual([{ action: 'skip', expected_pair: [1, 2] }]));
   });
 });

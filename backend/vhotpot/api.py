@@ -94,6 +94,19 @@ from .grouping import (
     run_face_scan_job,
     unpin_anchor_face,
 )
+from .review_ops import (
+    apply_split_with_history,
+    bulk_resolve_reviews,
+    flag_actress_videos,
+    flag_face_observation,
+    grouping_reason_for_video,
+    list_review_history,
+    rank_move_targets,
+    resolve_review_with_history,
+    review_learning_stats,
+    undo_review_history,
+    video_face_crops,
+)
 from .jobs import JobManager
 from .lan_server import CompanionLANServer, check_windows_firewall_rule, request_windows_firewall_allow
 from .media import check_source_root_availability
@@ -400,6 +413,28 @@ class SuggestedMergeResolveReq(BaseModel):
     expected_revision: Optional[str] = None
     winner_id: Optional[int] = None
     from_skipped: bool = False
+
+
+class SuggestedMergeBulkReq(BaseModel):
+    items: list[dict[str, Any]]
+    confirm: bool = False
+
+
+class ReviewUndoReq(BaseModel):
+    history_id: Optional[int] = None
+
+
+class ActressVideoFlagReq(BaseModel):
+    video_ids: list[int]
+    action: str
+    target_actress_id: Optional[int] = None
+    new_name: Optional[str] = None
+
+
+class ActressFaceFlagReq(BaseModel):
+    action: str
+    target_actress_id: Optional[int] = None
+    new_name: Optional[str] = None
 
 
 class SeparateVideosBatchReq(BaseModel):
@@ -3194,6 +3229,15 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             item["crop_b"] = _norm_rel(item.get("crop_b"))
             item["crops_a"] = [_norm_rel(c) for c in (item.get("crops_a") or []) if _norm_rel(c)]
             item["crops_b"] = [_norm_rel(c) for c in (item.get("crops_b") or []) if _norm_rel(c)]
+            for pair in item.get("compare_pairs") or []:
+                if pair.get("crop_a"):
+                    pair["crop_a"] = _norm_rel(pair["crop_a"])
+                if pair.get("crop_b"):
+                    pair["crop_b"] = _norm_rel(pair["crop_b"])
+            for side in ("a", "b"):
+                for pose in item.get(f"crop_poses_{side}") or []:
+                    if pose.get("crop"):
+                        pose["crop"] = _norm_rel(pose["crop"])
         return {
             "items": items, "count": len(items), "total": total, "page": page, "pages": pages,
             "pending_total": pending_total, "skipped_total": skipped_total,
@@ -3212,7 +3256,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         try:
             with db.tx() as conn:
-                result = resolve_borderline_suggestion(
+                result = resolve_review_with_history(
                     conn,
                     suggestion_id,
                     (req.action or "").strip(),
@@ -3232,7 +3276,95 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
             except Exception:
                 pass
+        with db.read() as conn:
+            result.update(review_learning_stats(conn))
         return result
+
+    @app.post("/api/actresses/suggested-merges/bulk-resolve")
+    def bulk_resolve_suggested_merges(
+        req: SuggestedMergeBulkReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = bulk_resolve_reviews(
+                    conn,
+                    req.items,
+                    confirm=bool(req.confirm),
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "bulk_resolve_suggested_merges"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+        except Exception:
+            pass
+        with db.read() as conn:
+            result.update(review_learning_stats(conn))
+        return result
+
+    @app.get("/api/grouping/review/history")
+    def get_review_history(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            items = list_review_history(conn)
+            stats = review_learning_stats(conn)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "items": items, **stats}
+
+    @app.post("/api/grouping/review/undo")
+    def post_review_undo(
+        req: ReviewUndoReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = undo_review_history(conn, req.history_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "undo_review"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+        except Exception:
+            pass
+        with db.read() as conn:
+            result.update(review_learning_stats(conn))
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
+
+    @app.get("/api/grouping/review/stats")
+    def get_review_stats(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            stats = review_learning_stats(conn)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, **stats}
 
     @app.post("/api/actresses/{actress_id}/anchors")
     def pin_actress_anchor(
@@ -3322,6 +3454,17 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             video["centroid_sim"] = info.get("centroid_sim")
             video["is_outlier"] = bool(info.get("is_outlier"))
             video["centroid_crop_rel"] = info.get("crop_asset_rel")
+        with db.read() as conn:
+            faces = video_face_crops(conn, [int(v["id"]) for v in videos])
+            for video in videos:
+                video["faces"] = faces.get(int(video["id"]), [])
+                video.update(grouping_reason_for_video(conn, actress_id, video))
+                if video.get("matched_crop"):
+                    video["matched_crop"] = _norm_rel(video.get("matched_crop"))
+                for face in video["faces"]:
+                    face["crop_asset_rel"] = _norm_rel(face.get("crop_asset_rel"))
+                if video.get("centroid_crop_rel"):
+                    video["centroid_crop_rel"] = _norm_rel(video.get("centroid_crop_rel"))
         pinned_obs = {a["observation_id"] for a in anchors if a.get("observation_id") is not None}
         pinned_crops = {a.get("crop_asset_rel") for a in anchors if a.get("crop_asset_rel")}
         for portrait in portraits:
@@ -3582,7 +3725,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         try:
             with db.tx() as conn:
-                result = apply_actress_split(
+                result = apply_split_with_history(
                     conn,
                     actress_id,
                     req.clusters,
@@ -3666,6 +3809,98 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         result["profile"] = ctx.profile
         result["epoch"] = ctx.epoch
         return result
+
+    @app.get("/api/actresses/{actress_id}/videos/{video_id}/move-targets")
+    def get_actress_move_targets(
+        actress_id: int,
+        video_id: int,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        with db.read() as conn:
+            items = rank_move_targets(conn, actress_id, video_id)
+        return {"profile": ctx.profile, "epoch": ctx.epoch, "items": items}
+
+    @app.post("/api/actresses/{actress_id}/videos/flag")
+    def flag_actress_videos_endpoint(
+        actress_id: int,
+        req: ActressVideoFlagReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = flag_actress_videos(
+                    conn,
+                    actress_id,
+                    req.video_ids,
+                    (req.action or "").strip(),
+                    target_actress_id=req.target_actress_id,
+                    new_name=req.new_name,
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "flag_actress_videos"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+        except Exception:
+            pass
+        with db.read() as conn:
+            result.update(review_learning_stats(conn))
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
+
+    @app.post("/api/actresses/{actress_id}/faces/{observation_id}/flag")
+    def flag_actress_face_endpoint(
+        actress_id: int,
+        observation_id: int,
+        req: ActressFaceFlagReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = flag_face_observation(
+                    conn,
+                    actress_id,
+                    observation_id,
+                    (req.action or "").strip() or "not_this_person",
+                    target_actress_id=req.target_actress_id,
+                    new_name=req.new_name,
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "flag_actress_face"})
+        try:
+            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+        except Exception:
+            pass
+        with db.read() as conn:
+            result.update(review_learning_stats(conn))
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
+
+    @app.post("/api/actresses/{actress_id}/reference-face")
     async def upload_reference_face(
         actress_id: int,
         request: Request,

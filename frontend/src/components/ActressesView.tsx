@@ -19,6 +19,8 @@ import {
   type PageSize,
   type PortraitCandidate,
   type ProfileId,
+  type ReviewHistoryItem,
+  type ReviewLearningStats,
   type SourceFolder,
   type SplitClusterPreview,
   type SuggestedMerge,
@@ -27,7 +29,7 @@ import {
 
 type ActressSortBy = 'videos' | 'name' | 'recent';
 type ActressNamedFilter = 'all' | 'named' | 'unnamed';
-type NoticeState = { kind: 'info' | 'success' | 'error'; text: string } | null;
+type NoticeState = { kind: 'info' | 'success' | 'error'; text: string; undoHistoryId?: number } | null;
 
 const MAX_ANCHOR_FACES = 5;
 
@@ -51,7 +53,7 @@ function ReviewSide({ pair, side, profile, onOpenVideo, onInspect }: {
   const count = pair[`videos_${side}`];
   const crops = Array.from(new Set([pair[`crop_${side}`], ...(pair[`crops_${side}`] ?? [])]))
     .filter((crop): crop is string => !!crop && !unavailable.includes(crop))
-    .slice(0, 4);
+    .slice(0, 6);
   const preview = selected && crops.includes(selected) ? selected : crops[0];
   const source = pair[`crop_videos_${side}`]?.[preview];
   const video = source ?? pair[`video_${side}`];
@@ -191,6 +193,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [learningNotice, setLearningNotice] = useState<{ count: number; message: string } | null>(null);
   const [anchorBusy, setAnchorBusy] = useState(false);
   const [outliersOnly, setOutliersOnly] = useState(false);
+  const [outlierFirst, setOutlierFirst] = useState(false);
+  const [flagBusy, setFlagBusy] = useState(false);
+  const [movePanelOpen, setMovePanelOpen] = useState(false);
+  const [moveTargets, setMoveTargets] = useState<Array<{ actress_id: number; name: string; score: number }>>([]);
+  const [newActressName, setNewActressName] = useState('');
+  const [alsoLikelyWrong, setAlsoLikelyWrong] = useState<Array<{ video_id: number; title: string; score: number; crop_asset_rel?: string | null }>>([]);
+  const [focusedVideoId, setFocusedVideoId] = useState<number | null>(null);
+  const [selectedFace, setSelectedFace] = useState<{ videoId: number; observationId: number } | null>(null);
   const [editingNotes, setEditingNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
 
@@ -219,6 +229,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [teachBusy, setTeachBusy] = useState(false);
   const [teachNotice, setTeachNotice] = useState('');
   const [adapterNote, setAdapterNote] = useState('');
+  const [reviewHistory, setReviewHistory] = useState<ReviewHistoryItem[]>([]);
+  const [learningStats, setLearningStats] = useState<ReviewLearningStats | null>(null);
+  const [bulkConfirm, setBulkConfirm] = useState<'same_person' | 'different' | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const [aliasDraft, setAliasDraft] = useState('');
   const [actressViewMode, setActressViewMode] = useState<'small' | 'medium' | 'large' | 'list'>(() => {
@@ -389,7 +403,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     queueRequest.current++;
     setResolveBusy(true);
     try {
-      await apiRequest(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
+      const resolved = await apiRequest<{ history_id?: number; label_counter_text?: string }>(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
         method: 'POST',
         body: JSON.stringify({
           action, expected_pair: [pair.actress_a, pair.actress_b], expected_revision: pair.revision,
@@ -405,15 +419,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       }));
       invalidateProfileCache(profile);
       if (action === 'same_person') refreshGallery();
+      void loadReviewMeta();
+      const undoHistoryId = resolved?.history_id;
       if (action === 'same_person' || action === 'different') {
         setNotice({
           kind: 'success',
+          undoHistoryId,
           text: action === 'same_person'
             ? 'Merged the cards and saved your decision for the next grouping run.'
             : 'Kept as different people. Auto Grouping will keep these cards separate.',
         });
       } else {
-        setNotice({ kind: 'success', text: action === 'skip' ? 'Moved to Skipped. You can review this pair later.' : 'Returned to Pending.' });
+        setNotice({
+          kind: 'success',
+          undoHistoryId: action === 'skip' ? undoHistoryId : undefined,
+          text: action === 'skip' ? 'Parked as Not sure. You can review this pair later.' : 'Returned to Pending.',
+        });
       }
     } catch (err: any) {
       if (session === reviewSession.current) setNotice({ kind: 'error', text: err?.message || 'Could not confirm the decision. Check the refreshed queue.' });
@@ -423,6 +444,127 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         setReviewLoading(true);
         setResolveBusy(false);
       }
+    }
+  };
+
+  const loadReviewMeta = async () => {
+    try {
+      const [history, stats] = await Promise.all([
+        apiRequest<{ items: ReviewHistoryItem[] } & ReviewLearningStats>('/api/grouping/review/history'),
+        apiRequest<ReviewLearningStats>('/api/grouping/review/stats'),
+      ]);
+      setReviewHistory(history.items || []);
+      setLearningStats(stats);
+    } catch {
+      /* keep the last stats if the worker is briefly unavailable */
+    }
+  };
+
+  const undoReview = async (historyId?: number) => {
+    try {
+      await apiRequest('/api/grouping/review/undo', {
+        method: 'POST',
+        body: JSON.stringify({ history_id: historyId ?? null }),
+      });
+      invalidateProfileCache(profile);
+      setNotice({ kind: 'success', text: 'Reversed the last grouping decision.' });
+      setReviewRefresh((n) => n + 1);
+      refreshGallery();
+      if (selectedActressId) await loadDetail(selectedActressId);
+      void loadReviewMeta();
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Could not undo that decision.' });
+    }
+  };
+
+  const openPartlySame = async (pair: SuggestedMerge) => {
+    const actressId = pair.videos_a >= pair.videos_b ? pair.actress_a : pair.actress_b;
+    onSelectActress(actressId);
+    try {
+      const preview = await apiRequest<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null }>(
+        `/api/actresses/${actressId}/split-preview`,
+      );
+      setSplitPreview(preview);
+      setSplitOpen(true);
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Could not open Split actress for this pair.' });
+    }
+  };
+
+  const applyFlag = async (action: 'not_this_person' | 'move' | 'new_actress', targetId?: number) => {
+    if (!detail) return;
+    setFlagBusy(true);
+    try {
+      let res: { also_likely_wrong?: Array<{ video_id: number; title: string; score: number }>; history_id?: number; label_counter_text?: string };
+      if (selectedFace) {
+        res = await apiRequest(`/api/actresses/${detail.actress.id}/faces/${selectedFace.observationId}/flag`, {
+          method: 'POST',
+          body: JSON.stringify({ action, target_actress_id: targetId, new_name: newActressName || undefined }),
+        });
+      } else {
+        const ids = selectedVideoIds.length ? selectedVideoIds : (focusedVideoId ? [focusedVideoId] : []);
+        res = await apiRequest(`/api/actresses/${detail.actress.id}/videos/flag`, {
+          method: 'POST',
+          body: JSON.stringify({
+            video_ids: ids,
+            action,
+            target_actress_id: targetId,
+            new_name: newActressName || undefined,
+          }),
+        });
+      }
+      invalidateProfileCache(profile);
+      setAlsoLikelyWrong(res.also_likely_wrong || []);
+      setSelectedVideoIds([]);
+      setSelectedFace(null);
+      setMovePanelOpen(false);
+      await loadDetail(detail.actress.id);
+      setNotice({
+        kind: 'success',
+        undoHistoryId: res.history_id,
+        text: res.label_counter_text ? `Saved the correction. ${res.label_counter_text}` : 'Saved the correction for Auto Grouping.',
+      });
+      void loadReviewMeta();
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Could not flag the selected videos.' });
+    } finally {
+      setFlagBusy(false);
+    }
+  };
+
+  const bulkResolveClearPairs = async (action: 'same_person' | 'different') => {
+    const clear = suggested.filter((pair) => (
+      action === 'same_person' ? pair.score >= 0.60 : pair.score <= 0.47
+    ));
+    if (!clear.length) {
+      setNotice({ kind: 'info', text: action === 'same_person' ? 'No clearly same pairs on this page.' : 'No clearly different pairs on this page.' });
+      setBulkConfirm(null);
+      return;
+    }
+    setResolveBusy(true);
+    try {
+      await apiRequest('/api/actresses/suggested-merges/bulk-resolve', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirm: true,
+          items: clear.map((pair) => ({
+            id: pair.id,
+            action,
+            expected_pair: [pair.actress_a, pair.actress_b],
+            expected_revision: pair.revision,
+            from_skipped: showSkipped || undefined,
+          })),
+        }),
+      });
+      invalidateProfileCache(profile);
+      setNotice({ kind: 'success', text: `Applied ${clear.length} clear ${action === 'same_person' ? 'same' : 'different'} decisions.` });
+      setBulkConfirm(null);
+      setReviewRefresh((n) => n + 1);
+      void loadReviewMeta();
+    } catch (err: any) {
+      setNotice({ kind: 'error', text: err?.message || 'Bulk review was rejected. Reload and try again.' });
+    } finally {
+      setResolveBusy(false);
     }
   };
 
@@ -775,9 +917,20 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     return (
       <div className={cls} role={notice.kind === 'error' ? 'alert' : 'status'} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
         <span>{notice.text}</span>
-        <button className="btn-quiet" onClick={() => setNotice(null)} aria-label="Dismiss notice">
-          <X size={14} />
-        </button>
+        <span style={{ display: 'flex', gap: 8 }}>
+          {notice.undoHistoryId ? (
+            <button
+              className="btn-quiet"
+              data-testid="undo-review-decision"
+              onClick={() => void undoReview(notice.undoHistoryId)}
+            >
+              Undo
+            </button>
+          ) : null}
+          <button className="btn-quiet" onClick={() => setNotice(null)} aria-label="Dismiss notice">
+            <X size={14} />
+          </button>
+        </span>
       </div>
     );
   };
@@ -884,6 +1037,35 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     </>
   );
 
+  useEffect(() => {
+    if (selectedActressId === null || !detail || reviewOpen || splitOpen || helpOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const tag = target?.tagName?.toUpperCase() || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (movePanelOpen && (e.key === 'Escape')) return;
+      const key = e.key.toLowerCase();
+      if (key !== 'x' && key !== 'm' && key !== 'n') return;
+      e.preventDefault();
+      if (key === 'x') void applyFlag('not_this_person');
+      else if (key === 'm') {
+        const first = selectedVideoIds[0] || focusedVideoId || detail.videos[0]?.id;
+        if (!first) return;
+        void apiRequest<{ items: Array<{ actress_id: number; name: string; score: number }> }>(
+          `/api/actresses/${detail.actress.id}/videos/${first}/move-targets`,
+        ).then((res) => {
+          setMoveTargets(res.items || []);
+          setMovePanelOpen(true);
+        }).catch((err: any) => setNotice({ kind: 'error', text: err?.message || 'Could not rank move targets' }));
+      } else if (key === 'n') {
+        setMovePanelOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedActressId, detail, reviewOpen, splitOpen, helpOpen, movePanelOpen, selectedVideoIds, focusedVideoId, selectedFace, newActressName]);
+
   // ---- Actress Drill-Down View ----
   if (selectedActressId !== null && !detail) {
     return (
@@ -911,7 +1093,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     const a = detail.actress;
     const anchorFaces = detail.anchor_faces || [];
     const outlierCount = detail.videos.filter((v) => v.is_outlier).length;
-    const visibleVideos = outliersOnly && outlierCount > 0 ? detail.videos.filter((v) => v.is_outlier) : detail.videos;
+    const visibleVideos = (() => {
+      const base = outliersOnly && outlierCount > 0 ? detail.videos.filter((v) => v.is_outlier) : [...detail.videos];
+      if (!outlierFirst) return base;
+      return base.sort((a, b) => (a.centroid_sim ?? 1) - (b.centroid_sim ?? 1));
+    })();
     const notesText = a.notes || '';
 
     return (
@@ -1366,6 +1552,13 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 <AlertTriangle size={13} /> Outliers only ({outlierCount})
               </button>
             )}
+            <button
+              className={outlierFirst ? 'btn-primary' : ''}
+              data-testid="toggle-outlier-first"
+              onClick={() => setOutlierFirst((prev) => !prev)}
+            >
+              {outlierFirst ? 'Least similar first' : 'Sort least similar first'}
+            </button>
           </div>
         </div>
 
@@ -1510,6 +1703,35 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       </span>
                     )}
                   </div>
+                  {(v.group_rule_label || v.matched_crop) && (
+                    <div className="video-group-why" data-testid={`group-why-${v.id}`}>
+                      {v.group_rule_label || 'Assigned to this actress'}
+                      {typeof v.match_score === 'number' ? ` · ${v.match_score.toFixed(2)}` : ''}
+                      {v.matched_crop ? (
+                        <img src={assetUrl(profile, v.matched_crop)} alt="" className="video-matched-face" />
+                      ) : null}
+                    </div>
+                  )}
+                  {(v.faces || []).length > 0 && (
+                    <div className="video-face-row" data-testid={`video-faces-${v.id}`}>
+                      {(v.faces || []).map((face) => (
+                        <button
+                          type="button"
+                          key={face.observation_id}
+                          className={`review-crop-btn${selectedFace?.observationId === face.observation_id ? ' is-active' : ''}`}
+                          data-testid={`face-crop-${face.observation_id}`}
+                          title="Flag this face"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedFace({ videoId: v.id, observationId: face.observation_id });
+                            setFocusedVideoId(v.id);
+                          }}
+                        >
+                          <img src={assetUrl(profile, face.crop_asset_rel)} alt="" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <button
                     className={v.is_outlier ? 'btn-danger' : 'btn-quiet'}
                     style={{ fontSize: 11.5, padding: '3px 8px', alignSelf: 'flex-start', marginTop: 4 }}
@@ -1578,7 +1800,33 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 }
               }}
             >
-              {batchSeparateBusy ? 'Removing…' : 'Remove from this actress'}
+              {batchSeparateBusy ? 'Removing…' : 'Not this person'}
+            </button>
+            <button
+              data-testid="batch-move-videos"
+              disabled={flagBusy || batchSeparateBusy}
+              onClick={async () => {
+                const first = selectedVideoIds[0];
+                if (!first) return;
+                try {
+                  const res = await apiRequest<{ items: Array<{ actress_id: number; name: string; score: number }> }>(
+                    `/api/actresses/${a.id}/videos/${first}/move-targets`,
+                  );
+                  setMoveTargets(res.items || []);
+                  setMovePanelOpen(true);
+                } catch (err: any) {
+                  setNotice({ kind: 'error', text: err?.message || 'Could not rank move targets' });
+                }
+              }}
+            >
+              Move to…
+            </button>
+            <button
+              data-testid="batch-new-actress"
+              disabled={flagBusy || batchSeparateBusy}
+              onClick={() => setMovePanelOpen(true)}
+            >
+              Make new actress
             </button>
             <button
               disabled={batchSeparateBusy}
@@ -1589,6 +1837,61 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             >
               Clear
             </button>
+          </div>
+        )}
+
+        {(movePanelOpen || selectedFace) && (
+          <div className="panel flag-panel" data-testid="actress-flag-panel">
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <strong>{selectedFace ? 'Flag this face' : 'Move or split selected videos'}</strong>
+              <button className="btn-quiet" onClick={() => { setMovePanelOpen(false); setSelectedFace(null); }} aria-label="Close flag panel"><X size={14} /></button>
+            </div>
+            {moveTargets.length > 0 && (
+              <div className="flag-target-list">
+                {moveTargets.map((target) => (
+                  <button
+                    key={target.actress_id}
+                    data-testid={`move-target-${target.actress_id}`}
+                    disabled={flagBusy}
+                    onClick={() => void applyFlag(selectedFace ? 'move' : 'move', target.actress_id)}
+                  >
+                    {target.name} · {target.score.toFixed(2)}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+              <input
+                value={newActressName}
+                onChange={(e) => setNewActressName(e.target.value)}
+                placeholder="New actress name (optional)"
+                aria-label="New actress name"
+              />
+              <button data-testid="flag-not-this-person" disabled={flagBusy} onClick={() => void applyFlag('not_this_person')}>
+                Not this person
+              </button>
+              <button data-testid="flag-new-actress" disabled={flagBusy} onClick={() => void applyFlag('new_actress')}>
+                Make new actress
+              </button>
+            </div>
+          </div>
+        )}
+
+        {alsoLikelyWrong.length > 0 && (
+          <div className="panel" data-testid="also-likely-wrong-panel">
+            <strong>Also likely wrong</strong>
+            <p style={{ color: 'var(--text-secondary)', fontSize: 12.5 }}>These videos share the same face or grouping rule.</p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {alsoLikelyWrong.map((item) => (
+                <button
+                  key={item.video_id}
+                  data-testid={`also-wrong-${item.video_id}`}
+                  onClick={() => setSelectedVideoIds((prev) => prev.includes(item.video_id) ? prev : [...prev, item.video_id])}
+                >
+                  {item.title} · {item.score.toFixed(2)}
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1732,6 +2035,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 setReviewIndex(0);
                 setReviewStats({ reviewed: 0, merged: 0, different: 0, skipped: 0 });
                 setReviewOpen(true);
+                void loadReviewMeta();
               }}
             >
               {reviewOpen ? 'Hide matches' : `Review close matches${pendingTotal ? ` (${pendingTotal})` : skippedTotal ? ` (${skippedTotal} skipped)` : ''}`}
@@ -1761,6 +2065,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   {reviewStats.reviewed} reviewed · {reviewStats.merged} merged · {reviewStats.different} different · {reviewStats.skipped} skipped
                 </span>
               )}
+              <button className="btn-quiet" data-testid="review-history-toggle" onClick={() => { setHistoryOpen((v) => !v); void loadReviewMeta(); }}>History</button>
               <button className="btn-quiet" onClick={() => setReviewOpen(false)} aria-label="Close review"><X size={16} /></button>
             </div>
           </div>
@@ -1776,6 +2081,37 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </div>
             <span>{showSkipped ? 'Skipped pairs stay out of training until you decide.' : 'Same merges the cards immediately. Different keeps them apart.'}</span>
           </div>
+          {learningStats && (
+            <div className="review-stats-line" data-testid="review-learning-stats">
+              <span>{learningStats.label_counter_text}</span>
+              <span>{learningStats.wrong_merge_corrections_this_week} wrong-merge corrections this week</span>
+              <span>{learningStats.videos_auto_assigned} auto-assigned · {learningStats.videos_corrected} corrected</span>
+            </div>
+          )}
+          <div className="review-bulk-row">
+            <button data-testid="bulk-accept-same" disabled={resolveBusy || reviewLoading} onClick={() => setBulkConfirm('same_person')}>Accept clearly same</button>
+            <button data-testid="bulk-accept-different" disabled={resolveBusy || reviewLoading} onClick={() => setBulkConfirm('different')}>Accept clearly different</button>
+          </div>
+          {bulkConfirm && (
+            <div className="panel" data-testid="bulk-confirm-dialog" role="dialog" aria-label="Confirm bulk review">
+              <p>Apply {bulkConfirm === 'same_person' ? 'Same person' : 'Different people'} to every clearly matching pair on this page? Stale revisions will be rejected.</p>
+              <button className="btn-primary" onClick={() => void bulkResolveClearPairs(bulkConfirm)}>Confirm</button>
+              <button onClick={() => setBulkConfirm(null)}>Cancel</button>
+            </div>
+          )}
+          {historyOpen && (
+            <div className="panel" data-testid="review-history-list">
+              <strong>Review history</strong>
+              {reviewHistory.length === 0 ? <p>No decisions recorded yet.</p> : reviewHistory.map((item) => (
+                <div key={item.id} className="review-history-row">
+                  <span>{item.kind} · #{item.id}</span>
+                  {!item.reversed && (
+                    <button data-testid={`undo-history-${item.id}`} onClick={() => void undoReview(item.id)}>Reverse</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           {reviewLoading && !suggested.length ? <p role="status">Loading close matches…</p> : reviewError ? (
             <div role="alert">{reviewError} <button disabled={reviewLoading} onClick={() => setReviewRefresh((n) => n + 1)}>Reload matches</button></div>
           ) : suggested.length === 0 ? (
@@ -1827,6 +2163,16 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                         pair={pair} side={side} profile={profile} onInspect={onSelectActress} onOpenVideo={onOpenVideo} />
                     ))}
                   </div>
+                  {(pair.compare_pairs || []).length > 0 && (
+                    <div className="review-pose-compare" data-testid="review-pose-compare">
+                      {(pair.compare_pairs || []).map((row, index) => (
+                        <div key={`${pair.id}-pose-${index}`} className="review-pose-row">
+                          {row.crop_a ? <img src={assetUrl(profile, row.crop_a)} alt="" /> : <span />}
+                          {row.crop_b ? <img src={assetUrl(profile, row.crop_b)} alt="" /> : <span />}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {nameChoice === pair ? (
                     <div className="review-name-warning" role="group" aria-label="Choose primary name">
                       <strong>Which name should the merged card keep?</strong> The other name becomes an alias.
@@ -1845,10 +2191,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       <div className="review-decisions">
                         <button className="btn-primary" disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'same_person')}>Same person</button>
                         <button disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'different')}>Different people</button>
+                        <button disabled={reviewLoading || resolveBusy} onClick={() => void openPartlySame(pair)}>Partly the same</button>
                         {showSkipped ? (
                           <button disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'restore')}>Return to pending</button>
                         ) : (
-                          <button title="Move to Skipped without training" disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'skip')}>Not sure yet</button>
+                          <button title="Park this pair for later without training" disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'skip')}>Not sure</button>
                         )}
                         <button disabled={reviewLoading || resolveBusy || (clampedIdx <= 0 && reviewPage === 1)} onClick={() => moveReview(-1)}>Previous</button>
                         <button disabled={reviewLoading || resolveBusy || (clampedIdx >= suggested.length - 1 && reviewPage >= reviewPages)} onClick={() => moveReview(1)}>Next</button>
@@ -1982,7 +2329,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       }
                     }}
                   >
-                    {label === 'same' ? 'Same person' : label === 'different' ? 'Different people' : 'Not sure yet'}
+                    {label === 'same' ? 'Same person' : label === 'different' ? 'Different people' : 'Not sure'}
                   </button>
                 ))}
               </div>

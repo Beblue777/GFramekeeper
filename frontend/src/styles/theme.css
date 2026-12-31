@@ -3181,6 +3181,57 @@ button.password-eye-btn:hover:not(:disabled) {
   color: var(--text-secondary);
 }
 
+.review-pose-compare {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.review-pose-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.review-pose-row img {
+  width: 100%;
+  max-height: 72px;
+  object-fit: cover;
+  object-position: center 18%;
+  border-radius: 8px;
+  background: var(--bg-media-well);
+}
+.review-stats-line, .review-bulk-row, .review-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin: 8px 0;
+}
+.video-group-why {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.video-matched-face, .video-face-row img {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 6px;
+}
+.video-face-row, .flag-target-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.flag-panel { margin-top: 12px; }
+
 .help-grouping-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
