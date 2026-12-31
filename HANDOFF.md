@@ -41,9 +41,9 @@ Artifacts in `dist/`:
 - `vHotpotCompanion-1.0.9-Xcode.zip` SHA-256 `5b97577c55052c1b0429e71d2f2f5c7b8ff4d32ea8cf6110474e7771e738368b`
 - `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
 
-**Next Step** — Close any running vHotpot window, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS.
+**Next Step** — Close any running vHotpot window, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS. The next packaging run must bump the version first: app `1.0.10`, companion build `1010`, and matching installer, patch, and Xcode ZIP names. Keep schema `17` unless the database schema itself changes.
 
-**Watchouts** — The packages keep version 1.0.9, so the version number alone does not distinguish them from earlier 31 December builds. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install. Missing linker debug symbols were nonfatal. This commit was not pushed.
+**Watchouts** — These packages keep version 1.0.9, so the version number alone does not distinguish them from earlier 31 December builds. From the next package onward, increase the version appropriately instead of rebuilding under the same number. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install. Missing linker debug symbols were nonfatal. This commit was not pushed. Commit `4abadb3` recorded the subject as `Co-authored-by:` because the commit message quoting failed.
 
 ### Catalogue tagging and face pipeline audit, 31 December 2026
 
