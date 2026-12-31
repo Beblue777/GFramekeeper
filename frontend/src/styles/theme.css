@@ -3093,6 +3093,55 @@ button.password-eye-btn:hover:not(:disabled) {
   line-height: 1.45;
 }
 
+.review-queues {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.review-queues .segmented-glass { font-variant-numeric: tabular-nums; }
+.review-position, .review-decisions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+.review-position strong { color: var(--accent-strong); }
+.review-position span:last-child { margin-left: auto; font-variant-numeric: tabular-nums; }
+.review-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.review-comparison > div {
+  background: var(--bg-surface-muted);
+  border: 1px solid var(--border-hairline);
+  padding: 12px;
+  border-radius: var(--radius-md);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.review-comparison .review-portrait {
+  display: block;
+  width: min(100%, clamp(140px, 23vh, 228px));
+  aspect-ratio: 1;
+  margin: 8px auto 6px;
+  border-radius: 12px;
+  object-fit: contain;
+  background: var(--bg-media-well);
+}
+.review-comparison .media-placeholder.review-portrait { display: grid; place-items: center; }
+.review-comparison .review-crop-row { justify-content: center; flex-wrap: wrap; margin-bottom: 6px; }
+.review-comparison button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.review-video, .review-name-warning { font-size: 12px; color: var(--text-secondary); }
+.review-video button { padding: 0; text-decoration: underline; font-size: inherit; }
+.review-name-warning { margin-top: 8px; font-weight: 600; }
+.review-decisions { gap: 6px; margin-top: 12px; }
+.review-decisions button:nth-child(4) { margin-left: auto; }
+.review-action-help kbd { font-weight: 600; color: var(--text-primary); }
 .review-crop-row {
   display: flex;
   gap: 6px;
@@ -3105,6 +3154,23 @@ button.password-eye-btn:hover:not(:disabled) {
   object-fit: cover;
   object-position: center 18%;
   border-radius: 6px;
+}
+
+.review-crop-btn {
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
+}
+
+.review-crop-btn:hover {
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.35));
+}
+
+.review-crop-btn.is-active {
+  border-color: var(--accent-primary);
 }
 
 .review-action-help {

@@ -696,6 +696,9 @@ pub fn run() {
                 }
                 let mut needs_respawn = false;
                 if let Ok(mut guard) = ws.child.lock() {
+                    if ws.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if let Some(ref mut ch) = *guard {
                         if let Ok(Some(_)) = ch.try_wait() {
                             *guard = None;
@@ -709,7 +712,7 @@ pub fn run() {
                     }
                 }
                 if needs_respawn {
-                    if restarts >= 5 {
+                    if ws.shutting_down.load(Ordering::SeqCst) || restarts >= 5 {
                         break;
                     }
                     restarts += 1;

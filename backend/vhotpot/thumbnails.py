@@ -1503,7 +1503,11 @@ class FaceEngine:
                 if masks.ndim == 3 and masks.shape[0] == len(chunk):
                     oval = _get_xseg_oval_mask(masks.shape[1], masks.shape[2])
                     for i in range(len(chunk)):
-                        out[start + i] = round(float(np.clip(np.mean(masks[i][oval]), 0.0, 1.0)), 4)
+                        if not np.all(np.isfinite(masks[i])):
+                            continue
+                        val = float(np.mean(masks[i][oval]))
+                        if math.isfinite(val):
+                            out[start + i] = round(float(np.clip(val, 0.0, 1.0)), 4)
                     continue
             except Exception:
                 pass
@@ -1568,7 +1572,11 @@ class FaceEngine:
                     ex = np.exp(g)
                     probs = ex[:, 0] / (np.sum(ex, axis=1) + 1e-12)
                     for i in range(len(chunk)):
-                        out[start + i] = round(float(probs[i]), 4)
+                        if not np.all(np.isfinite(g[i])):
+                            continue
+                        prob = float(probs[i])
+                        if math.isfinite(prob):
+                            out[start + i] = round(prob, 4)
                     continue
             except Exception:
                 pass

@@ -218,6 +218,13 @@ def cluster_groups_global_graph(
                 id_a, id_b = id_of[src_i], id_of[dst_j]
                 bkey = _canon_pair(id_a, id_b)
                 if bkey not in borderline_seen and bkey not in excl and not _is_distinct_named(src_i, dst_j):
+                    sface_sim = _sface_anchor_sim(src_i, dst_j)
+                    if _roles_contradict(groups[src_i].female_prob, groups[dst_j].female_prob) and sface_sim < 0.72:
+                        return
+                    if is_512 and sface_sim < GRAPH_SFACE_SANITY and sc < 0.60:
+                        return
+                    if _pair_backbone_conflict(groups, src_i, dst_j, sface_sim):
+                        return
                     borderline_seen.add(bkey)
                     crop_i = groups[src_i].best_crop_ref
                     crop_j = groups[dst_j].best_crop_ref
@@ -228,6 +235,7 @@ def cluster_groups_global_graph(
                         "score": round(sc, 4),
                         "crop_a": ca,
                         "crop_b": cb,
+                        "is_512": is_512,
                         "reason": "graph_borderline",
                     })
             return
@@ -600,10 +608,11 @@ def cluster_groups_global_graph(
                 "anchor_sim": sface_sc,
                 "consensus_sim": score,
             })
-    # Exclude pairs that ended up merged into the same community from borderline suggestions.
+    # Exclude pairs that ended up merged into the same community or VLM-vetoed from borderline suggestions.
     borderline_pairs = [
         bp for bp in borderline_pairs
         if labels[index[bp["actress_a"]]] != labels[index[bp["actress_b"]]]
+        and _canon_pair(bp["actress_a"], bp["actress_b"]) not in excl
     ]
     final_clusters: dict[int, list[int]] = {}
     for members in final.values():

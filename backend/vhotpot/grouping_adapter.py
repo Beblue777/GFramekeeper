@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
+from collections import Counter
 from typing import Any, Optional
 
 import numpy as np
 
 MIN_SAME_LABELS = 6
 MIN_DIFF_LABELS = 6
-ADAPTER_VERSION = 3
+ADAPTER_VERSION = 5
 SPACES = ("adaface", "w600k", "sface")
 SPACE_DIM = {"adaface": 512, "w600k": 512, "sface": 128}
 SPACE_COL = {"adaface": "emb_adaface", "w600k": "emb_w600k", "sface": "embedding"}
@@ -37,12 +39,35 @@ def _filter_clean_rows(rows: list[Any]) -> list[dict[str, Any]]:
     return clean if clean else dicts
 
 
-def _actress_embs_by_space(conn: Any, actress_id: int) -> dict[str, np.ndarray]:
+def _valid_embedding(blob: Any, space: str) -> Optional[np.ndarray]:
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != 4 * SPACE_DIM[space]:
+        return None
+    vec = np.frombuffer(blob, dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if np.isfinite(norm) and norm > 1e-8 else None
+
+
+def _centroids(rows: list[Any]) -> dict[str, np.ndarray]:
+    pool = _filter_clean_rows(rows) if rows and "det_score" in dict(rows[0]) else [dict(r) for r in rows]
+    out: dict[str, np.ndarray] = {}
+    for sp in SPACES:
+        vecs = [v for row in pool if (v := _valid_embedding(row.get(SPACE_COL[sp]), sp)) is not None]
+        if vecs:
+            mean = np.mean(vecs, axis=0)
+            if np.linalg.norm(mean) > 1e-8:
+                out[sp] = _l2(mean)
+    return out
+
+
+def _actress_embs_by_space(
+    conn: Any, actress_id: int, held_out: frozenset[int] = frozenset(), *,
+    source_videos: Optional[set[int]] = None,
+) -> dict[str, np.ndarray]:
     """Return multi-observation L2-normalized centroid per backbone space."""
     try:
         rows = conn.execute(
             """
-            SELECT embedding, emb_w600k, emb_adaface,
+            SELECT video_id, embedding, emb_w600k, emb_adaface,
                    det_score, sharpness, pose_yaw, pose_pitch, bbox_json,
                    occlusion_score, detector_kind
             FROM face_observations
@@ -54,58 +79,49 @@ def _actress_embs_by_space(conn: Any, actress_id: int) -> dict[str, np.ndarray]:
     except Exception:
         rows = conn.execute(
             """
-            SELECT embedding, emb_w600k, emb_adaface FROM face_observations
+            SELECT video_id, embedding, emb_w600k, emb_adaface FROM face_observations
             WHERE actress_id = ? AND eligible_cross_video = 1
             ORDER BY det_score DESC LIMIT 32
             """,
             (actress_id,),
         ).fetchall()
-    pool = _filter_clean_rows(rows) if (rows and "det_score" in dict(rows[0])) else [dict(r) for r in rows]
-    out: dict[str, np.ndarray] = {}
-    for sp in SPACES:
-        col = SPACE_COL[sp]
-        vecs = [_l2(np.frombuffer(r[col], dtype=np.float32)) for r in pool if r.get(col)]
-        if vecs:
-            dim = vecs[0].shape[0]
-            same_dim = [v for v in vecs if v.shape[0] == dim]
-            if same_dim:
-                out[sp] = _l2(np.mean(np.stack(same_dim, axis=0), axis=0))
-    return out
+    usable = [r for r in rows if r["video_id"] not in held_out]
+    if source_videos is not None:
+        source_videos.update(int(r["video_id"]) for r in usable if r["video_id"])
+    return _centroids(usable)
 
 
 def _video_embs_by_space(conn: Any, video_id: int) -> dict[str, np.ndarray]:
+    """Return L2-normalized centroid per space, preferring the video's primary actress observations."""
+    rows: list[Any] = []
     try:
         rows = conn.execute(
             """
-            SELECT embedding, emb_w600k, emb_adaface,
-                   det_score, sharpness, pose_yaw, pose_pitch, bbox_json,
-                   occlusion_score, detector_kind
-            FROM face_observations
-            WHERE video_id = ? AND eligible_cross_video = 1
-            ORDER BY det_score DESC LIMIT 16
+            SELECT fo.embedding, fo.emb_w600k, fo.emb_adaface,
+                   fo.det_score, fo.sharpness, fo.pose_yaw, fo.pose_pitch, fo.bbox_json,
+                   fo.occlusion_score, fo.detector_kind
+            FROM face_observations fo
+            JOIN videos v ON v.id = fo.video_id
+            WHERE fo.video_id = ? AND fo.eligible_cross_video = 1
+              AND v.primary_actress_id IS NOT NULL
+              AND fo.actress_id = v.primary_actress_id
+            ORDER BY fo.det_score DESC LIMIT 16
             """,
             (video_id,),
         ).fetchall()
     except Exception:
+        # Older observation schemas may lack quality columns. Keep the identity constraint.
         rows = conn.execute(
             """
-            SELECT embedding, emb_w600k, emb_adaface FROM face_observations
-            WHERE video_id = ? AND eligible_cross_video = 1
-            ORDER BY det_score DESC LIMIT 16
+            SELECT fo.embedding, fo.emb_w600k, fo.emb_adaface
+            FROM face_observations fo JOIN videos v ON v.id = fo.video_id
+            WHERE fo.video_id = ? AND fo.eligible_cross_video = 1
+              AND fo.actress_id = v.primary_actress_id
+            ORDER BY fo.det_score DESC LIMIT 16
             """,
             (video_id,),
         ).fetchall()
-    pool = _filter_clean_rows(rows) if (rows and "det_score" in dict(rows[0])) else [dict(r) for r in rows]
-    out: dict[str, np.ndarray] = {}
-    for sp in SPACES:
-        col = SPACE_COL[sp]
-        vecs = [_l2(np.frombuffer(r[col], dtype=np.float32)) for r in pool if r.get(col)]
-        if vecs:
-            dim = vecs[0].shape[0]
-            same_dim = [v for v in vecs if v.shape[0] == dim]
-            if same_dim:
-                out[sp] = _l2(np.mean(np.stack(same_dim, axis=0), axis=0))
-    return out
+    return _centroids(rows)
 
 
 def _emit_matching_space_pairs(
@@ -125,18 +141,47 @@ def _emit_matching_space_pairs(
         pairs.append({"a": ea, "b": eb, "same": same, "space": sp, "source": source})
 
 
+def _review_video_ids(reason: str) -> tuple[int, int]:
+    raw = reason.split("|vids=", 1)[1].split("|", 1)[0].split(" ", 1)[0]
+    va, vb = map(int, raw.split(","))
+    if va == vb or not (0 < va < 2**63 and 0 < vb < 2**63):
+        raise ValueError("Invalid review video IDs")
+    return va, vb
+
+
 def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> list[dict[str, Any]]:
-    """Turn Same / Different / Split / Not this person / vision_veto / pins into space-tagged pairs.
+    """Turn Same / Different / Split / Not this person / pins into space-tagged pairs.
 
     Calibration labels are held out of adapter training so the threshold sweep
     can score them without leakage. Never mixes AdaFace IR-101 and ArcFace W600K.
     """
     pairs: list[dict[str, Any]] = []
     actress_cache: dict[int, dict[str, np.ndarray]] = {}
+    actress_videos: dict[int, set[int]] = {}
+    video_cache: dict[int, dict[str, np.ndarray]] = {}
+    owner_cache: dict[int, Optional[int]] = {}
+
+    def _owner(vid: int) -> Optional[int]:
+        if vid not in owner_cache:
+            row = conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (vid,)).fetchone()
+            owner_cache[vid] = row[0] if row else None
+        return owner_cache[vid]
+
+    held_out: frozenset[int] = frozenset()
+    if holdout_calibration and _table_exists(conn, "grouping_calibration_labels"):
+        held_out = frozenset(int(v) for row in conn.execute(
+            "SELECT video_a, video_b FROM grouping_calibration_labels WHERE label IN ('same', 'different')"
+        ) for v in row)
+
+    def _get_video(vid: int) -> dict[str, np.ndarray]:
+        if vid not in video_cache:
+            video_cache[vid] = _video_embs_by_space(conn, vid)
+        return video_cache[vid]
 
     def _get_actress(aid: int) -> dict[str, np.ndarray]:
         if aid not in actress_cache:
-            actress_cache[aid] = _actress_embs_by_space(conn, aid)
+            actress_videos[aid] = set()
+            actress_cache[aid] = _actress_embs_by_space(conn, aid, held_out, source_videos=actress_videos[aid])
         return actress_cache[aid]
 
     if not holdout_calibration and _table_exists(conn, "grouping_calibration_labels"):
@@ -155,9 +200,11 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
             )
 
     seen_actress_pairs: set[tuple[int, int]] = set()
+    seen_video_pairs: set[tuple[int, int]] = set()
     if _table_exists(conn, "borderline_suggestions"):
         for r in conn.execute(
-            "SELECT actress_a, actress_b, status, reason FROM borderline_suggestions WHERE status IN ('same', 'different')"
+            "SELECT actress_a, actress_b, status, reason FROM borderline_suggestions WHERE status IN ('same', 'different') "
+            "ORDER BY COALESCE(resolved_at, created_at) DESC, id DESC"
         ):
             aa, ab = int(r["actress_a"]), int(r["actress_b"])
             if aa == ab:
@@ -167,23 +214,37 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
                 continue
             embs_a: dict[str, np.ndarray] = {}
             embs_b: dict[str, np.ndarray] = {}
+            vpair: Optional[tuple[int, int]] = None
             reason_s = str(r["reason"] or "")
             if "|vids=" in reason_s:
                 try:
-                    vid_part = reason_s.split("|vids=", 1)[1].split("|", 1)[0].split(" ", 1)[0]
-                    va_s, vb_s = vid_part.split(",", 1)
-                    va_i, vb_i = int(va_s), int(vb_s)
-                    if va_i != vb_i:
-                        embs_a = _video_embs_by_space(conn, va_i)
-                        embs_b = _video_embs_by_space(conn, vb_i)
-                except Exception:
-                    embs_a = {}
-                    embs_b = {}
-            if not embs_a or not embs_b:
+                    va_i, vb_i = _review_video_ids(reason_s)
+                    vpair = (min(va_i, vb_i), max(va_i, vb_i))
+                    if vpair in seen_video_pairs or va_i in held_out or vb_i in held_out:
+                        seen_actress_pairs.add(pkey)
+                        continue
+                    # Merging locks both primary credits. A later split invalidates the old
+                    # positive even if the split used different representative videos.
+                    owner_a, owner_b = _owner(va_i), _owner(vb_i)
+                    if not owner_a or not owner_b:
+                        continue
+                    if r["status"] == "same" and owner_a != owner_b:
+                        continue
+                    if r["status"] == "different" and owner_a == owner_b and conn.execute(
+                        "SELECT COUNT(*) FROM actresses WHERE id IN (?, ?)", (aa, ab)
+                    ).fetchone()[0] < 2:
+                        continue
+                    embs_a = _get_video(va_i)
+                    embs_b = _get_video(vb_i)
+                except (ValueError, IndexError):
+                    continue
+            if vpair is None:
                 embs_a, embs_b = _get_actress(aa), _get_actress(ab)
             if not embs_a or not embs_b:
                 continue
             seen_actress_pairs.add(pkey)
+            if vpair is not None:
+                seen_video_pairs.add(vpair)
             # Tag pairs with entity key so _stratified_split groups related pairs without leakage.
             pre_len = len(pairs)
             _emit_matching_space_pairs(
@@ -195,10 +256,11 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
             )
             for item in pairs[pre_len:]:
                 item["entity_key"] = f"a:{pkey[0]}:{pkey[1]}"
+                item["video_ids"] = vpair or tuple(actress_videos[aa] | actress_videos[ab])
 
     if _table_exists(conn, "actress_exclusions"):
         for r in conn.execute(
-            "SELECT actress_a, actress_b, reason FROM actress_exclusions WHERE reason IN ('manual_separation', 'vision_veto')"
+            "SELECT actress_a, actress_b, reason FROM actress_exclusions WHERE reason = 'manual_separation'"
         ):
             aa, ab = int(r["actress_a"]), int(r["actress_b"])
             if aa == ab:
@@ -211,6 +273,7 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
             if not embs_a or not embs_b:
                 continue
             seen_actress_pairs.add(pkey)
+            pre_len = len(pairs)
             _emit_matching_space_pairs(
                 pairs,
                 embs_a,
@@ -218,31 +281,52 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
                 same=False,
                 source=str(r["reason"]),
             )
+            for item in pairs[pre_len:]:
+                item["entity_key"] = f"a:{pkey[0]}:{pkey[1]}"
+                item["video_ids"] = tuple(actress_videos[aa] | actress_videos[ab])
 
     if _table_exists(conn, "actress_anchor_faces"):
-        by_actress_space: dict[tuple[int, str], list[np.ndarray]] = {}
+        by_actress_space: dict[tuple[int, str], list[tuple[int, np.ndarray]]] = {}
         for r in conn.execute(
             """
-            SELECT a.actress_id, fo.embedding, fo.emb_w600k, fo.emb_adaface
+            SELECT a.actress_id, fo.video_id, fo.embedding, fo.emb_w600k, fo.emb_adaface
             FROM actress_anchor_faces a
-            JOIN face_observations fo ON fo.id = a.observation_id
+            JOIN face_observations fo ON fo.id = a.observation_id AND fo.actress_id = a.actress_id
+            ORDER BY a.actress_id, a.id
             """
         ):
+            if r["video_id"] in held_out:
+                continue
             aid = int(r["actress_id"])
             for sp in SPACES:
-                blob = r[SPACE_COL[sp]]
-                if blob:
-                    by_actress_space.setdefault((aid, sp), []).append(_l2(np.frombuffer(blob, dtype=np.float32)))
+                vec = _valid_embedding(r[SPACE_COL[sp]], sp)
+                if vec is not None:
+                    by_actress_space.setdefault((aid, sp), []).append((int(r["video_id"] or 0), vec))
         for (_aid, sp), embs in by_actress_space.items():
             # Cap pinned-anchor pairs per actress per space to avoid dominating the adapter.
+            pin_pairs: set[tuple[int, int]] = set()
             emitted = 0
             for i in range(len(embs)):
                 for j in range(i + 1, len(embs)):
                     if emitted >= 2:
                         break
-                    if embs[i].shape != embs[j].shape or np.allclose(embs[i], embs[j], atol=1e-6):
+                    vi, left = embs[i]
+                    vj, right = embs[j]
+                    key = (min(vi, vj), max(vi, vj))
+                    if vi and vj and (vi == vj or key in seen_video_pairs or key in pin_pairs):
                         continue
-                    pairs.append({"a": embs[i], "b": embs[j], "same": True, "space": sp, "source": "pinned"})
+                    if np.allclose(left, right, atol=1e-6):
+                        continue
+                    pairs.append({
+                        "a": left,
+                        "b": right,
+                        "video_ids": tuple(v for v in key if v),
+                        "same": True,
+                        "space": sp,
+                        "source": "pinned",
+                        "entity_key": f"pin:{_aid}",
+                    })
+                    pin_pairs.add(key)
                     emitted += 1
                 if emitted >= 2:
                     break
@@ -262,32 +346,38 @@ def _stratified_split(
     diff: list[dict[str, Any]],
     holdout_ratio: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Group-aware stratified split so pairs from the same entity never leak between train and holdout."""
+    """Choose validation groups by source overlap only, never by prediction results."""
     rng = np.random.default_rng(11)
-
-    def _split_bucket(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    # Batch corrections often share a single reference. Holding out even one such
+    # pair removes the whole batch from training, so prefer isolated examples.
+    frequency = Counter(v for p in same + diff for v in set(p.get("video_ids", ())))
+    hold_videos: set[int] = set()
+    hold_entities: set[str] = set()
+    hold: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    for items in (same, diff):
         groups: dict[str, list[dict[str, Any]]] = {}
         for i, item in enumerate(items):
-            key = str(item.get("entity_key") or f"idx:{i}")
+            key = str(item.get("entity_key") or f"idx:{item['same']}:{i}")
             groups.setdefault(key, []).append(item)
-        keys = list(groups.keys())
+        keys = list(groups)
         rng.shuffle(keys)
-        n_hold_g = max(1, int(round(len(keys) * holdout_ratio)))
-        if len(keys) >= 10:
-            n_hold_g = max(2, n_hold_g)
-        hold_k = set(keys[:n_hold_g])
-        tr_out: list[dict[str, Any]] = []
-        ho_out: list[dict[str, Any]] = []
-        for k in keys:
-            (ho_out if k in hold_k else tr_out).extend(groups[k])
-        return tr_out, ho_out
+        videos = {k: {v for p in groups[k] for v in p.get("video_ids", ())} for k in keys}
+        cost = {k: sum(frequency[v] - 1 for v in videos[k]) for k in keys}
+        target = max(2 if len(keys) >= 10 else 1, round(len(keys) * holdout_ratio))
+        selected = 0
+        for key in sorted(keys, key=cost.get):
+            # Do not discard a batch just to round up the validation fraction.
+            if selected >= target or (selected and (cost[key] or key in hold_entities)):
+                candidates.extend(groups[key])
+                continue
+            hold.extend(groups[key])
+            hold_entities.add(key)
+            hold_videos.update(videos[key])
+            selected += 1
 
-    tr_s, ho_s = _split_bucket(same)
-    tr_d, ho_d = _split_bucket(diff)
-    train = tr_s + tr_d
-    hold = ho_s + ho_d
-    if not train:
-        train = same + diff
+    train = [p for p in candidates if str(p.get("entity_key")) not in hold_entities
+             and hold_videos.isdisjoint(p.get("video_ids", ()))]
     return train, hold
 
 
@@ -313,6 +403,20 @@ def _train_one_space(space: str, pairs: list[dict[str, Any]], *, holdout_ratio: 
         return {"status": status, "weights": None}
 
     train, hold = _stratified_split(same, diff, holdout_ratio)
+    status["training_pairs"] = len(train)
+    status["validation_pairs"] = len(hold)
+    status["overlapping_pairs_excluded"] = len(pairs) - len(train) - len(hold)
+    sufficient = True
+    for label, prefix, minimum in ((True, "same", MIN_SAME_LABELS), (False, "diff", MIN_DIFF_LABELS)):
+        n_train = sum(p["same"] == label for p in train)
+        n_hold = sum(p["same"] == label for p in hold)
+        status[f"training_{prefix}"] = n_train
+        status[f"validation_{prefix}"] = n_hold
+        if n_train < minimum // 2 or n_hold == 0 or n_train + n_hold < minimum:
+            sufficient = False
+    if not sufficient:
+        status["reason"] = "Need independent Same and Different examples for validation"
+        return {"status": status, "weights": None}
 
     same_var = np.zeros(dim, dtype=np.float32)
     diff_var = np.zeros(dim, dtype=np.float32)
@@ -392,18 +496,20 @@ def train_adapter(pairs: list[dict[str, Any]], *, holdout_ratio: float = 0.2) ->
     by_space: dict[str, list[dict[str, Any]]] = {}
     skipped_mixed = 0
     for p in pairs:
-        da = int(np.asarray(p["a"]).reshape(-1).shape[0])
-        db = int(np.asarray(p["b"]).reshape(-1).shape[0])
-        if da != db:
+        a, b = (np.asarray(p[k], dtype=np.float32).reshape(-1) for k in ("a", "b"))
+        da, db = a.size, b.size
+        if da != db or not da or SPACE_DIM.get(_pair_space(p), da) != da:
             skipped_mixed += 1
             continue
-        by_space.setdefault(_pair_space(p), []).append(p)
+        if any(not np.isfinite(v).all() or np.linalg.norm(v) < 1e-8 for v in (a, b)):
+            continue
+        by_space.setdefault(_pair_space(p), []).append({**p, "a": a, "b": b})
 
     models: dict[str, dict[str, Any]] = {}
     reasons = []
     any_active = False
-    same_total = sum(1 for p in pairs if p.get("same"))
-    diff_total = sum(1 for p in pairs if not p.get("same"))
+    same_total = sum(1 for group in by_space.values() for p in group if p.get("same"))
+    diff_total = sum(len(group) for group in by_space.values()) - same_total
     for space, group in sorted(by_space.items()):
         trained = _train_one_space(space, group, holdout_ratio=holdout_ratio)
         models[space] = trained
@@ -501,6 +607,7 @@ def save_adapter(conn: Any, trained: dict[str, Any]) -> dict[str, Any]:
 def _public_status(status: dict[str, Any]) -> dict[str, Any]:
     out = dict(status)
     out.pop("weights_by_space", None)
+    out.pop("feedback_snapshot", None)
     return out
 
 
@@ -564,9 +671,108 @@ def load_adapter(conn: Any) -> dict[str, Any]:
 
 
 def reset_adapter(conn: Any) -> dict[str, Any]:
+    now = time.time()
+    status = {"active": False, "reset": True, "reason": "Adapter reset", "feedback_snapshot": _feedback_snapshot(conn)}
     if _table_exists(conn, "grouping_adapter"):
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(grouping_adapter)").fetchall()}
         conn.execute("DELETE FROM grouping_adapter")
-    return {"active": False, "reason": "Adapter reset"}
+        if "dim" in cols:
+            conn.execute(
+                """
+                INSERT INTO grouping_adapter (id, version, active, weights, status_json, updated_at, dim)
+                VALUES (1, ?, 0, NULL, ?, ?, 0)
+                """,
+                (ADAPTER_VERSION, json.dumps(status), now),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO grouping_adapter (id, version, active, weights, status_json, updated_at)
+                VALUES (1, ?, 0, NULL, ?, ?)
+                """,
+                (ADAPTER_VERSION, json.dumps(status), now),
+            )
+    return _public_status(status)
+
+
+def _feedback_snapshot(conn: Any) -> dict[str, list[Any]]:
+    # A correction can replace a label in place or reassign one of its videos
+    # without changing the newest timestamp. Hash only feedback metadata and
+    # the referenced videos, never embeddings or unrelated catalogue rows.
+    sources = {
+        "borderline_suggestions": ("COALESCE(resolved_at, created_at), actress_a, actress_b, status, reason",
+                                   "status IN ('same', 'different')"),
+        "actress_exclusions": ("created_at, actress_a, actress_b, video_id", "reason = 'manual_separation'"),
+        "actress_anchor_faces": ("created_at, actress_id, observation_id", "1"),
+        "grouping_calibration_labels": ("created_at, video_a, video_b, label", "label IN ('same', 'different')"),
+    }
+    result = {}
+    for table, (fields, predicate) in sources.items():
+        if not _table_exists(conn, table):
+            continue
+        digest = hashlib.sha256()
+        videos: set[int] = set()
+        count, latest = 0, 0.0
+        for row in conn.execute(f"SELECT {fields} FROM {table} WHERE {predicate} ORDER BY rowid"):
+            count += 1
+            latest = max(latest, float(row[0] or 0))
+            digest.update(repr(tuple(row)).encode())
+            if table == "borderline_suggestions" and "|vids=" in str(row[4]):
+                try:
+                    videos.update(_review_video_ids(row[4]))
+                except ValueError:
+                    pass
+        ids = sorted(videos)
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            ph = ",".join("?" for _ in batch)
+            for row in conn.execute(
+                f"SELECT id, primary_actress_id, face_scanned_sig FROM videos WHERE id IN ({ph}) ORDER BY id", batch
+            ):
+                digest.update(repr(tuple(row)).encode())
+        result[table] = [count, latest, digest.hexdigest()]
+    return result
+
+
+def retrain_adapter(db: Any, *, force: bool = False) -> dict[str, Any]:
+    """Train outside the write transaction. A concurrent correction or reset wins."""
+    with db.read() as conn:
+        row = conn.execute("SELECT updated_at, status_json FROM grouping_adapter ORDER BY updated_at DESC LIMIT 1").fetchone()
+        previous = float(row[0]) if row else None
+        status = json.loads(row[1]) if row else {}
+        feedback = _feedback_snapshot(conn)
+        if not force:
+            if status.get("reset"):
+                # Calibration is held out. It must not turn a deliberately reset adapter back on.
+                saved = status.get("feedback_snapshot", {})
+                changed = any(
+                    (count > saved[name][0] or stamp > saved[name][1]) if name in saved else stamp > previous
+                    for name, (count, stamp, _) in feedback.items() if name != "grouping_calibration_labels"
+                )
+            elif "feedback_snapshot" in status:
+                changed = feedback != status["feedback_snapshot"] or status.get("version") != ADAPTER_VERSION
+            else:
+                changed = any(count for name, (count, _, _) in feedback.items() if name != "grouping_calibration_labels")
+            if not changed:
+                return {"retrained": False, "reason": "up_to_date"}
+        pairs = collect_training_pairs(conn, holdout_calibration=True)
+
+    trained = train_adapter(pairs)
+    trained["status"]["feedback_snapshot"] = feedback
+    with db.tx() as conn:
+        current = conn.execute("SELECT MAX(updated_at) FROM grouping_adapter").fetchone()[0]
+        if current != previous or _feedback_snapshot(conn) != feedback:
+            return {"retrained": False, "reason": "feedback_changed"}
+        saved = save_adapter(conn, trained)
+    return {"retrained": True, "active": bool(saved.get("active")), "status": saved}
+
+
+def maybe_retrain_adapter(db: Any) -> dict[str, Any]:
+    """Grouping can continue with the previous adapter if training is unavailable."""
+    try:
+        return retrain_adapter(db)
+    except Exception as exc:
+        return {"retrained": False, "reason": f"error: {exc}"}
 
 
 def weights_for_dim(adapter: dict[str, Any], dim: int) -> Optional[np.ndarray]:

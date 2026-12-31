@@ -293,9 +293,18 @@ pub fn open_local_video_os(path: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+        let hr_com = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
         let verb = to_wide_null("open");
         let file = to_wide_null(path);
         let rc = unsafe {
@@ -308,6 +317,9 @@ pub fn open_local_video_os(path: &str) -> Result<(), String> {
                 SW_SHOWNORMAL,
             )
         };
+        if hr_com == 0 || hr_com == 1 {
+            unsafe { CoUninitialize() };
+        }
         if (rc as isize) <= 32 {
             return Err(format!("ShellExecuteW failed (code {}) opening {}", rc as isize, path));
         }

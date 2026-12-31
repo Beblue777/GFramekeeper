@@ -42,7 +42,7 @@ export const SegmentedGlass: React.FC<React.HTMLAttributes<HTMLDivElement>> = ({
 
   useLayoutEffect(() => {
     measure();
-  });
+  }, [children]);
 
   useLayoutEffect(() => {
     const root = rootRef.current;

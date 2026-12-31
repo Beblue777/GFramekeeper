@@ -9,13 +9,14 @@ import { AnimatedNumber } from './AnimatedNumber';
 interface FoldersViewProps {
   profile: ProfileId;
   epoch: number;
+  refreshToken?: number;
   sources: SourceFolder[];
   onSourcesChanged: () => void;
   onRequestDelete: (target: DeleteTarget) => void;
 }
 
 export const FoldersView: React.FC<FoldersViewProps> = ({
-  profile, epoch, sources, onSourcesChanged, onRequestDelete,
+  profile, epoch, refreshToken = 0, sources, onSourcesChanged, onRequestDelete,
 }) => {
   const [newPath, setNewPath] = useState('');
   const [reconnectDrafts, setReconnectDrafts] = useState<Record<number, string>>({});
@@ -145,7 +146,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
         </div>
       </div>
 
-      <LibraryPipelineGuide profile={profile} epoch={epoch} />
+      <LibraryPipelineGuide profile={profile} epoch={epoch} refreshToken={refreshToken} />
 
       <div className="folder-scan-cards">
         <div className="panel folder-scan-card">

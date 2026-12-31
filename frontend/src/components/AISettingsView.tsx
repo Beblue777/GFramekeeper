@@ -140,6 +140,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [enableHwaccel, setEnableHwaccel] = useState(true);
   const [enableGpuBatch, setEnableGpuBatch] = useState(true);
   const [adapterStatus, setAdapterStatus] = useState<any>(null);
+  const [adapterBusy, setAdapterBusy] = useState(false);
   const [faceStack, setFaceStack] = useState<FaceEnsembleStack | null>(null);
   const [packs, setPacks] = useState<ModelPack[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadStatus>>({});
@@ -956,34 +957,64 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 checked={enableAdapter}
                 testId="ai-adapter-toggle"
                 title="Learn from corrections"
-                subtitle="Trains a small on-device adapter from Same, Different, Split, and pinned anchor labels."
+                subtitle="Auto Grouping checks your reviews, separations and pinned faces locally. Each model needs at least six usable Same and six Different examples."
                 onChange={(next) => {
                   setEnableAdapter(next);
                   saveSettings({ enable_grouping_adapter: next });
                 }}
               />
               <div data-testid="ai-adapter-status" className="ai-muted">
-                Adapter: {adapterStatus?.active ? `active v${adapterStatus.version || 1}` : (adapterStatus?.reason === 'Adapter reset' ? 'reset' : (adapterStatus?.reason || 'not trained'))}
+                <strong>{!enableAdapter ? 'Learning disabled' : adapterStatus?.active ? 'Validated adapter active' : 'Using baseline matching'}</strong>
+                {adapterStatus?.spaces && Object.keys(adapterStatus.spaces).length > 0
+                  ? Object.keys(adapterStatus.spaces).map((key) => {
+                    const model = adapterStatus.spaces[key];
+                    const name = ({ w600k: 'ArcFace', adaface: 'AdaFace', sface: 'SFace' } as Record<string, string>)[key] ?? key;
+                    return (
+                      <div key={key} style={{ marginTop: 6 }}>
+                        <strong>{name}</strong> · {model.same_labels} Same · {model.diff_labels} Different
+                        <div>{model.active ? 'Passed validation' : model.reason}</div>
+                        {model.validation_pairs != null && (
+                          <div>
+                            {model.training_pairs} training pairs · {model.validation_pairs} validation pairs
+                            {model.overlapping_pairs_excluded > 0 && ` · ${model.overlapping_pairs_excluded} excluded for overlap`}
+                            {model.held_out_false_merges_baseline != null && model.validation_diff != null && (
+                              <div>
+                                Baseline → learned on validation pairs · False matches {model.held_out_false_merges_baseline} → {model.held_out_false_merges_adapter} of {model.validation_diff}
+                                {' · '}Correct matches {model.held_out_true_pairs_baseline} → {model.held_out_true_pairs_adapter} of {model.validation_same}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                  : <div>{adapterStatus?.reason || 'No training results yet'}</div>}
               </div>
               <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                <button type="button" className="btn" data-testid="ai-adapter-retrain" disabled={!initialized} onClick={async () => {
-                  if (!initialized) return;
+                <button type="button" className="btn" data-testid="ai-adapter-retrain" disabled={!initialized || adapterBusy} onClick={async () => {
+                  if (!initialized || adapterBusy) return;
+                  setAdapterBusy(true);
                   try {
                     const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
                     setAdapterStatus(res.adapter);
                     setError('');
                   } catch (err: any) {
                     setError(err?.message || 'Could not retrain grouping adapter');
+                  } finally {
+                    setAdapterBusy(false);
                   }
                 }}>Retrain</button>
-                <button type="button" className="btn" data-testid="ai-adapter-reset" disabled={!initialized} onClick={async () => {
-                  if (!initialized) return;
+                <button type="button" className="btn" data-testid="ai-adapter-reset" disabled={!initialized || adapterBusy} onClick={async () => {
+                  if (!initialized || adapterBusy) return;
+                  setAdapterBusy(true);
                   try {
                     const res = await apiRequest<any>('/api/grouping/adapter/reset', { method: 'POST' });
                     setAdapterStatus(res.adapter);
                     setError('');
                   } catch (err: any) {
                     setError(err?.message || 'Could not reset grouping adapter');
+                  } finally {
+                    setAdapterBusy(false);
                   }
                 }}>Reset</button>
               </div>

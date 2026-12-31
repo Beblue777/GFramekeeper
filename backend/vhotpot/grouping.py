@@ -221,6 +221,7 @@ def _borderline_hold_reason(
     lead: float,
     suppressed: bool,
     both_multi: bool,
+    strong_single_cos: float = STRONG_SINGLE_MERGE_COS,
 ) -> Optional[str]:
     """Return a review reason when a pair is close to a merge floor but was held back."""
     if lead < -0.02:
@@ -229,7 +230,7 @@ def _borderline_hold_reason(
     anc = float(ev.get("anchor_sim") or 0.0)
     second = float(ev.get("second_disjoint") or 0.0)
     reasons: list[str] = []
-    if (STRONG_SINGLE_MERGE_COS - BORDERLINE_NEAR_MARGIN) <= mx < STRONG_SINGLE_MERGE_COS and anc >= 0.50:
+    if (float(strong_single_cos) - BORDERLINE_NEAR_MARGIN) <= mx < float(strong_single_cos) and anc >= 0.50:
         reasons.append("near_strong_merge")
     if (
         both_multi
@@ -240,6 +241,15 @@ def _borderline_hold_reason(
         reasons.append("near_multipose")
     if anc >= (CENTROID_MNN_ANCHOR_MIN - BORDERLINE_NEAR_MARGIN) and mx >= (CENTROID_MNN_MAX_MIN - BORDERLINE_NEAR_MARGIN):
         reasons.append("near_centroid")
+    ada_max = ev.get("adaface_max_sim")
+    w_max = ev.get("w600k_max_sim")
+    ada_anc = ev.get("adaface_anchor_sim")
+    w_anc = ev.get("w600k_anchor_sim")
+    if (
+        (ada_max is not None and 0.45 <= float(ada_max) < 0.55 and (ada_anc is None or float(ada_anc) >= 0.38))
+        or (w_max is not None and 0.45 <= float(w_max) < 0.55 and (w_anc is None or float(w_anc) >= 0.38))
+    ):
+        reasons.append("near_512d_match")
     if suppressed:
         reasons.append("asnorm_held")
     if not reasons:
@@ -261,6 +271,7 @@ def persist_vision_vetoes(conn: Any, vetoes: list[dict[str, Any]]) -> int:
         return 0
     now = time.time()
     written = 0
+    has_borderline = _table_exists(conn, "borderline_suggestions")
     for item in vetoes:
         a, b = _canon_pair(int(item["actress_a"]), int(item["actress_b"]))
         if a == b:
@@ -269,6 +280,11 @@ def persist_vision_vetoes(conn: Any, vetoes: list[dict[str, Any]]) -> int:
             "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'vision_veto', 0, ?)",
             (a, b, now),
         )
+        if has_borderline:
+            conn.execute(
+                "DELETE FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ? AND status = 'pending'",
+                (a, b),
+            )
         written += 1
     return written
 
@@ -308,19 +324,39 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
         return 0
     now = time.time()
     written = 0
-    ranked = sorted(pairs, key=lambda p: float(p.get("score") or 0.0), reverse=True)[:MAX_BORDERLINE_PAIRS]
-    for pair in ranked:
-        a, b = _canon_pair(int(pair["actress_a"]), int(pair["actress_b"]))
+
+    def _priority(p: dict[str, Any]) -> float:
+        sc = float(p.get("score") or 0.0)
+        rsn = str(p.get("reason") or "")
+        # Boost 512-D near-threshold scores onto a comparable ranking scale with SFace (~+0.08)
+        # so 512-D close matches aren't crowded out when capping at MAX_BORDERLINE_PAIRS.
+        if p.get("is_512") or "near_512d_match" in rsn:
+            return sc + 0.08
+        return sc
+
+    eligible: list[tuple[float, int, int, dict[str, Any], Optional[Any]]] = []
+    best: dict[tuple[int, int], dict[str, Any]] = {}
+    for pair in pairs:
+        a, b = int(pair["actress_a"]), int(pair["actress_b"])
         if a == b:
             continue
+        if a > b:
+            a, b = b, a
+            pair = {**pair, "crop_a": pair.get("crop_b"), "crop_b": pair.get("crop_a")}
+        if (a, b) not in best or _priority(pair) > _priority(best[a, b]):
+            best[a, b] = pair
+
+    for (a, b), pair in sorted(best.items(), key=lambda item: -_priority(item[1])):
+        if len(eligible) >= MAX_BORDERLINE_PAIRS:
+            break
         if conn.execute(
             "SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? LIMIT 1",
             (a, b),
         ).fetchone():
             continue
-        if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (a,)).fetchone():
-            continue
-        if not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (b,)).fetchone():
+        ra = conn.execute("SELECT id FROM actresses WHERE id = ?", (a,)).fetchone()
+        rb = conn.execute("SELECT id FROM actresses WHERE id = ?", (b,)).fetchone()
+        if not ra or not rb:
             continue
         existing = conn.execute(
             "SELECT id, status FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
@@ -328,6 +364,9 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
         ).fetchone()
         if existing and str(existing["status"]) in ("different", "skipped", "same"):
             continue
+        eligible.append((_priority(pair), a, b, pair, existing))
+
+    for _prio, a, b, pair, existing in eligible:
         if existing:
             conn.execute(
                 """
@@ -387,7 +426,7 @@ def cleanup_orphaned_borderline_suggestions(conn: Any) -> int:
 
 
 def remap_borderline_after_merges(conn: Any, merges: list[tuple[int, int, float]], committed: set[int]) -> None:
-    """Point pending suggestions at surviving groups (resolving multi-hop chains) and drop merged pairs."""
+    """Remap open and deferred matches to the surviving cards, preserving the review state."""
     if not committed or not _table_exists(conn, "borderline_suggestions"):
         return
     raw_map = {int(absorbed): int(winner) for winner, absorbed, _score in merges if int(absorbed) in committed}
@@ -400,29 +439,65 @@ def remap_borderline_after_merges(conn: Any, merges: list[tuple[int, int, float]
             cur = raw_map[cur]
         return cur
 
-    rows = conn.execute(
-        "SELECT id, actress_a, actress_b, status FROM borderline_suggestions WHERE status = 'pending'"
-    ).fetchall()
+    # Most merges touch only two cards. Avoid inspecting every queued and skipped pair
+    # for each individual merge in a long grouping job.
+    changed = sorted(raw_map)
+    rows = []
+    for start in range(0, len(changed), 400):
+        chunk = changed[start:start + 400]
+        slots = ",".join("?" for _ in chunk)
+        rows.extend(conn.execute(
+            f"""
+            SELECT id, actress_a, actress_b, crop_a, crop_b, status
+            FROM borderline_suggestions
+            WHERE status IN ('pending', 'skipped')
+              AND (actress_a IN ({slots}) OR actress_b IN ({slots}))
+            """,
+            chunk + chunk,
+        ))
+    visited: set[int] = set()
     for row in rows:
+        if row["id"] in visited:
+            continue
+        visited.add(row["id"])
         a = _resolve(int(row["actress_a"]))
         b = _resolve(int(row["actress_b"]))
-        if a == b or not conn.execute("SELECT 1 FROM actresses WHERE id = ?", (a,)).fetchone() or not conn.execute(
-            "SELECT 1 FROM actresses WHERE id = ?", (b,)
-        ).fetchone():
+        if a == b:
+            conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
+            continue
+        ra = conn.execute("SELECT id FROM actresses WHERE id = ?", (a,)).fetchone()
+        rb = conn.execute("SELECT id FROM actresses WHERE id = ?", (b,)).fetchone()
+        if not ra or not rb:
             conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
             continue
         na, nb = _canon_pair(a, b)
-        if (na, nb) != (int(row["actress_a"]), int(row["actress_b"])):
+        if conn.execute(
+            "SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? LIMIT 1",
+            (na, nb),
+        ).fetchone():
+            conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
+            continue
+        crop_a, crop_b = row["crop_a"], row["crop_b"]
+        if a > b:
+            # Keep each crop aligned with its actress when swapping to canonical (na, nb) order.
+            crop_a, crop_b = crop_b, crop_a
+        if (na, nb) != (int(row["actress_a"]), int(row["actress_b"])) or crop_a != row["crop_a"] or crop_b != row["crop_b"]:
             clash = conn.execute(
-                "SELECT id FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ? AND id != ?",
+                "SELECT id, status FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ? AND id != ?",
                 (na, nb, int(row["id"])),
             ).fetchone()
             if clash:
+                if row["status"] == "skipped" and clash["status"] == "pending":
+                    conn.execute(
+                        "UPDATE borderline_suggestions SET status = 'skipped', resolved_at = "
+                        "(SELECT resolved_at FROM borderline_suggestions WHERE id = ?) WHERE id = ?",
+                        (row["id"], clash["id"]),
+                    )
                 conn.execute("DELETE FROM borderline_suggestions WHERE id = ?", (int(row["id"]),))
             else:
                 conn.execute(
-                    "UPDATE borderline_suggestions SET actress_a = ?, actress_b = ? WHERE id = ?",
-                    (na, nb, int(row["id"])),
+                    "UPDATE borderline_suggestions SET actress_a = ?, actress_b = ?, crop_a = ?, crop_b = ? WHERE id = ?",
+                    (na, nb, crop_a, crop_b, int(row["id"])),
                 )
 
 
@@ -430,6 +505,9 @@ _BORDERLINE_REASON_LABELS = {
     "near_strong_merge": "Close to the automatic merge line",
     "near_multipose": "Several poses look similar, but not enough to merge",
     "near_centroid": "The group averages look alike",
+    "near_512d_match": "Close 512-D facial embedding match",
+    "graph_borderline": "Close match found during graph clustering",
+    "incremental_borderline": "Close match found during incremental grouping",
     "asnorm_held": "Held back because another actress is almost as close",
     "near_threshold": "Close match that Auto Grouping would not decide alone",
     "borderline": "Close match that Auto Grouping would not decide alone",
@@ -444,70 +522,156 @@ def humanize_borderline_reason(reason: str) -> str:
     return "; ".join(labels) if labels else _BORDERLINE_REASON_LABELS["borderline"]
 
 
-def _sample_actress_review_crops(conn: Any, actress_id: int, limit: int = 4) -> list[str]:
-    rows = conn.execute(
-        """
-        SELECT crop_asset_rel
-        FROM face_observations
-        WHERE actress_id = ? AND crop_asset_rel IS NOT NULL AND crop_asset_rel != ''
-          AND eligible_cross_video = 1
-        ORDER BY det_score DESC, id ASC
-        LIMIT ?
-        """,
-        (int(actress_id), int(limit)),
-    ).fetchall()
-    crops: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        rel = str(row["crop_asset_rel"] or "")
-        if rel and rel not in seen:
-            seen.add(rel)
-            crops.append(rel)
-    return crops
+REVIEW_PAGE_SIZE = 80
+_REVIEWABLE_PAIRS = """
+        FROM borderline_suggestions s
+        JOIN actresses aa ON aa.id = s.actress_a
+        JOIN actresses ab ON ab.id = s.actress_b
+        WHERE s.status = ? AND s.actress_a != s.actress_b
+          AND NOT EXISTS (
+              SELECT 1 FROM actress_exclusions ae
+              WHERE ae.actress_a = MIN(s.actress_a, s.actress_b)
+                AND ae.actress_b = MAX(s.actress_a, s.actress_b)
+          )
+          AND (
+              COALESCE(aa.is_named, 0) = 1
+              OR EXISTS (SELECT 1 FROM videos v WHERE v.primary_actress_id = s.actress_a AND v.probe_status = 'ok' AND v.is_missing = 0)
+              OR EXISTS (SELECT 1 FROM face_observations fo WHERE fo.actress_id = s.actress_a AND fo.eligible_cross_video = 1)
+          )
+          AND (
+              COALESCE(ab.is_named, 0) = 1
+              OR EXISTS (SELECT 1 FROM videos v WHERE v.primary_actress_id = s.actress_b AND v.probe_status = 'ok' AND v.is_missing = 0)
+              OR EXISTS (SELECT 1 FROM face_observations fo WHERE fo.actress_id = s.actress_b AND fo.eligible_cross_video = 1)
+          )
+"""
 
 
-def _representative_review_video(conn: Any, actress_id: int) -> Optional[dict[str, Any]]:
-    row = conn.execute(
-        """
-        SELECT v.id, v.filename, v.title
-        FROM videos v
-        WHERE v.primary_actress_id = ? AND v.probe_status = 'ok' AND v.is_missing = 0
-        ORDER BY v.id ASC
-        LIMIT 1
-        """,
-        (int(actress_id),),
-    ).fetchone()
-    if not row:
-        return None
-    return {"id": int(row["id"]), "filename": row["filename"], "title": row["title"] or row["filename"]}
+def count_borderline_suggestions(conn: Any, *, skipped: bool = False) -> int:
+    if not _table_exists(conn, "borderline_suggestions"):
+        return 0
+    status = "skipped" if skipped else "pending"
+    return int(conn.execute("SELECT COUNT(*) " + _REVIEWABLE_PAIRS, (status,)).fetchone()[0])
 
 
-def list_borderline_suggestions(conn: Any) -> list[dict[str, Any]]:
+def list_borderline_suggestions(
+    conn: Any, *, skipped: bool = False, page: int = 1, suggestion_id: Optional[int] = None,
+) -> list[dict[str, Any]]:
     if not _table_exists(conn, "borderline_suggestions"):
         return []
+    by_id = "AND s.id = ?" if suggestion_id is not None else ""
+    params = [suggestion_id] if suggestion_id is not None else []
     rows = conn.execute(
-        """
+        f"""
         SELECT s.id, s.actress_a, s.actress_b, s.score, s.reason, s.crop_a, s.crop_b, s.created_at,
+               s.resolved_at, aa.updated_at AS changed_a, ab.updated_at AS changed_b,
                aa.name AS name_a, ab.name AS name_b,
                aa.is_named AS named_a, ab.is_named AS named_b,
                (SELECT COUNT(*) FROM videos v WHERE v.primary_actress_id = s.actress_a AND v.probe_status = 'ok' AND v.is_missing = 0) AS videos_a,
                (SELECT COUNT(*) FROM videos v WHERE v.primary_actress_id = s.actress_b AND v.probe_status = 'ok' AND v.is_missing = 0) AS videos_b
-        FROM borderline_suggestions s
-        JOIN actresses aa ON aa.id = s.actress_a
-        JOIN actresses ab ON ab.id = s.actress_b
-        WHERE s.status = 'pending'
+        {_REVIEWABLE_PAIRS} {by_id}
         ORDER BY s.score DESC, s.id ASC
-        LIMIT 80
-        """
+        LIMIT ? OFFSET ?
+        """,
+        ("skipped" if skipped else "pending", *params, REVIEW_PAGE_SIZE, (max(page, 1) - 1) * REVIEW_PAGE_SIZE),
     ).fetchall()
+    if not rows:
+        return []
+    unique_aids = sorted({int(r["actress_a"]) for r in rows} | {int(r["actress_b"]) for r in rows})
+    crops_by_aid: dict[int, list[str]] = defaultdict(list)
+    video_by_aid: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(unique_aids), 500):
+        chunk = unique_aids[start:start + 500]
+        ph = ",".join("?" for _ in chunk)
+        for cr in conn.execute(
+            f"""
+            WITH distinct_crops AS (
+                SELECT actress_id, crop_asset_rel, MIN(video_id) AS video_id, MAX(det_score) AS quality, MIN(id) AS first_id
+                FROM face_observations
+                WHERE actress_id IN ({ph}) AND crop_asset_rel IS NOT NULL AND crop_asset_rel != ''
+                  AND eligible_cross_video = 1
+                GROUP BY actress_id, crop_asset_rel
+            ), per_video AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY actress_id, video_id ORDER BY quality DESC, first_id
+                ) AS video_rank FROM distinct_crops
+            ), ranked AS (
+                SELECT actress_id, crop_asset_rel,
+                       ROW_NUMBER() OVER (PARTITION BY actress_id ORDER BY video_rank, quality DESC, first_id) AS rn
+                FROM per_video
+            )
+            SELECT actress_id, crop_asset_rel FROM ranked WHERE rn <= 4 ORDER BY actress_id, rn
+            """,
+            chunk,
+        ):
+            crops_by_aid[int(cr["actress_id"])].append(str(cr["crop_asset_rel"]))
+        for vr in conn.execute(
+            f"""
+            SELECT id, primary_actress_id, filename, title
+            FROM videos WHERE id IN (
+                SELECT MIN(id) FROM videos
+                WHERE primary_actress_id IN ({ph}) AND probe_status = 'ok' AND is_missing = 0
+                GROUP BY primary_actress_id
+            )
+            """,
+            chunk,
+        ).fetchall():
+            aid_v = int(vr["primary_actress_id"])
+            if aid_v not in video_by_aid:
+                video_by_aid[aid_v] = {
+                    "id": int(vr["id"]),
+                    "filename": vr["filename"],
+                    "title": vr["title"] or vr["filename"],
+                }
+
+    # The original match can be outside the four samples or have moved after a split.
+    # Look up only this page's paths using the crop index, including co-star clips.
+    paths = {path for samples in crops_by_aid.values() for path in samples}
+    paths.update(r[key] for r in rows for key in ("crop_a", "crop_b") if r[key])
+    known: set[str] = set()
+    valid: set[tuple[int, str]] = set()
+    sources: dict[tuple[int, str], dict[str, Any]] = {}
+    primary_sources: set[tuple[int, str]] = set()
+    if paths:
+        ph = ",".join("?" for _ in paths)
+        for cr in conn.execute(
+            f"""
+            SELECT fo.crop_asset_rel, fo.actress_id, fo.eligible_cross_video, v.id, v.filename, v.title, v.primary_actress_id
+            FROM face_observations fo
+            LEFT JOIN videos v ON v.id = fo.video_id AND v.probe_status = 'ok' AND v.is_missing = 0
+            WHERE fo.crop_asset_rel IN ({ph}) ORDER BY fo.id
+            """, tuple(paths),
+        ):
+            path = cr["crop_asset_rel"]
+            known.add(path)
+            if cr["eligible_cross_video"] and cr["actress_id"]:
+                key = (cr["actress_id"], path)
+                valid.add(key)
+                if cr["id"] and key not in sources:
+                    sources[key] = {"id": cr["id"], "filename": cr["filename"], "title": cr["title"] or cr["filename"]}
+                    if cr["primary_actress_id"] == cr["actress_id"]:
+                        primary_sources.add(key)
+
+    def portraits(aid: int, original: Optional[str]) -> dict[str, Any]:
+        if original in known and (aid, original) not in valid:
+            original = None
+        samples = crops_by_aid.get(aid, [])
+        cover = original or (samples[0] if samples else None)
+        clips = {path: sources[aid, path] for path in [cover, *samples] if path and (aid, path) in sources}
+        video = clips[cover] if (aid, cover) in primary_sources else video_by_aid.get(aid)
+        return {"crop": cover, "crops": samples, "crop_videos": clips, "video": video}
+
     items = []
     for r in rows:
         actress_a = int(r["actress_a"])
         actress_b = int(r["actress_b"])
-        crops_a = _sample_actress_review_crops(conn, actress_a)
-        crops_b = _sample_actress_review_crops(conn, actress_b)
-        video_a = _representative_review_video(conn, actress_a)
-        video_b = _representative_review_video(conn, actress_b)
+        evidence = {
+            f"{key}_{side}": value
+            for side, aid in (("a", actress_a), ("b", actress_b))
+            for key, value in portraits(aid, r[f"crop_{side}"]).items()
+        }
+        # Derive the same revision for a paged read and a single-pair check in the write transaction.
+        snapshot = json.dumps([dict(r), evidence], sort_keys=True)
+        revision = hashlib.sha256(snapshot.encode()).hexdigest()
         items.append({
             "id": int(r["id"]),
             "actress_a": actress_a,
@@ -521,12 +685,8 @@ def list_borderline_suggestions(conn: Any) -> list[dict[str, Any]]:
             "score": float(r["score"]),
             "reason": r["reason"],
             "reason_label": humanize_borderline_reason(str(r["reason"] or "")),
-            "crop_a": r["crop_a"] or (crops_a[0] if crops_a else None),
-            "crop_b": r["crop_b"] or (crops_b[0] if crops_b else None),
-            "crops_a": crops_a,
-            "crops_b": crops_b,
-            "video_a": video_a,
-            "video_b": video_b,
+            **evidence,
+            "revision": revision,
             "created_at": r["created_at"],
         })
     return items
@@ -554,11 +714,7 @@ def library_pipeline_status(conn: Any) -> dict[str, Any]:
     ).fetchone()[0] or 0)
     actresses = int(conn.execute("SELECT COUNT(*) FROM actresses").fetchone()[0] or 0)
     unnamed = int(conn.execute("SELECT COUNT(*) FROM actresses WHERE COALESCE(is_named, 0) = 0").fetchone()[0] or 0)
-    pending = 0
-    if _table_exists(conn, "borderline_suggestions"):
-        pending = int(conn.execute(
-            "SELECT COUNT(*) FROM borderline_suggestions WHERE status = 'pending'"
-        ).fetchone()[0] or 0)
+    pending = count_borderline_suggestions(conn)
     labels = 0
     if _table_exists(conn, "grouping_calibration_labels"):
         labels = int(conn.execute(
@@ -601,19 +757,70 @@ def library_pipeline_status(conn: Any) -> dict[str, Any]:
     }
 
 
-def resolve_borderline_suggestion(conn: Any, suggestion_id: int, action: str) -> dict[str, Any]:
-    """Resolve one suggested merge as same person, different, or skip."""
-    if action not in ("same_person", "different", "skip"):
-        raise ValueError("action must be same_person, different, or skip")
+def _review_evidence(conn: Any, a: int, b: int, reason: str, crop_a: Optional[str], crop_b: Optional[str]) -> str:
+    """Freeze the two representative video IDs before ownership changes."""
+    def _rep_video_id(aid: int, crop: Optional[str]) -> Optional[int]:
+        r = conn.execute(
+            """
+            SELECT fo.video_id
+            FROM face_observations fo
+            JOIN videos v ON v.id = fo.video_id
+            WHERE fo.actress_id = ? AND fo.eligible_cross_video = 1
+              AND v.primary_actress_id = ?
+            ORDER BY CASE WHEN fo.crop_asset_rel = ? THEN 0 ELSE 1 END, fo.det_score DESC, fo.id LIMIT 1
+            """,
+            (aid, aid, crop),
+        ).fetchone()
+        # A co-star's video would train the primary person instead of the reviewed face.
+        return int(r[0]) if r else None
+
+    va, vb = _rep_video_id(a, crop_a), _rep_video_id(b, crop_b)
+    reason = reason.split("|vids=", 1)[0]
+    return f"{reason}|vids={va},{vb}" if va and vb and va != vb else reason
+
+
+def resolve_borderline_suggestion(
+    conn: Any,
+    suggestion_id: int,
+    action: str,
+    *,
+    filter_male_costars: bool = True,
+    expected_pair: Optional[tuple[int, int]] = None,
+    expected_revision: Optional[str] = None,
+    winner_id: Optional[int] = None,
+    from_skipped: bool = False,
+) -> dict[str, Any]:
+    """Require an explicit skipped-queue decision so a stale pending client cannot reopen a skip."""
+    valid = ("same_person", "different", "restore" if from_skipped else "skip")
+    if action not in valid:
+        raise ValueError("Action unavailable for this review queue")
+    if from_skipped and expected_pair is None:
+        raise ValueError("Reload skipped matches before deciding.")
     row = conn.execute("SELECT * FROM borderline_suggestions WHERE id = ?", (suggestion_id,)).fetchone()
     if not row:
         raise KeyError("Suggested merge not found")
-    if str(row["status"]) != "pending":
-        raise ValueError("Suggested merge is already resolved")
+    status = "skipped" if from_skipped else "pending"
+    if str(row["status"]) != status:
+        raise ValueError("Suggested merge is already resolved or has moved to another queue")
     a = int(row["actress_a"])
     b = int(row["actress_b"])
+    if expected_pair is not None and expected_pair != (a, b):
+        raise ValueError("The cards changed during review. Reload before deciding.")
+    if winner_id is not None and (action != "same_person" or winner_id not in (a, b)):
+        raise ValueError("Choose a card from this pair to keep.")
+    if expected_revision is not None:
+        current = list_borderline_suggestions(conn, skipped=from_skipped, suggestion_id=suggestion_id)
+        if not current or current[0]["revision"] != expected_revision:
+            raise ValueError("The match changed. Check the refreshed pair before deciding.")
+    elif not conn.execute("SELECT 1 " + _REVIEWABLE_PAIRS + " AND s.id = ?", (status, suggestion_id)).fetchone():
+        raise ValueError("This pair is no longer available for review.")
     now = time.time()
+
     result: dict[str, Any] = {"id": suggestion_id, "action": action, "actress_a": a, "actress_b": b}
+    if action == "restore":
+        conn.execute("UPDATE borderline_suggestions SET status = 'pending', created_at = ?, resolved_at = NULL WHERE id = ?", (now, suggestion_id))
+        result["status"] = "pending"
+        return result
     if action == "skip":
         conn.execute(
             "UPDATE borderline_suggestions SET status = 'skipped', resolved_at = ? WHERE id = ?",
@@ -626,17 +833,7 @@ def resolve_borderline_suggestion(conn: Any, suggestion_id: int, action: str) ->
             "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', 0, ?)",
             (*_canon_pair(a, b), now),
         )
-        va_row = conn.execute(
-            "SELECT video_id FROM face_observations WHERE actress_id = ? AND eligible_cross_video = 1 ORDER BY det_score DESC LIMIT 1",
-            (a,),
-        ).fetchone()
-        vb_row = conn.execute(
-            "SELECT video_id FROM face_observations WHERE actress_id = ? AND eligible_cross_video = 1 ORDER BY det_score DESC LIMIT 1",
-            (b,),
-        ).fetchone()
-        base_reason = str(row["reason"] or "borderline")
-        if va_row and vb_row and "|vids=" not in base_reason:
-            base_reason = f"{base_reason}|vids={int(va_row[0])},{int(vb_row[0])}"
+        base_reason = _review_evidence(conn, a, b, row["reason"], row["crop_a"], row["crop_b"])
         conn.execute(
             "UPDATE borderline_suggestions SET status = 'different', reason = ?, resolved_at = ? WHERE id = ?",
             (base_reason, now, suggestion_id),
@@ -649,33 +846,34 @@ def resolve_borderline_suggestion(conn: Any, suggestion_id: int, action: str) ->
     rb = conn.execute("SELECT id, is_named, name FROM actresses WHERE id = ?", (b,)).fetchone()
     if not ra or not rb:
         raise KeyError("Actress not found for merge")
-    if ra["is_named"] and not rb["is_named"]:
+    if winner_id is not None:
+        if not (ra["is_named"] and rb["is_named"]):
+            raise ValueError("The name choice requires two named cards.")
+        winner, absorbed = (a, b) if winner_id == a else (b, a)
+    elif ra["is_named"] and not rb["is_named"]:
         winner, absorbed = a, b
     elif rb["is_named"] and not ra["is_named"]:
         winner, absorbed = b, a
     else:
         winner, absorbed = (a, b) if a < b else (b, a)
-    # Capture representative video IDs before merging so grouping_adapter.collect_training_pairs
-    # can still recover this positive training pair after `absorbed` is deleted (zero schema change).
-    va_row = conn.execute(
-        "SELECT video_id FROM face_observations WHERE actress_id = ? AND eligible_cross_video = 1 ORDER BY det_score DESC LIMIT 1",
-        (a,),
-    ).fetchone()
-    vb_row = conn.execute(
-        "SELECT video_id FROM face_observations WHERE actress_id = ? AND eligible_cross_video = 1 ORDER BY det_score DESC LIMIT 1",
-        (b,),
-    ).fetchone()
-    base_reason = str(row["reason"] or "borderline")
-    if va_row and vb_row and "|vids=" not in base_reason:
-        base_reason = f"{base_reason}|vids={int(va_row[0])},{int(vb_row[0])}"
-    # Close the review row before the merge remaps remaining pending pairs.
-    conn.execute(
-        "UPDATE borderline_suggestions SET status = 'same', reason = ?, resolved_at = ? WHERE id = ?",
-        (base_reason, now, suggestion_id),
-    )
+    affected_video_ids = {
+        int(vr[0]) for vr in conn.execute(
+            "SELECT id FROM videos WHERE primary_actress_id IN (?, ?) "
+            "UNION SELECT DISTINCT video_id FROM face_observations WHERE actress_id IN (?, ?)",
+            (winner, absorbed, winner, absorbed),
+        ).fetchall()
+        if vr[0] is not None
+    }
     merged = merge_actress_records(conn, winner, absorbed, is_manual=True)
-    if merged.get("merged"):
-        _recompute_primary_actresses(conn, actress_ids={winner, absorbed})
+    if not merged.get("merged"):
+        raise ValueError("The cards could not be merged. Reload before deciding.")
+    if affected_video_ids:
+        _recompute_primary_actresses(
+            conn,
+            filter_male_costars=filter_male_costars,
+            video_ids=affected_video_ids,
+            actress_ids={winner, absorbed},
+        )
     result["status"] = "same"
     result["merge"] = merged
     return result
@@ -2919,7 +3117,13 @@ def cluster_face_groups_0153(
                     "via_folder": via_folder,
                 }
             else:
-                hold = _borderline_hold_reason(ev, lead=lead, suppressed=held_by_asnorm, both_multi=both_multi)
+                hold = _borderline_hold_reason(
+                    ev,
+                    lead=lead,
+                    suppressed=held_by_asnorm,
+                    both_multi=both_multi,
+                    strong_single_cos=float(strong_single_cos),
+                )
                 if hold:
                     _note_borderline(u, v, float(ev["composite"]), hold)
 
@@ -3484,7 +3688,8 @@ def cluster_face_groups_0153(
         "asnorm_rescued": asnorm_rescued,
         "asnorm_suppressed": asnorm_suppressed,
         "vision_calls": total_vision_calls,
-        "borderline_pairs": sorted(borderline_pairs.values(), key=lambda p: float(p["score"]), reverse=True)[:MAX_BORDERLINE_PAIRS],
+        # Apply the review budget only after remapping, vetoes and previous decisions.
+        "borderline_pairs": list(borderline_pairs.values()),
         "vision_vetoes": vision_vetoes,
         "merge_provenance": merge_provenance,
     }
@@ -5890,6 +6095,29 @@ def merge_actress_records(
             (winner_id, al["alias"]),
         )
 
+    # Both manual entry points teach the same label, including corrections of an earlier separation.
+    # Record it before moving observations and before remapping the rest of the review queue.
+    if is_manual and _table_exists(conn, "borderline_suggestions"):
+        a, b = _canon_pair(winner_id, absorbed_id)
+        prior = conn.execute(
+            "SELECT reason, status, crop_a, crop_b FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
+            (a, b),
+        ).fetchone()
+        review = prior if prior and prior["status"] in ("pending", "skipped") else None
+        evidence = _review_evidence(
+            conn, a, b, review["reason"] if review else "manual_merge",
+            review["crop_a"] if review else None, review["crop_b"] if review else None,
+        )
+        conn.execute(
+            """
+            INSERT INTO borderline_suggestions (actress_a, actress_b, score, reason, status, created_at, resolved_at)
+            VALUES (?, ?, 0, ?, 'same', ?, ?)
+            ON CONFLICT(actress_a, actress_b) DO UPDATE SET
+                reason = excluded.reason, status = 'same', resolved_at = excluded.resolved_at
+            """,
+            (a, b, evidence, now, now),
+        )
+
     # Transfer observations, videos, and appearances
     # When manually merging two actresses, lock all constituent videos so auto-grouping preserves the decision.
     if is_manual:
@@ -5974,7 +6202,7 @@ def merge_actress_records(
             for row in extra[MAX_PINNED_ANCHORS:]:
                 conn.execute("DELETE FROM actress_anchor_faces WHERE id = ?", (int(row["id"]),))
     if _table_exists(conn, "actress_prototypes"):
-        conn.execute("DELETE FROM actress_prototypes WHERE actress_id = ?", (absorbed_id,))
+        conn.execute("DELETE FROM actress_prototypes WHERE actress_id IN (?, ?)", (winner_id, absorbed_id))
     if _table_exists(conn, "borderline_suggestions"):
         # Keep a closed Same/Different/Skip row for the merged pair, and point every
         # other pending suggestion at the surviving winner.
@@ -7456,10 +7684,13 @@ def auto_group_saved_faces(
     from .grouping_calibration import active_thresholds
     th = active_thresholds(config_store, db=db)
     _adapter: dict[str, Any] = {"active": False}
+    _adapter_retrained = False
     _apply_adapter_fn = None
     if bool(getattr(ai_cfg, "enable_grouping_adapter", True)):
         try:
-            from .grouping_adapter import apply_adapter_for_vec, load_adapter
+            from .grouping_adapter import apply_adapter_for_vec, load_adapter, maybe_retrain_adapter
+            _retrain_res = maybe_retrain_adapter(db)
+            _adapter_retrained = bool(_retrain_res.get("retrained"))
             with db.read() as _aconn:
                 _adapter = load_adapter(_aconn)
             _apply_adapter_fn = apply_adapter_for_vec
@@ -7884,8 +8115,8 @@ def auto_group_saved_faces(
             seq_exact_max_min=float(th["seq_exact_max_min"]),
             cancel_check=cancel_check,
         )
+    # Persist vision vetoes BEFORE merges so vetoed pairs are excluded and purged from pending reviews.
     with db.tx() as conn:
-        persist_borderline_suggestions(conn, list(result.get("borderline_pairs") or []))
         persist_vision_vetoes(conn, list(result.get("vision_vetoes") or []))
 
     if progress_cb and not (cancel_check and cancel_check()):
@@ -7916,6 +8147,31 @@ def auto_group_saved_faces(
                         committed_ids.add(absorbed_id)
                 except KeyError:
                     continue
+    # Build merge winner lookup so newly discovered borderline pairs map onto surviving groups.
+    _merge_winner_map = {int(abs_id): int(win_id) for win_id, abs_id, _sc in merges if int(abs_id) in committed_ids}
+
+    def _surviving_id(aid: int) -> int:
+        cur = int(aid)
+        seen: set[int] = set()
+        while cur in _merge_winner_map and cur not in seen:
+            seen.add(cur)
+            cur = _merge_winner_map[cur]
+        return cur
+
+    remapped_borderline: list[dict[str, Any]] = []
+    for bp in list(result.get("borderline_pairs") or []):
+        sa = _surviving_id(int(bp["actress_a"]))
+        sb = _surviving_id(int(bp["actress_b"]))
+        if sa == sb:
+            continue
+        item = dict(bp)
+        if sa > sb:
+            item["actress_a"], item["actress_b"] = sb, sa
+            item["crop_a"], item["crop_b"] = bp.get("crop_b"), bp.get("crop_a")
+        else:
+            item["actress_a"], item["actress_b"] = sa, sb
+        remapped_borderline.append(item)
+
     with db.tx() as conn:
         committed_prov = [
             p for p in list(result.get("merge_provenance") or [])
@@ -7924,6 +8180,7 @@ def auto_group_saved_faces(
         if committed_prov:
             persist_merge_provenance(conn, committed_prov)
         remap_borderline_after_merges(conn, merges, committed_ids)
+        persist_borderline_suggestions(conn, remapped_borderline)
         try:
             from .grouping_calibration import remap_calibration_after_merges
             remap_calibration_after_merges(conn, merges, committed_ids)
@@ -7976,6 +8233,7 @@ def auto_group_saved_faces(
         "clustering_mode": clustering_mode,
         "prefer_512d_backbone": prefer_512d,
         "grouping_mode": "full",
+        "adapter_retrained": _adapter_retrained,
     }
     try:
         from .incremental_grouping import sync_index_after_identity_change

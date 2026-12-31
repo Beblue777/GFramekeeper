@@ -235,6 +235,7 @@ export const App: React.FC = () => {
   const videoPrefetchTimerRef = useRef<number | null>(null);
   const sideMetaSeqRef = useRef(0);
   const lastFacetKeyRef = useRef('');
+  const lastTotalSyncKeyRef = useRef('');
   const facetsPopulatedRef = useRef(false);
   const navStackRef = useRef<NavSnapshot[]>([]);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -422,14 +423,19 @@ export const App: React.FC = () => {
   // Quietly refresh sidebar video count when catalogue updates arrive while browsing another tab
   useEffect(() => {
     if (!backendReady || (tab === 'videos' && selectedVideoId === null)) return;
+    const syncKey = `${profile}:${epoch}:${refreshToken}`;
+    if (libraryVideoTotal !== null && lastTotalSyncKeyRef.current === syncKey) return;
     let cancelled = false;
     apiRequest<{ total: number }>('/api/videos?page=1&page_size=24&include_facets=false')
       .then((res) => {
-        if (!cancelled && typeof res?.total === 'number') setLibraryVideoTotal(res.total);
+        if (!cancelled && typeof res?.total === 'number') {
+          setLibraryVideoTotal(res.total);
+          lastTotalSyncKeyRef.current = syncKey;
+        }
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [backendReady, profile, epoch, refreshToken, tab, selectedVideoId]);
+  }, [backendReady, profile, epoch, refreshToken, tab, selectedVideoId, libraryVideoTotal]);
 
   // Fetch paginated catalogue videos with ETag LRU cache, prefetch, AbortController & sequence guard!
   const buildVideosPath = useCallback((targetPage: number, includeFacets = true) => {
@@ -499,12 +505,16 @@ export const App: React.FC = () => {
     const facetKey = JSON.stringify([profile, epoch, refreshToken, debouncedQ, filters.source_id, filters.keyword, filters.ext, debouncedDurMin, debouncedDurMax, filters.resolution, filters.actress_id, filters.uncredited, filters.watched, filters.rating, filters.continue_watching]);
     const includeFacets = videoPage === 1 || !facetsPopulatedRef.current || lastFacetKeyRef.current !== facetKey;
     const reqPath = buildVideosPath(videoPage, includeFacets);
-    const cached = getCachedPage<VideoPage>(profile, epoch, reqPath);
+    const cached = getCachedPage<VideoPage>(profile, epoch, reqPath)
+      ?? (includeFacets && videoPage > 1 ? getCachedPage<VideoPage>(profile, epoch, buildVideosPath(videoPage, false)) : undefined);
     setVideoState(cached ? 'ready' : 'loading');
     if (cached) {
       setVideos(cached.data.items || []);
       setVideoTotal(cached.data.total || 0);
-      if (isUnfiltered) setLibraryVideoTotal(cached.data.total || 0);
+      if (isUnfiltered) {
+        setLibraryVideoTotal(cached.data.total || 0);
+        lastTotalSyncKeyRef.current = `${profile}:${epoch}:${refreshToken}`;
+      }
       setVideoTotalPages(cached.data.total_pages || 1);
       if (cached.data.facets) {
         setFacets(cached.data.facets);
@@ -524,7 +534,10 @@ export const App: React.FC = () => {
         return;
       }
       setVideoState('ready');
-      if (isUnfiltered) setLibraryVideoTotal(res.total || 0);
+      if (isUnfiltered) {
+        setLibraryVideoTotal(res.total || 0);
+        lastTotalSyncKeyRef.current = `${profile}:${epoch}:${refreshToken}`;
+      }
       if (!result.notModified) {
         setVideos(res.items || []);
         setVideoTotal(res.total || 0);
@@ -1849,6 +1862,7 @@ export const App: React.FC = () => {
             key={`${profile}:${epoch}`}
             profile={profile}
             epoch={epoch}
+            refreshToken={refreshToken}
             sources={sources}
             onSourcesChanged={() => {
               invalidateProfileCache(profile, true);

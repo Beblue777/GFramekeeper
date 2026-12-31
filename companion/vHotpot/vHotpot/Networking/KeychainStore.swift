@@ -105,7 +105,7 @@ final class KeychainStore: @unchecked Sendable {
     }
 
     func loadSessionToken() -> String? {
-        guard let data = readItemFromService(service, key: sessionTokenKey),
+        guard let data = readItem(key: sessionTokenKey),
               let tok = String(data: data, encoding: .utf8),
               !tok.isEmpty else {
             return nil
@@ -124,11 +124,11 @@ final class KeychainStore: @unchecked Sendable {
     }
 
     func hasQuickLoginPassword() -> Bool {
-        readItemFromService(service, key: quickLoginPasswordKey) != nil
+        readItem(key: quickLoginPasswordKey) != nil
     }
 
     func loadQuickLoginPassword() -> String? {
-        guard let data = readItemFromService(service, key: quickLoginPasswordKey) else { return nil }
+        guard let data = readItem(key: quickLoginPasswordKey) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -143,11 +143,11 @@ final class KeychainStore: @unchecked Sendable {
     }
 
     func hasSuperUserQuickPassword() -> Bool {
-        readItemFromService(service, key: superUserQuickPasswordKey) != nil
+        readItem(key: superUserQuickPasswordKey) != nil
     }
 
     func loadSuperUserQuickPassword() -> String? {
-        guard let data = readItemFromService(service, key: superUserQuickPasswordKey) else { return nil }
+        guard let data = readItem(key: superUserQuickPasswordKey) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 

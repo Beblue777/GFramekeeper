@@ -431,6 +431,7 @@ class CompanionLANServer:
                         self._http_compat_port = http_port
                     else:
                         h_srv.should_exit = True
+                        h_th.join(timeout=2.0)
                         self._last_error = f"HTTPS is active, but HTTP stream compat port {http_port} failed to start."
                 elif http_err:
                     self._last_error = f"HTTPS is active, but HTTP stream compat port {http_port} is unavailable: {http_err}"

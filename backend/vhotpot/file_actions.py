@@ -252,10 +252,9 @@ def _cleanup_profile_cache_assets(config_store: ConfigStore, profile: Optional[s
         return
     try:
         from .thumbnails import _safe_unlink_profile_asset
-        pdir = config_store.profile_dir(profile)
         for rel in rels:
             try:
-                _safe_unlink_profile_asset(pdir, rel)
+                _safe_unlink_profile_asset(config_store, profile, rel)
             except Exception:
                 pass
     except Exception:

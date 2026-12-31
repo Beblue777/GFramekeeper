@@ -427,7 +427,7 @@ def ensure_tls_certificate(tls_dir: Path, extra_ips: Optional[list[str]] = None)
             cert_obj = x509.load_pem_x509_certificate(cert_pem)
             san_ext = cert_obj.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
             existing_ips = set(san_ext.get_values_for_type(x509.IPAddress))
-            not_before = cert_obj.not_valid_before_utc if hasattr(cert_obj, "not_valid_before_utc") else cert_obj.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+            not_before = cert_obj.not_valid_before_utc if hasattr(cert_obj, "not_valid_before_utc") else cert_obj.not_valid_before.replace(tzinfo=datetime.timezone.utc)
             not_after = cert_obj.not_valid_after_utc if hasattr(cert_obj, "not_valid_after_utc") else cert_obj.not_valid_after.replace(tzinfo=datetime.timezone.utc)
             validity_days = (not_after - not_before).days
             existing_dns = set(san_ext.get_values_for_type(x509.DNSName))

@@ -324,8 +324,10 @@ final class CompanionImageCache: @unchecked Sendable {
 
     func evict(serverKey: String, profile: CompanionProfile, path: String) {
         let urls = fileURLs(serverKey: serverKey, profile: profile, path: path)
-        try? FileManager.default.removeItem(at: urls.data)
-        try? FileManager.default.removeItem(at: urls.etag)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: urls.data)
+            try? FileManager.default.removeItem(at: urls.etag)
+        }
         memoryKeysLock.lock()
         let keys = memoryKeysByProfile[profile.rawValue] ?? []
         let suffix = "|\(path)"
@@ -339,27 +341,60 @@ final class CompanionImageCache: @unchecked Sendable {
 
     func prefetch(
         client: vHotpotAPIClient,
+        items: [(path: String, cacheVersion: Double?)],
+        sessionToken: String,
+        profile: CompanionProfile,
+        epoch: Int,
+        maxPixelSize: CGFloat = 420
+    ) {
+        var seen: Set<String> = []
+        var unique: [(path: String, cacheVersion: Double?)] = []
+        for item in items where !item.path.isEmpty {
+            let dedupKey = "\(item.path)|\(item.cacheVersion.map { String(Int64(($0 * 1000.0).rounded())) } ?? "0")"
+            if seen.insert(dedupKey).inserted {
+                unique.append(item)
+                if unique.count >= 48 { break }
+            }
+        }
+        for item in unique {
+            let mk = memKey(
+                serverKey: client.serverCacheKey,
+                profile: profile,
+                path: item.path,
+                maxPixelSize: maxPixelSize,
+                cacheVersion: item.cacheVersion
+            )
+            if memoryCache.object(forKey: mk as NSString) != nil { continue }
+            Task.detached(priority: .utility) {
+                _ = await CompanionImageCache.shared.loadImage(
+                    client: client,
+                    path: item.path,
+                    sessionToken: sessionToken,
+                    profile: profile,
+                    epoch: epoch,
+                    maxPixelSize: maxPixelSize,
+                    cacheVersion: item.cacheVersion
+                )
+            }
+        }
+    }
+
+    func prefetch(
+        client: vHotpotAPIClient,
         paths: [String],
         sessionToken: String,
         profile: CompanionProfile,
         epoch: Int,
         maxPixelSize: CGFloat = 420
     ) {
-        let unique = Array(Set(paths.filter { !$0.isEmpty })).prefix(48)
-        for p in unique {
-            let mk = memKey(serverKey: client.serverCacheKey, profile: profile, path: p, maxPixelSize: maxPixelSize)
-            if memoryCache.object(forKey: mk as NSString) != nil { continue }
-            Task.detached(priority: .utility) {
-                _ = await CompanionImageCache.shared.loadImage(
-                    client: client,
-                    path: p,
-                    sessionToken: sessionToken,
-                    profile: profile,
-                    epoch: epoch,
-                    maxPixelSize: maxPixelSize
-                )
-            }
-        }
+        prefetch(
+            client: client,
+            items: paths.map { ($0, nil) },
+            sessionToken: sessionToken,
+            profile: profile,
+            epoch: epoch,
+            maxPixelSize: maxPixelSize
+        )
     }
 
     func purgeMemory(for profile: CompanionProfile) {
@@ -382,7 +417,9 @@ final class CompanionImageCache: @unchecked Sendable {
         bumpGeneration()
         purgeMemory(for: profile)
         let dir = cacheRootURL(serverKey: serverKey, profile: profile)
-        try? FileManager.default.removeItem(at: dir)
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     func diskUsageBytes(serverKey: String, profile: CompanionProfile) -> Int64 {
@@ -548,6 +585,7 @@ final class CompanionSyncStore: ObservableObject {
     }
 
     private var pendingResync: Bool = false
+    private var pendingResyncForceFull: Bool = false
 
     /// Incrementally syncs only new/changed/deleted records since `(syncEpoch, lastRev)`.
     /// When the PC has no changes, finishes in ONE tiny ~180B request with zero media re-downloads!
@@ -567,6 +605,7 @@ final class CompanionSyncStore: ObservableObject {
         let myGen = syncGeneration
         if isSyncing && syncingGeneration == myGen {
             pendingResync = true
+            if forceFull { pendingResyncForceFull = true }
             return nil
         }
         isSyncing = true
@@ -585,9 +624,15 @@ final class CompanionSyncStore: ObservableObject {
         var cursorId = 0
         var snapshotStartRev = 0
         var didMutate = false
+        var incompleteReset = false
 
         do {
             repeat {
+                if pendingResyncForceFull {
+                    curEpoch = ""
+                    sinceRev = 0
+                    pendingResyncForceFull = false
+                }
                 pendingResync = false
                 while !Task.isCancelled {
                     var comps = URLComponents()
@@ -624,6 +669,7 @@ final class CompanionSyncStore: ObservableObject {
                         self.lastRev = 0
                         snapshotStartRev = chunk.snapshot_start_rev ?? chunk.latest_rev
                         didMutate = true
+                        incompleteReset = true
                     } else if let ssr = chunk.snapshot_start_rev, ssr > 0 {
                         snapshotStartRev = ssr
                     }
@@ -701,6 +747,7 @@ final class CompanionSyncStore: ObservableObject {
                     if !chunk.has_more {
                         self.lastSyncedAt = Date()
                         self.isHydrated = true
+                        incompleteReset = false
                         break
                     }
                     cursorType = chunk.next_cursor_type
@@ -716,6 +763,9 @@ final class CompanionSyncStore: ObservableObject {
             }
             return nil
         } catch let apiErr as CompanionAPIError {
+            if incompleteReset {
+                self.isHydrated = false
+            }
             lastSyncError = apiErr.localizedDescription
             switch apiErr {
             case .deviceRevoked, .sessionExpired:
@@ -724,6 +774,9 @@ final class CompanionSyncStore: ObservableObject {
                 return nil
             }
         } catch {
+            if incompleteReset {
+                self.isHydrated = false
+            }
             lastSyncError = error.localizedDescription
             return nil
         }

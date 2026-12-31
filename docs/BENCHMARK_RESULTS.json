@@ -1,5 +1,5 @@
 {
-  "measured_at": "2026-12-29 22:19:26",
+  "measured_at": "2026-12-31 00:21:06",
   "benchmark_400_labeled_multi_pose": {
     "total_true_pairs": 1800,
     "baseline_single_anchor_recovered": 798,
@@ -19,7 +19,7 @@
     "planted_pairs": 4000,
     "recovered_pairs": 4000,
     "false_pairs": 0,
-    "elapsed_seconds": 12.552,
-    "peak_traced_mb": 103.63
+    "elapsed_seconds": 10.344,
+    "peak_traced_mb": 103.38
   }
 }

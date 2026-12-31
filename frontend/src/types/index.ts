@@ -192,6 +192,9 @@ export interface SplitClusterPreview {
 }
 
 export interface SuggestedMerge {
+  revision?: string;
+  crop_videos_a?: Record<string, { id: number; filename: string; title: string }>;
+  crop_videos_b?: Record<string, { id: number; filename: string; title: string }>;
   id: number;
   actress_a: number;
   actress_b: number;

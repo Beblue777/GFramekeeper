@@ -38,6 +38,56 @@ function humanizeMergeReason(reason: string, reasonLabel?: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+function ReviewSide({ pair, side, profile, onOpenVideo, onInspect }: {
+  pair: SuggestedMerge;
+  side: 'a' | 'b';
+  profile: ProfileId;
+  onOpenVideo: (id: number) => void;
+  onInspect: (id: number) => void;
+}) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const name = pair[`name_${side}`];
+  const count = pair[`videos_${side}`];
+  const crops = Array.from(new Set([pair[`crop_${side}`], ...(pair[`crops_${side}`] ?? [])]))
+    .filter((crop): crop is string => !!crop && !unavailable.includes(crop))
+    .slice(0, 4);
+  const preview = selected && crops.includes(selected) ? selected : crops[0];
+  const source = pair[`crop_videos_${side}`]?.[preview];
+  const video = source ?? pair[`video_${side}`];
+  const markUnavailable = (crop: string) => setUnavailable((prev) => prev.includes(crop) ? prev : [...prev, crop]);
+
+  return (
+    <div>
+      <strong>{name}</strong>{pair[`named_${side}`] ? '' : ' · unnamed'}
+      {preview ? (
+        <img key={preview} className="review-portrait" data-testid={`review-preview-${side}`}
+          src={assetUrl(profile, preview)} alt={name} onError={() => markUnavailable(preview)} />
+      ) : (
+        <div className="media-placeholder review-portrait">No crop available</div>
+      )}
+      {crops.length > 1 && (
+        <div className="review-crop-row">
+          {crops.map((crop, index) => (
+            <button type="button" key={crop} className={`review-crop-btn${preview === crop ? ' is-active' : ''}`}
+              data-testid={`review-crop-${side}-${index}`} aria-label={`View crop ${index + 1} for ${name}`}
+              aria-pressed={preview === crop} onClick={() => setSelected(crop)}>
+              <img src={assetUrl(profile, crop)} alt="" onError={() => markUnavailable(crop)} />
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="review-video">
+        {count} {count === 1 ? 'video' : 'videos'}
+        {video && <> · <button type="button" className="btn-quiet" onClick={() => onOpenVideo(video.id)}>
+          {source ? 'Source' : 'Example'} · {video.title}
+        </button></>}
+      </div>
+      <button className="btn-quiet" onClick={() => onInspect(pair[`actress_${side}`])}>Inspect card</button>
+    </div>
+  );
+}
+
 interface TeachPair {
   video_a: number;
   video_b: number;
@@ -135,6 +185,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [splitPreview, setSplitPreview] = useState<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null } | null>(null);
   const [splitBusy, setSplitBusy] = useState(false);
   const [separatingVideoId, setSeparatingVideoId] = useState<number | null>(null);
+  const [selectedVideoIds, setSelectedVideoIds] = useState<number[]>([]);
+  const [lastSelectedVideoId, setLastSelectedVideoId] = useState<number | null>(null);
+  const [batchSeparateBusy, setBatchSeparateBusy] = useState(false);
+  const [learningNotice, setLearningNotice] = useState<{ count: number; message: string } | null>(null);
   const [anchorBusy, setAnchorBusy] = useState(false);
   const [outliersOnly, setOutliersOnly] = useState(false);
   const [editingNotes, setEditingNotes] = useState(false);
@@ -143,9 +197,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   // Suggested merge review state
   const [suggested, setSuggested] = useState<SuggestedMerge[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [resolveBusy, setResolveBusy] = useState(false);
+  const [reviewStats, setReviewStats] = useState({ reviewed: 0, merged: 0, different: 0, skipped: 0 });
   const reviewCardRef = useRef<HTMLDivElement | null>(null);
+  const queueRequest = useRef(0);
+  const reviewSession = useRef(0);
+  const savingDecision = useRef(false);
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [skippedTotal, setSkippedTotal] = useState(0);
+  const [showSkipped, setShowSkipped] = useState(false);
+  const [reviewPage, setReviewPage] = useState(1);
+  const [reviewPages, setReviewPages] = useState(1);
+  const reviewTotal = showSkipped ? skippedTotal : pendingTotal;
+  const [reviewError, setReviewError] = useState('');
+  const [reviewRefresh, setReviewRefresh] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [teachPairs, setTeachPairs] = useState<TeachPair[]>([]);
   const [teachIndex, setTeachIndex] = useState(0);
@@ -207,6 +274,16 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   // Reset profile-scoped UI state whenever switching profile or epoch
   useEffect(() => {
     setMergeSelected([]);
+    setSuggested([]);
+    setPendingTotal(0);
+    setSkippedTotal(0);
+    setShowSkipped(false);
+    setReviewPage(1);
+    setReviewPages(1);
+    setReviewLoading(false);
+    setReviewError('');
+    setResolveBusy(false);
+    savingDecision.current = false;
     setReviewOpen(false);
     setReviewIndex(0);
     setLookupConfirm(null);
@@ -223,23 +300,179 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     setAliasDraft('');
     setNotice(null);
     setOutliersOnly(false);
+    setSelectedVideoIds([]);
+    setLastSelectedVideoId(null);
+    setLearningNotice(null);
     setMergeConfirmOpen(false);
     setEditingNotes(false);
     setNotesDraft('');
   }, [selectedActressId, profile, epoch]);
 
-  // Focus suggested merge card when review opens so keyboard shortcuts work immediately
+  // One request owns the queue. Refreshes cannot overwrite a newer session or decision.
+  useEffect(() => () => { reviewSession.current++; }, [profile, epoch]);
   useEffect(() => {
-    if (reviewOpen && suggested.length > 0) {
-      window.setTimeout(() => {
-        reviewCardRef.current?.focus();
-      }, 0);
+    if (selectedActressId !== null || resolveBusy) return;
+    const request = ++queueRequest.current;
+    if (reviewOpen) setReviewLoading(true);
+    const params = new URLSearchParams();
+    if (!reviewOpen) params.set('counts_only', 'true');
+    if (showSkipped) params.set('skipped', 'true');
+    if (reviewPage > 1) params.set('page', String(reviewPage));
+    const suffix = params.size ? `?${params}` : '';
+    apiRequest<{
+      items: SuggestedMerge[]; total?: number; page?: number; pages?: number;
+      pending_total?: number; skipped_total?: number;
+    }>(`/api/actresses/suggested-merges${suffix}`)
+      .then((res) => {
+        if (request !== queueRequest.current) return;
+        if (!Array.isArray(res.items)) throw new Error('Invalid review response');
+        const next = res.items;
+        setReviewIndex((idx) => {
+          const current = suggested[idx];
+          const pos = current ? next.findIndex((item) => item.id === current.id) : -1;
+          return pos >= 0 ? pos : Math.min(idx, Math.max(0, next.length - 1));
+        });
+        setSuggested(next);
+        setPendingTotal(res.pending_total ?? res.total ?? next.length);
+        setSkippedTotal(res.skipped_total ?? 0);
+        setReviewPage(res.page ?? 1);
+        setReviewPages(res.pages ?? 1);
+        setReviewError('');
+      })
+      .catch(() => {
+        if (request === queueRequest.current) setReviewError('Could not refresh close matches. Reload to check the remaining pairs.');
+      })
+      .finally(() => {
+        if (request === queueRequest.current) setReviewLoading(false);
+      });
+    return () => { queueRequest.current++; };
+  }, [profile, epoch, selectedActressId, resolveBusy, reviewOpen, reviewRefresh, refreshToken, galleryRefresh, showSkipped, reviewPage]);
+
+  const switchReviewPage = (skipped: boolean, page = 1, index = 0) => {
+    if (reviewLoading || savingDecision.current || (skipped === showSkipped && page === reviewPage)) return;
+    queueRequest.current++;
+    setReviewLoading(true);
+    setSuggested([]);
+    setReviewIndex(index);
+    setReviewPage(page);
+    setShowSkipped(skipped);
+  };
+
+  const moveReview = (direction: -1 | 1) => {
+    const next = reviewIndex + direction;
+    if (next >= 0 && next < suggested.length) {
+      setReviewIndex(next);
+    } else if (next < 0 && reviewPage > 1) {
+      switchReviewPage(showSkipped, reviewPage - 1, Number.MAX_SAFE_INTEGER);
+    } else if (next >= suggested.length && reviewPage < reviewPages) {
+      switchReviewPage(showSkipped, reviewPage + 1);
     }
-  }, [reviewOpen, suggested.length]);
+  };
+
+  const activeReviewPairId =
+    reviewOpen && suggested.length > 0
+      ? suggested[Math.min(reviewIndex, suggested.length - 1)]?.id ?? null
+      : null;
+  const [nameChoice, setNameChoice] = useState<SuggestedMerge | null>(null);
+  useEffect(() => setNameChoice(null), [suggested, activeReviewPairId, selectedActressId, reviewOpen]);
+  const resolveSuggestedPair = async (
+    pair: SuggestedMerge, action: 'same_person' | 'different' | 'skip' | 'restore', winnerId?: number,
+  ) => {
+    if (savingDecision.current || reviewLoading || reviewError) return;
+    if (action === 'same_person' && pair.named_a && pair.named_b && pair.name_a !== pair.name_b && winnerId == null) {
+      setNameChoice(pair);
+      return;
+    }
+    setNameChoice(null);
+    savingDecision.current = true;
+    const session = reviewSession.current;
+    queueRequest.current++;
+    setResolveBusy(true);
+    try {
+      await apiRequest(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action, expected_pair: [pair.actress_a, pair.actress_b], expected_revision: pair.revision,
+          winner_id: winnerId, from_skipped: showSkipped || undefined,
+        }),
+      });
+      if (session !== reviewSession.current) return;
+      if (action !== 'restore') setReviewStats((prev) => ({
+        reviewed: prev.reviewed + 1,
+        merged: prev.merged + (action === 'same_person' ? 1 : 0),
+        different: prev.different + (action === 'different' ? 1 : 0),
+        skipped: prev.skipped + (action === 'skip' ? 1 : 0),
+      }));
+      invalidateProfileCache(profile);
+      if (action === 'same_person') refreshGallery();
+      if (action === 'same_person' || action === 'different') {
+        setNotice({
+          kind: 'success',
+          text: action === 'same_person'
+            ? 'Merged the cards and saved your decision for the next grouping run.'
+            : 'Kept as different people. Auto Grouping will keep these cards separate.',
+        });
+      } else {
+        setNotice({ kind: 'success', text: action === 'skip' ? 'Moved to Skipped. You can review this pair later.' : 'Returned to Pending.' });
+      }
+    } catch (err: any) {
+      if (session === reviewSession.current) setNotice({ kind: 'error', text: err?.message || 'Could not confirm the decision. Check the refreshed queue.' });
+    } finally {
+      if (session === reviewSession.current) {
+        savingDecision.current = false;
+        setReviewLoading(true);
+        setResolveBusy(false);
+      }
+    }
+  };
+
+  // Focus suggested merge card when review opens so screen readers / users orient cleanly
+  useEffect(() => {
+    if (reviewOpen && suggested.length > 0 && selectedActressId === null && !reviewError) {
+      const timer = window.setTimeout(() => reviewCardRef.current?.focus(), 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [reviewOpen, activeReviewPairId, selectedActressId, reviewError]);
+
+  // Global keyboard shortcuts for Review Close Matches (safe when focus is on form fields or buttons)
+  useEffect(() => {
+    if (!reviewOpen || nameChoice || helpOpen || reviewLoading || reviewError || selectedActressId !== null || suggested.length === 0) return;
+    if (lookupConfirm || lookupResult || mergeConfirmOpen || renamingId !== null || splitOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target && target !== document.body && !reviewCardRef.current?.contains(target)) return;
+      const tag = target?.tagName?.toUpperCase() || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      const onInteractive = Boolean(target?.closest('button, a, [role="button"]'));
+      if (resolveBusy) return;
+      const clampedIdx = Math.min(reviewIndex, suggested.length - 1);
+      const pair = suggested[clampedIdx];
+      if (!pair) return;
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        void resolveSuggestedPair(pair, 'same_person');
+      } else if (e.key === 'd' || e.key === 'D') {
+        e.preventDefault();
+        void resolveSuggestedPair(pair, 'different');
+      } else if (!showSkipped && (e.key === 'k' || e.key === 'K' || (e.key === ' ' && !onInteractive))) {
+        e.preventDefault();
+        void resolveSuggestedPair(pair, 'skip');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        moveReview(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        moveReview(-1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [reviewOpen, nameChoice, helpOpen, showSkipped, reviewPage, reviewPages, reviewLoading, reviewError, selectedActressId, suggested, reviewIndex, resolveBusy, lookupConfirm, lookupResult, mergeConfirmOpen, renamingId, splitOpen]);
 
   // Capture-phase Escape handler for modals & inline edit states (prevents parent navigation Back)
   useEffect(() => {
-    if (!lookupConfirm && !lookupResult && !mergeConfirmOpen && renamingId === null && !splitOpen && !reviewOpen) {
+    if (!lookupConfirm && !lookupResult && !mergeConfirmOpen && renamingId === null && !splitOpen && !helpOpen && !reviewOpen) {
       return;
     }
     const onKeyCapture = (e: KeyboardEvent) => {
@@ -257,13 +490,18 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         setRenamingId(null);
       } else if (splitOpen) {
         setSplitOpen(false);
+      } else if (helpOpen) {
+        setHelpOpen(false);
+      } else if (nameChoice) {
+        setNameChoice(null);
+        reviewCardRef.current?.focus();
       } else if (reviewOpen) {
         setReviewOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [lookupConfirm, lookupResult, lookupBusy, mergeConfirmOpen, mergeBusy, renamingId, splitOpen, reviewOpen]);
+  }, [lookupConfirm, lookupResult, lookupBusy, mergeConfirmOpen, mergeBusy, renamingId, splitOpen, helpOpen, reviewOpen, nameChoice]);
 
   const buildGalleryPath = (targetPage: number) => {
     const params = new URLSearchParams({
@@ -351,33 +589,18 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    apiRequest<{ enabled: boolean; has_api_key: boolean }>('/api/actresses/online-lookup/status')
+    apiRequest<{ enabled: boolean; has_api_key: boolean; enable_incremental_grouping?: boolean }>('/api/actresses/online-lookup/status')
       .then((st) => {
         if (cancelled) return;
         setLookupStatus(st);
         if (st?.enabled) setLookupPanelOpen(true);
-      })
-      .catch(() => {});
-    apiRequest<{ settings?: { enable_incremental_grouping?: boolean } }>('/api/ai/settings')
-      .then((res) => {
-        if (cancelled) return;
-        setEnableIncrementalGrouping(Boolean(res?.settings?.enable_incremental_grouping));
+        if (typeof st?.enable_incremental_grouping === 'boolean') {
+          setEnableIncrementalGrouping(st.enable_incremental_grouping);
+        }
       })
       .catch(() => {});
     return () => { cancelled = true; };
   }, [profile, epoch]);
-
-  useEffect(() => {
-    let cancelled = false;
-    apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges')
-      .then((res) => {
-        if (!cancelled) setSuggested(res.items || []);
-      })
-      .catch(() => {
-        if (!cancelled) setSuggested([]);
-      });
-    return () => { cancelled = true; };
-  }, [profile, epoch, refreshToken, galleryRefresh]);
 
   useEffect(() => {
     setDetail((prev) => (prev && prev.actress?.id === selectedActressId ? prev : null));
@@ -1094,118 +1317,280 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         {/* Videos under this Primary Actress (Side-by-side Face Thumbnail + Sheet Preview Grid Cards) */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
           <h2 style={{ margin: 0 }}>Videos ({visibleVideos.length}{outliersOnly && outlierCount > 0 ? ` of ${detail.videos.length}` : ''})</h2>
-          {outlierCount > 0 && (
-            <button
-              className={outliersOnly ? 'btn-primary' : ''}
-              onClick={() => setOutliersOnly((prev) => !prev)}
-              data-testid="toggle-outliers-only"
-            >
-              <AlertTriangle size={13} /> Outliers only ({outlierCount})
-            </button>
-          )}
-        </div>
-        <div className="video-grid">
-          {visibleVideos.map((v) => (
-            <article key={v.id} className="video-card">
-              <div className="video-card-media">
-                <div className="video-card-thumb-wrap">
-                  <button
-                    className="video-card-thumb-btn"
-                    onClick={() => onOpenVideo(v.id)}
-                    title={`Open details: ${v.title}`}
-                  >
-                    {v.thumbnail_rel ? (
-                      <img src={assetUrl(profile, v.thumbnail_rel, v.updated_at)} alt={v.title} loading="lazy" decoding="async" />
-                    ) : (
-                      <div className="media-placeholder"><Film size={22} /><span>Thumbnail</span></div>
-                    )}
-                    <span className="media-chip">{formatDuration(v.duration)}</span>
-                    {v.watched && <span className="media-chip-watched">Watched</span>}
-                  </button>
-                  <WatchProgressBar video={v} />
-                </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="selection-toolbar" role="group" aria-label="Select videos to remove">
+              <button
+                data-testid="select-all-actress-videos"
+                disabled={visibleVideos.length === 0 || batchSeparateBusy}
+                onClick={() => {
+                  const allIds = visibleVideos.map((v) => v.id);
+                  const allSelected = allIds.length > 0 && allIds.every((id) => selectedVideoIds.includes(id));
+                  setSelectedVideoIds(allSelected ? [] : allIds);
+                  setLastSelectedVideoId(allSelected ? null : (allIds[allIds.length - 1] ?? null));
+                }}
+              >
+                {visibleVideos.length > 0 && visibleVideos.every((v) => selectedVideoIds.includes(v.id)) ? 'Deselect all' : 'Select all'}
+              </button>
+              {outlierCount > 0 && (
                 <button
-                  className="video-card-still-btn"
+                  data-testid="select-outlier-actress-videos"
+                  disabled={batchSeparateBusy}
                   onClick={() => {
-                    if (v.has_sheet) {
-                      openSheetViewerNative(v.id, v.title, profile, epoch)
-                        .then((opened) => {
-                          if (!opened) {
+                    const oIds = detail.videos.filter((v) => v.is_outlier).map((v) => v.id);
+                    setSelectedVideoIds(oIds);
+                    setLastSelectedVideoId(oIds[oIds.length - 1] ?? null);
+                  }}
+                >
+                  Select outliers ({outlierCount})
+                </button>
+              )}
+              {selectedVideoIds.length > 0 && (
+                <button
+                  className="btn-quiet"
+                  disabled={batchSeparateBusy}
+                  onClick={() => {
+                    setSelectedVideoIds([]);
+                    setLastSelectedVideoId(null);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {outlierCount > 0 && (
+              <button
+                className={outliersOnly ? 'btn-primary' : ''}
+                onClick={() => setOutliersOnly((prev) => !prev)}
+                data-testid="toggle-outliers-only"
+              >
+                <AlertTriangle size={13} /> Outliers only ({outlierCount})
+              </button>
+            )}
+          </div>
+        </div>
+
+        {learningNotice && (
+          <div
+            className="panel"
+            data-testid="learning-notice-banner"
+            style={{
+              marginBottom: 12,
+              padding: '10px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              borderColor: 'var(--accent-primary)',
+            }}
+          >
+            <div style={{ fontSize: 13, color: 'var(--text-primary)' }}>
+              <strong>{learningNotice.message}</strong>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <button
+                className="btn-primary"
+                data-testid="run-auto-group-after-remove"
+                disabled={jobBusy}
+                onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+              >
+                <Sparkles size={13} /> Run Auto Grouping
+              </button>
+              <button className="btn-quiet" onClick={() => setLearningNotice(null)} aria-label="Dismiss learning notice">
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="video-grid">
+          {visibleVideos.map((v) => {
+            const isSelected = selectedVideoIds.includes(v.id);
+            const toggleVideoSelect = (shiftKey: boolean) => {
+              if (shiftKey && lastSelectedVideoId !== null) {
+                const startIdx = visibleVideos.findIndex((item) => item.id === lastSelectedVideoId);
+                const endIdx = visibleVideos.findIndex((item) => item.id === v.id);
+                if (startIdx >= 0 && endIdx >= 0) {
+                  const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+                  const rangeIds = visibleVideos.slice(lo, hi + 1).map((item) => item.id);
+                  setSelectedVideoIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+                  setLastSelectedVideoId(v.id);
+                  return;
+                }
+              }
+              setSelectedVideoIds((prev) => (prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]));
+              setLastSelectedVideoId(v.id);
+            };
+            return (
+              <article key={v.id} className={`video-card${isSelected ? ' is-selected' : ''}`}>
+                <div className="video-card-media">
+                  <button
+                    type="button"
+                    className={`video-select-check${isSelected ? ' is-selected' : ''}`}
+                    data-testid={`select-actress-video-${v.id}`}
+                    aria-label={isSelected ? `Deselect ${v.title}` : `Select ${v.title}`}
+                    aria-pressed={isSelected}
+                    disabled={batchSeparateBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleVideoSelect(e.shiftKey);
+                    }}
+                  >
+                    {isSelected && <Check size={12} />}
+                  </button>
+                  <div className="video-card-thumb-wrap">
+                    <button
+                      className="video-card-thumb-btn"
+                      onClick={() => onOpenVideo(v.id)}
+                      title={`Open details: ${v.title}`}
+                    >
+                      {v.thumbnail_rel ? (
+                        <img src={assetUrl(profile, v.thumbnail_rel, v.updated_at)} alt={v.title} loading="lazy" decoding="async" />
+                      ) : (
+                        <div className="media-placeholder"><Film size={22} /><span>Thumbnail</span></div>
+                      )}
+                      <span className="media-chip">{formatDuration(v.duration)}</span>
+                      {v.watched && <span className="media-chip-watched">Watched</span>}
+                    </button>
+                    <WatchProgressBar video={v} />
+                  </div>
+                  <button
+                    className="video-card-still-btn"
+                    onClick={() => {
+                      if (v.has_sheet) {
+                        openSheetViewerNative(v.id, v.title, profile, epoch)
+                          .then((opened) => {
+                            if (!opened) {
+                              if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
+                              else onOpenVideo(v.id);
+                            }
+                          })
+                          .catch(() => {
                             if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
                             else onOpenVideo(v.id);
-                          }
-                        })
-                        .catch(() => {
-                          if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
-                          else onOpenVideo(v.id);
-                        });
-                    } else {
-                      onOpenVideo(v.id);
-                    }
-                  }}
-                  title={v.has_sheet ? 'Open screenshot sheet' : 'Open accompanying screenshot'}
-                >
-                  {v.has_sheet ? (
-                    <img
-                      src={v.sheet_preview_rel ? assetUrl(profile, v.sheet_preview_rel, v.updated_at) : sheetImageUrl(v.id, true, false, v.updated_at)}
-                      alt="Screenshot sheet preview"
-                      className="is-sheet-preview"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : v.has_still ? (
-                    <img src={stillImageUrl(v.id, v.updated_at)} alt="Accompanying screenshot" loading="lazy" decoding="async" />
-                  ) : (
-                    <div className="media-placeholder"><Grid size={18} /><span>Sheet</span></div>
-                  )}
-                  <span className="media-chip" style={{ fontSize: 10 }}>
-                    {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
-                  </span>
-                </button>
-              </div>
-              <div className="video-card-body" onClick={() => onOpenVideo(v.id)} style={{ cursor: 'pointer' }}>
-                <div className="video-card-title">{v.title}</div>
-                <div className="video-card-filename">{v.filename}</div>
-                <div className="video-card-meta">
-                  <span className="badge">{v.res_bucket.toUpperCase()}</span>
-                  <span className="badge">{v.ext.toUpperCase()}</span>
-                  {v.rating && <span className="badge badge-green">{v.rating}</span>}
-                  {typeof v.centroid_sim === 'number' && (
-                    <span
-                      className={`badge ${v.is_outlier ? 'badge-danger' : ''}`}
-                      data-testid={`centroid-sim-${v.id}`}
-                      title="Similarity to this actress centroid"
-                    >
-                      {v.is_outlier ? 'Outlier' : 'Match'} {v.centroid_sim.toFixed(2)}
+                          });
+                      } else {
+                        onOpenVideo(v.id);
+                      }
+                    }}
+                    title={v.has_sheet ? 'Open screenshot sheet' : 'Open accompanying screenshot'}
+                  >
+                    {v.has_sheet ? (
+                      <img
+                        src={v.sheet_preview_rel ? assetUrl(profile, v.sheet_preview_rel, v.updated_at) : sheetImageUrl(v.id, true, false, v.updated_at)}
+                        alt="Screenshot sheet preview"
+                        className="is-sheet-preview"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    ) : v.has_still ? (
+                      <img src={stillImageUrl(v.id, v.updated_at)} alt="Accompanying screenshot" loading="lazy" decoding="async" />
+                    ) : (
+                      <div className="media-placeholder"><Grid size={18} /><span>Sheet</span></div>
+                    )}
+                    <span className="media-chip" style={{ fontSize: 10 }}>
+                      {v.has_sheet ? 'Sheet' : v.has_still ? 'Still' : 'None'}
                     </span>
-                  )}
+                  </button>
                 </div>
-                <button
-                  className={v.is_outlier ? 'btn-danger' : 'btn-quiet'}
-                  style={{ fontSize: 11.5, padding: '3px 8px', alignSelf: 'flex-start', marginTop: 4 }}
-                  data-testid={`separate-video-${v.id}`}
-                  disabled={separatingVideoId === v.id}
-                  onClick={async (e) => {
-                    e.stopPropagation();
-                    setSeparatingVideoId(v.id);
-                    try {
-                      await apiRequest(`/api/actresses/${a.id}/videos/${v.id}/separate`, { method: 'POST' });
-                      invalidateProfileCache(profile);
-                      await loadDetail(a.id);
-                      setNotice({ kind: 'success', text: 'Video separated from this actress.' });
-                    } catch (err: any) {
-                      setNotice({ kind: 'error', text: err?.message || 'Could not separate video' });
-                    } finally {
-                      setSeparatingVideoId(null);
-                    }
-                  }}
-                >
-                  {separatingVideoId === v.id ? 'Separating…' : 'Not this person'}
-                </button>
-              </div>
-            </article>
-          ))}
+                <div className="video-card-body" onClick={() => onOpenVideo(v.id)} style={{ cursor: 'pointer' }}>
+                  <div className="video-card-title">{v.title}</div>
+                  <div className="video-card-filename">{v.filename}</div>
+                  <div className="video-card-meta">
+                    <span className="badge">{v.res_bucket.toUpperCase()}</span>
+                    <span className="badge">{v.ext.toUpperCase()}</span>
+                    {v.rating && <span className="badge badge-green">{v.rating}</span>}
+                    {typeof v.centroid_sim === 'number' && (
+                      <span
+                        className={`badge ${v.is_outlier ? 'badge-danger' : ''}`}
+                        data-testid={`centroid-sim-${v.id}`}
+                        title="Similarity to this actress centroid"
+                      >
+                        {v.is_outlier ? 'Outlier' : 'Match'} {v.centroid_sim.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    className={v.is_outlier ? 'btn-danger' : 'btn-quiet'}
+                    style={{ fontSize: 11.5, padding: '3px 8px', alignSelf: 'flex-start', marginTop: 4 }}
+                    data-testid={`separate-video-${v.id}`}
+                    disabled={separatingVideoId !== null || batchSeparateBusy}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      setSeparatingVideoId(v.id);
+                      try {
+                        await apiRequest(`/api/actresses/${a.id}/videos/${v.id}/separate`, { method: 'POST' });
+                        invalidateProfileCache(profile);
+                        setSelectedVideoIds((prev) => prev.filter((id) => id !== v.id));
+                        await loadDetail(a.id);
+                        setLearningNotice({
+                          count: 1,
+                          message: 'Removed 1 video from this actress. The separation is saved. Run Auto Grouping to check for a better match.',
+                        });
+                        setNotice({ kind: 'success', text: 'Video removed from this actress and saved for Auto Grouping learning.' });
+                      } catch (err: any) {
+                        setNotice({ kind: 'error', text: err?.message || 'Could not separate video' });
+                      } finally {
+                        setSeparatingVideoId(null);
+                      }
+                    }}
+                  >
+                    {separatingVideoId === v.id ? 'Removing…' : 'Not this person'}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
+
+        {selectedVideoIds.length > 0 && (
+          <div className="batch-action-bar" data-testid="actress-batch-action-bar">
+            <strong>{selectedVideoIds.length} {selectedVideoIds.length === 1 ? 'video' : 'videos'} selected</strong>
+            <button
+              className="btn-danger"
+              data-testid="batch-remove-from-actress"
+              disabled={batchSeparateBusy || separatingVideoId !== null}
+              onClick={async () => {
+                setBatchSeparateBusy(true);
+                const toRemove = [...selectedVideoIds];
+                try {
+                  const res = await apiRequest<{ removed_count?: number }>(`/api/actresses/${a.id}/videos/separate-batch`, {
+                    method: 'POST',
+                    body: JSON.stringify({ video_ids: toRemove }),
+                  });
+                  const count = Number(res?.removed_count ?? toRemove.length);
+                  invalidateProfileCache(profile);
+                  setSelectedVideoIds([]);
+                  setLastSelectedVideoId(null);
+                  await loadDetail(a.id);
+                  setLearningNotice({
+                    count,
+                    message: `Removed ${count} ${count === 1 ? 'video' : 'videos'} from this actress. The separations are saved. Run Auto Grouping to check for better matches.`,
+                  });
+                  setNotice({
+                    kind: 'success',
+                    text: `Removed ${count} ${count === 1 ? 'video' : 'videos'} from this actress and saved feedback for learning.`,
+                  });
+                } catch (err: any) {
+                  setNotice({ kind: 'error', text: err?.message || 'Could not remove selected videos' });
+                } finally {
+                  setBatchSeparateBusy(false);
+                }
+              }}
+            >
+              {batchSeparateBusy ? 'Removing…' : 'Remove from this actress'}
+            </button>
+            <button
+              disabled={batchSeparateBusy}
+              onClick={() => {
+                setSelectedVideoIds([]);
+                setLastSelectedVideoId(null);
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        )}
 
         {splitOpen && splitPreview && (
           <div className="panel" data-testid="split-actress-preview" style={{ marginTop: 16 }}>
@@ -1332,19 +1717,24 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </button>
             <button
               data-testid="review-suggested-merges"
-              className={suggested.length > 0 ? 'btn-accent-pill' : ''}
-              onClick={async () => {
-                try {
-                  const res = await apiRequest<{ items: SuggestedMerge[] }>('/api/actresses/suggested-merges');
-                  setSuggested(res.items || []);
-                  setReviewIndex(0);
-                  setReviewOpen(true);
-                } catch (err: any) {
-                  setNotice({ kind: 'error', text: err?.message || 'Could not load close matches' });
+              className={pendingTotal > 0 ? 'btn-accent-pill' : ''}
+              disabled={resolveBusy}
+              aria-expanded={reviewOpen}
+              onClick={() => {
+                if (reviewOpen) {
+                  setReviewOpen(false);
+                  return;
                 }
+                setReviewLoading(true);
+                if (showSkipped || reviewPage !== 1 || !pendingTotal) setSuggested([]);
+                setShowSkipped(!pendingTotal && skippedTotal > 0);
+                setReviewPage(1);
+                setReviewIndex(0);
+                setReviewStats({ reviewed: 0, merged: 0, different: 0, skipped: 0 });
+                setReviewOpen(true);
               }}
             >
-              Review close matches{suggested.length ? ` (${suggested.length})` : ''}
+              {reviewOpen ? 'Hide matches' : `Review close matches${pendingTotal ? ` (${pendingTotal})` : skippedTotal ? ` (${skippedTotal} skipped)` : ''}`}
             </button>
             <button
               data-testid="help-auto-grouping"
@@ -1362,132 +1752,113 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       {renderNoticeBanner()}
 
       {reviewOpen && (
-        <div className="panel" data-testid="suggested-merge-review">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <div className="panel close-match-review" data-testid="suggested-merge-review" aria-busy={resolveBusy || reviewLoading}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
             <h2 style={{ margin: 0 }}>Review close matches</h2>
-            <button className="btn-quiet" onClick={() => setReviewOpen(false)} aria-label="Close review"><X size={16} /></button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {reviewStats.reviewed > 0 && (
+                <span className="badge" data-testid="review-session-stats">
+                  {reviewStats.reviewed} reviewed · {reviewStats.merged} merged · {reviewStats.different} different · {reviewStats.skipped} skipped
+                </span>
+              )}
+              <button className="btn-quiet" onClick={() => setReviewOpen(false)} aria-label="Close review"><X size={16} /></button>
+            </div>
           </div>
-          <p style={{ color: 'var(--text-secondary)', marginTop: 0, fontSize: 13 }}>
-            Auto Grouping found two cards that look alike but were not clear enough to merge. Your decision updates the catalogue
-            and becomes training data for later grouping. Inspect both cards if one crop is not enough.
-          </p>
-          {suggested.length === 0 ? (
-            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>No close matches are waiting. Run Auto-group saved faces to refresh this list.</p>
+          <div className="review-queues">
+            <div className="segmented-glass" role="group" aria-label="Review queue">
+              {[false, true].map((skipped) => (
+                <button key={String(skipped)} disabled={reviewLoading || resolveBusy}
+                  aria-pressed={showSkipped === skipped} className={showSkipped === skipped ? 'is-active' : ''}
+                  onClick={() => switchReviewPage(skipped)}>
+                  {skipped ? `Skipped (${skippedTotal})` : `Pending (${pendingTotal})`}
+                </button>
+              ))}
+            </div>
+            <span>{showSkipped ? 'Skipped pairs stay out of training until you decide.' : 'Same merges the cards immediately. Different keeps them apart.'}</span>
+          </div>
+          {reviewLoading && !suggested.length ? <p role="status">Loading close matches…</p> : reviewError ? (
+            <div role="alert">{reviewError} <button disabled={reviewLoading} onClick={() => setReviewRefresh((n) => n + 1)}>Reload matches</button></div>
+          ) : suggested.length === 0 ? (
+            showSkipped ? (
+              <p>No skipped pairs. Choose Pending to review new matches.</p>
+            ) : reviewStats.reviewed > 0 ? (
+              <div className="glass-well" data-testid="review-complete-summary" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                <div>
+                  <strong>{skippedTotal ? 'No pending pairs' : 'All close matches reviewed'}</strong>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                    {reviewStats.merged} merged · {reviewStats.different} marked different · {reviewStats.skipped} skipped.
+                  </div>
+                </div>
+                {reviewStats.merged + reviewStats.different > 0 && <button
+                  className="btn-primary"
+                  data-testid="review-complete-run-auto-group"
+                  disabled={jobBusy}
+                  onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+                >
+                  <Sparkles size={13} /> Run Auto Grouping
+                </button>}
+              </div>
+            ) : (
+              <p>{skippedTotal ? 'Open Skipped to revisit pairs you set aside.' : 'No close matches are waiting. Run Auto-group saved faces to refresh this list.'}</p>
+            )
           ) : (
             (() => {
               const clampedIdx = Math.min(reviewIndex, suggested.length - 1);
               const pair = suggested[clampedIdx];
-              const resolve = async (action: 'same_person' | 'different' | 'skip') => {
-                if (resolveBusy) return;
-                setResolveBusy(true);
-                try {
-                  await apiRequest(`/api/actresses/suggested-merges/${pair.id}/resolve`, {
-                    method: 'POST',
-                    body: JSON.stringify({ action }),
-                  });
-                  const next = suggested.filter((item) => item.id !== pair.id);
-                  setSuggested(next);
-                  setReviewIndex((idx) => Math.min(idx, Math.max(0, next.length - 1)));
-                  invalidateProfileCache(profile);
-                  if (action === 'same_person') refreshGallery();
-                  if (action === 'same_person' || action === 'different') {
-                    setNotice({
-                      kind: 'success',
-                      text: action === 'same_person'
-                        ? 'Merged as the same person. Re-run Auto-group saved faces after several decisions, then retrain the grouping adapter in Help Auto Grouping.'
-                        : 'Kept as different people. Auto Grouping will not merge this pair again.',
-                    });
-                  }
-                } catch (err: any) {
-                  setNotice({ kind: 'error', text: err?.message || 'Could not resolve this close match' });
-                } finally {
-                  setResolveBusy(false);
-                }
-              };
-              const extraCrops = (crops: string[] | undefined, primary: string | null) =>
-                (crops || []).filter((crop) => crop && crop !== primary).slice(0, 3);
               return (
                 <div
                   ref={reviewCardRef}
                   tabIndex={0}
                   data-testid="suggested-merge-card"
                   style={{ outline: 'none' }}
-                  onKeyDown={(e) => {
-                    if (resolveBusy) return;
-                    if (e.key === 's' || e.key === 'S') { e.preventDefault(); void resolve('same_person'); }
-                    if (e.key === 'd' || e.key === 'D') { e.preventDefault(); void resolve('different'); }
-                    if (e.key === 'k' || e.key === 'K' || e.key === ' ') { e.preventDefault(); void resolve('skip'); }
-                    if (e.key === 'ArrowRight') { e.preventDefault(); setReviewIndex((idx) => Math.min(suggested.length - 1, idx + 1)); }
-                    if (e.key === 'ArrowLeft') { e.preventDefault(); setReviewIndex((idx) => Math.max(0, idx - 1)); }
-                    if (e.key === 'Escape') setReviewOpen(false);
-                  }}
                 >
                   <div style={{ color: 'var(--text-secondary)', fontSize: 12.5, marginBottom: 8 }}>
-                    {clampedIdx + 1} of {suggested.length} · match {pair.score.toFixed(3)} · {humanizeMergeReason(pair.reason, pair.reason_label)}
-                  </div>
-                  <div style={{ display: 'flex', gap: 20, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-                    <div>
-                      {pair.crop_a ? (
-                        <img src={assetUrl(profile, pair.crop_a)} alt={pair.name_a} style={{ width: 112, height: 112, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
-                      ) : (
-                        <div className="media-placeholder" style={{ width: 112, height: 112 }}>No crop</div>
-                      )}
-                      <div className="review-crop-row">
-                        {extraCrops(pair.crops_a, pair.crop_a).map((crop) => (
-                          <img key={crop} src={assetUrl(profile, crop)} alt="" />
-                        ))}
-                      </div>
-                      <div><strong>{pair.name_a}</strong>{pair.named_a ? '' : ' · unnamed'}</div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        {pair.videos_a} {pair.videos_a === 1 ? 'video' : 'videos'}
-                        {pair.video_a ? ` · ${pair.video_a.title}` : ''}
-                      </div>
-                      <button
-                        className="btn-quiet"
-                        style={{ padding: '2px 0', fontSize: 11.5 }}
-                        onClick={() => onSelectActress(pair.actress_a)}
-                      >
-                        Inspect card
-                      </button>
-                    </div>
-                    <div>
-                      {pair.crop_b ? (
-                        <img src={assetUrl(profile, pair.crop_b)} alt={pair.name_b} style={{ width: 112, height: 112, objectFit: 'cover', objectPosition: 'center 18%', borderRadius: 8 }} />
-                      ) : (
-                        <div className="media-placeholder" style={{ width: 112, height: 112 }}>No crop</div>
-                      )}
-                      <div className="review-crop-row">
-                        {extraCrops(pair.crops_b, pair.crop_b).map((crop) => (
-                          <img key={crop} src={assetUrl(profile, crop)} alt="" />
-                        ))}
-                      </div>
-                      <div><strong>{pair.name_b}</strong>{pair.named_b ? '' : ' · unnamed'}</div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        {pair.videos_b} {pair.videos_b === 1 ? 'video' : 'videos'}
-                        {pair.video_b ? ` · ${pair.video_b.title}` : ''}
-                      </div>
-                      <button
-                        className="btn-quiet"
-                        style={{ padding: '2px 0', fontSize: 11.5 }}
-                        onClick={() => onSelectActress(pair.actress_b)}
-                      >
-                        Inspect card
-                      </button>
+                    <div className="review-position" aria-live="polite">
+                      <strong>{reviewTotal} remaining</strong>
+                      <span>Pair {clampedIdx + 1} of {suggested.length}{reviewPages > 1 ? ` · Page ${reviewPage} of ${reviewPages}` : ''}</span>
+                      <span>{humanizeMergeReason(pair.reason, pair.reason_label)}</span>
+                      <span title="Similarity score, not a probability">Similarity {pair.score.toFixed(3)}</span>
+                      {(resolveBusy || reviewLoading) && <span role="status">{resolveBusy ? 'Saving…' : 'Refreshing…'}</span>}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-                    <button className="btn-primary" disabled={resolveBusy} onClick={() => void resolve('same_person')}>Same person</button>
-                    <button disabled={resolveBusy} onClick={() => void resolve('different')}>Different people</button>
-                    <button disabled={resolveBusy} onClick={() => void resolve('skip')}>Not sure yet</button>
-                    <button disabled={resolveBusy || clampedIdx <= 0} onClick={() => setReviewIndex((idx) => Math.max(0, idx - 1))}>Previous</button>
-                    <button disabled={resolveBusy || clampedIdx >= suggested.length - 1} onClick={() => setReviewIndex((idx) => Math.min(suggested.length - 1, idx + 1))}>Next</button>
+                  <div className="review-comparison">
+                    {(['a', 'b'] as const).map((side) => (
+                      <ReviewSide key={`${profile}-${epoch}-${pair.id}-${pair.revision}-${side}-${pair[`actress_${side}`]}`}
+                        pair={pair} side={side} profile={profile} onInspect={onSelectActress} onOpenVideo={onOpenVideo} />
+                    ))}
                   </div>
-                  <div className="review-action-help">
-                    <div><strong>Same person</strong> merges the cards and teaches grouping they are one identity.</div>
-                    <div><strong>Different people</strong> keeps them apart and teaches grouping they are lookalikes.</div>
-                    <div><strong>Not sure yet</strong> hides the pair without teaching grouping. Use Inspect card, extra crops, or pin a clearer face first.</div>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>Keys: S same person, D different, Space not sure, arrows move, Esc close.</div>
+                  {nameChoice === pair ? (
+                    <div className="review-name-warning" role="group" aria-label="Choose primary name">
+                      <strong>Which name should the merged card keep?</strong> The other name becomes an alias.
+                      <div className="review-decisions">
+                        {(['a', 'b'] as const).map((side) => (
+                          <button key={side} disabled={reviewLoading || resolveBusy}
+                            onClick={() => void resolveSuggestedPair(pair, 'same_person', pair[`actress_${side}`])}>
+                            Keep {pair[`name_${side}`]}
+                          </button>
+                        ))}
+                        <button autoFocus onClick={() => { setNameChoice(null); reviewCardRef.current?.focus(); }}>Cancel</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="review-decisions">
+                        <button className="btn-primary" disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'same_person')}>Same person</button>
+                        <button disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'different')}>Different people</button>
+                        {showSkipped ? (
+                          <button disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'restore')}>Return to pending</button>
+                        ) : (
+                          <button title="Move to Skipped without training" disabled={reviewLoading || resolveBusy} onClick={() => void resolveSuggestedPair(pair, 'skip')}>Not sure yet</button>
+                        )}
+                        <button disabled={reviewLoading || resolveBusy || (clampedIdx <= 0 && reviewPage === 1)} onClick={() => moveReview(-1)}>Previous</button>
+                        <button disabled={reviewLoading || resolveBusy || (clampedIdx >= suggested.length - 1 && reviewPage >= reviewPages)} onClick={() => moveReview(1)}>Next</button>
+                      </div>
+                      <div className="review-action-help">
+                        <span><kbd>S</kbd> Merge cards · <kbd>D</kbd> Keep separate{!showSkipped && <> · <kbd>K</kbd> Review later</>}</span>
+                        <span>Arrow keys move without deciding. Esc closes review.</span>
+                      </div>
+                    </>
+                  )}
                 </div>
               );
             })()
@@ -1502,8 +1873,8 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             <button className="btn-quiet" onClick={() => setHelpOpen(false)} aria-label="Close grouping help"><X size={16} /></button>
           </div>
           <p style={{ color: 'var(--text-secondary)', marginTop: 0, fontSize: 13 }}>
-            Auto Grouping improves when you add identity evidence. These actions do not rescan videos. After several labels,
-            retrain the grouping adapter, then run Auto-group saved faces.
+            Run Auto Grouping after correcting cards or pinning faces. With learning enabled, it checks new feedback
+            before using it. Lookalike labels are reserved for threshold calibration in AI Settings.
           </p>
           <div className="help-grouping-grid">
             <div><strong>Name a group</strong> so two different named people cannot merge.</div>
@@ -1544,7 +1915,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   const res = await apiRequest<any>('/api/grouping/adapter/retrain', { method: 'POST' });
                   const adapter = res.adapter || {};
                   setAdapterNote(adapter.active ? `Adapter active v${adapter.version || 1}` : (adapter.reason || 'Adapter not trained yet'));
-                  setTeachNotice('Grouping adapter retrained from your Same, Different, Split, and pin labels.');
+                  setTeachNotice(adapter.active ? 'Validated weights are ready for Auto Grouping.' : 'Training finished without activating new weights.');
                 } catch (err: any) {
                   setTeachNotice(err?.message || 'Could not retrain the grouping adapter.');
                 } finally {

@@ -1,8 +1,133 @@
 # vHotpot handoff
 
-Updated 30 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 31 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### vHotpot 1.0.9 packages, 31 December 2026
+
+**Completed** — Rebuilt the Windows installer, cumulative patch ZIP, and companion Xcode ZIP from the current 1.0.9 working tree, including the review, audit, and UI follow-ups after `b49efef`. Those follow-ups and their regression tests were then committed together. Previous `dist/` artifacts were backed up to `.toolchains/dist-vhotpot-1.0.9-pre-package/`. Frontend production build, `scripts/build_tauri.ps1 -RunTests -Release`, and `scripts/package_release.py` all completed. Version stays 1.0.9, companion build 1009, schema 17.
+
+**Current State** — Frontend Vitest: 66 passed. TypeScript and Vite built with existing chunk size warnings. Rust unit tests: 10 passed. Backend pytest: 375 passed, 1 skipped, with a clean exit. Before commit, all 66 frontend tests and the 28 new backend regression tests passed again. Isolated staged `vHotpot.exe` launched and reported app vHotpot / 1.0.9. The real patch applied to a simulated GFramekeep 1.0.8 install, wrote `backend/vhotpot`, retired `backend/framekeep`, preserved independent patch history, and returned `already_applied` on the second run. The companion ZIP contains the shared vHotpot scheme, PrivacyInfo, opaque AppIcon, and `SWIFT_VERSION = 5.0`. Live `vHotpot.exe` was left running and was not installed over.
+
+Artifacts in `dist/`:
+- `vHotpot-1.0.9-x64-setup.exe` SHA-256 `261f5f3481596d13bf67fbaf254a7702a3514c4bad05710b8e27cb9b81e2ea8e`
+- `vHotpot-1.0.9-patch.zip` SHA-256 `7e6b9319c7e1a21caa743e93d390b3df0851d309249f5b1187710fc46d33a223`
+- `vHotpotCompanion-1.0.9-Xcode.zip` SHA-256 `edf0182081f0dff5db32fb9b7170f2c41c45e6b66f0ff231d2cfc40d0c4fb3e8`
+- `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
+
+**Next Step** — Close the live vHotpot app, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS.
+
+**Watchouts** — The packages keep version 1.0.9, so the version number alone does not distinguish them from the 30 December build. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install. Missing linker debug symbols were nonfatal. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-package file was restored.
+
+### Close Match Review evidence and learning audit, 31 December 2026
+
+**Completed** — In `backend/vhotpot/grouping.py` and `api.py`, review counts and portraits share a read snapshot. The desktop and companion send a revision that the server rechecks inside the write transaction. An old decision is rejected if the displayed evidence or card metadata changed, including after a skip and restore. Sampling prioritizes different clips, drops known reassigned crops and returns source clips by portrait. When both names differ the reviewer can choose which card survives. The other name is kept as an alias.
+
+In `backend/vhotpot/grouping_adapter.py`, adapter version 5 prefers validation groups with fewer shared clips, checks per-class support after filtering overlap, and detects feedback edits and ownership or scan-signature changes on referenced videos. The reset guard remains in place. No schema or app version change.
+
+Updated `frontend/src/components/ActressesView.tsx`, `AISettingsView.tsx`, `frontend/src/types/index.ts`, `companion/vHotpot/vHotpot/Models/Models.swift` and `Views/CatalogueViews.swift`. AI Settings compares baseline and learned validation counts. The companion requests counts only while review is closed. Regression coverage lives in `backend/tests/test_review_feedback.py`, `frontend/src/test/ui-actress-remove-and-review.test.tsx` and `frontend/src/test/adapter-queue.test.tsx`.
+
+**Current State** — 178 targeted backend tests passed, one optional Olivetti cache test skipped and 195 tests deselected. All 66 frontend tests passed. TypeScript and Vite built with existing chunk size warnings. Swift tooling is unavailable on this Windows host.
+
+**Next Step** — Build the companion in Xcode and review the same pair on both devices. Rename a card on one device, verify rejection of the old decision on the other, then check the retained name and alias after a fresh merge. Compare baseline and learned results with a representative labeled library.
+
+**Watchouts** — Older clients can still submit without a revision for compatibility. The validation counts describe held-out labels for each model, not measured library-wide accuracy. Preserve unrelated workspace changes and include the untracked regression tests in any future commit. No packaging performed.
+
+### Close Match Review and learning follow-up, 31 December 2026
+
+**Completed** — Updated `backend/vhotpot/grouping.py` and `api.py` to page Pending and Skipped separately, return counts without fetching portraits for the closed desktop panel, and allow explicit restore or resolution of a skipped pair with matching card IDs. Merges remap affected skipped pairs and preserve deferrals when queues collide. Legacy clustering now applies its review limit after filtering. Explicit manual merges and review merges both save positive evidence and replace older negative decisions for those cards.
+
+In `backend/vhotpot/grouping_adapter.py`, adapter version 4 tracks video sources for validation, removes overlapping training pairs, deduplicates pinned examples, ignores invalidated positive pairs after a split, and keeps reset in effect when only calibration labels change. Database schema and application version remain unchanged.
+
+Updated desktop `frontend/src/components/ActressesView.tsx`, `AISettingsView.tsx`, `frontend/src/styles/theme.css`, and companion `companion/vHotpot/vHotpot/Models/Models.swift` and `Views/CatalogueViews.swift`. Review navigation crosses page boundaries. Skipped pairs can be revisited without affecting training. Added tests in `backend/tests/test_review_feedback.py` and `frontend/src/test/ui-actress-remove-and-review.test.tsx`.
+
+**Current State** — 65 frontend tests passed and TypeScript/Vite built. The expanded targeted backend run exited 0 with 172 passes and one optional Olivetti cache skip. All 12 review-feedback tests passed separately after the last test addition. Existing React act and bundle size warnings remain.
+
+**Next Step** — Build the companion on macOS. Verify simultaneous review on PC and phone against the same backend, especially after a card merge and when the last item on a page is restored.
+
+**Watchouts** — The new Skipped workflow needs the updated backend. No live library training or real-world accuracy measurement. The previous broad-suite Python shutdown issue was not reproduced in targeted tests and remains unresolved. Existing agent edits and tests remain local. No packaging, install or commit.
+
+### Close Match Review and learning audit, 31 December 2026
+
+**Completed** — Built on pending work at `b49efef`. In `backend/vhotpot/{api,grouping,grouping_adapter}.py`, added optional expected pair checks and live eligibility checks before review decisions, canonical crop ordering, stronger duplicate selection, bounded evidence results and accurate queue totals. Training uses human feedback, excludes calibration videos and automatic vision vetoes, rejects invalid vectors and avoids substituting co-stars. Automatic and manual training compare the feedback snapshot and adapter timestamp before saving. Unpinning can now invalidate training. Added `backend/tests/test_review_feedback.py`.
+
+Updated `frontend/src/components/{ActressesView,AISettingsView}.tsx`, `frontend/src/styles/theme.css` and `frontend/src/test/{adapter-queue,catalogue-ux,ui-actress-remove-and-review}.test.tsx`. Desktop has larger paired previews with fallback, retry on failed refresh, session guards, named merge guidance, keyboard repeat protection and per-model validation status. Updated `companion/vHotpot/vHotpot/Models/Models.swift` and `Views/{CatalogueViews,ActressAndMediaViews}.swift` for queue totals, navigation without dismissing pairs, retries, session checks and learning copy.
+
+**Current State** — 64 frontend tests passed and TypeScript/Vite built. The targeted backend run exited 0 with 121 passed and one optional Olivetti cache skip. The broader run reported 361 passed and one skip, then Python exited with Windows 0xC0000008 after the summary. Three packaging tests were excluded. The second broad run omitted the benchmark that had already run and refreshed the pre-existing modified `docs/BENCHMARK_RESULTS.json`.
+
+**Next Step** — Investigate the Windows full-suite shutdown error. Build the companion with Xcode and test a simultaneous PC and phone decision, plus a review while offline.
+
+**Watchouts** — Prior agent changes remain uncommitted. Keep the untracked v120 test alongside the new tests because they share seed data. No live catalogue training, installation, packaging or schema change. The 80-pair response retains count for compatibility and adds total for the visible queue. Older clients omit expected_pair.
+
+### Actress multi-select removal, auto-learning loop & close-match review fixes (v1.20), 30 December 2026
+
+**Completed** — Added multi-select batch removal of wrongly grouped videos inside an actress group (PC + iOS Companion) wired to an automatic adapter-retraining learning loop on subsequent Auto Grouping runs, and audited/fixed manual Review of Close Matches (`borderline_suggestions`) across backend, PC UI, and iOS Companion. Schema stays `17`, zero new `.swift` files were added, and no installer, patch, or Xcode package was built.
+
+- **Backend (`backend/vhotpot/`):**
+  - `actress_cleanup.py` & `api.py`: Fixed `separate_video_from_actress` and `apply_actress_split` setting `primary_actress_locked = 1` when `obs_moved > 0` (which blocked incremental/full re-grouping). Added `separate_videos_from_actress(...)` and `POST /api/actresses/{actress_id}/videos/separate-batch` creating one unlocked singleton actress per removed video with `manual_separation` exclusions and closed `borderline_suggestions` (`status='different'`, `reason='manual_separation|vids=...'`) without touching `grouping_calibration_labels`.
+  - `grouping_adapter.py`: Fixed `_video_embs_by_space()` to prefer `fo.actress_id = v.primary_actress_id` (preventing co-star embedding contamination). Added canonical video-pair dedup and `entity_key` tagging in `collect_training_pairs()`. Updated `reset_adapter()` to upsert a sentinel row (`active=0`, `reset=true`, `updated_at=now`). Added `maybe_retrain_adapter(db)` comparing `MAX(updated_at)` vs feedback timestamps (`borderline_suggestions.resolved_at`, `actress_exclusions.created_at`, `actress_anchor_faces.created_at`).
+  - `grouping.py`: Hooked `maybe_retrain_adapter(db)` into `auto_group_saved_faces` (reports `adapter_retrained`). Fixed `remap_borderline_after_merges` to swap `crop_a`/`crop_b` when canonicalizing `a > b` and drop newly excluded or missing-actress rows. Fixed `auto_group_saved_faces` persistence ordering: persist `vision_vetoes` first (also purging matching pending borderline rows), commit merges + `remap_borderline_after_merges`, then persist surviving-ID-remapped `borderline_suggestions`. Updated `persist_borderline_suggestions` to filter excluded/resolved/missing pairs *before* `MAX_BORDERLINE_PAIRS` capping and boost 512-D ranking priority. Updated `_borderline_hold_reason` to accept calibrated `strong_single_cos` and capture `near_512d_match`. Added `graph_borderline`, `incremental_borderline`, and `near_512d_match` labels. Scoped `list_borderline_suggestions` to exclude `actress_exclusions` and 0-video/0-observation unnamed orphans (preserving existing named-card and co-star observation manual-review contracts). Scoped `resolve_borderline_suggestion` `_recompute_primary_actresses` to affected `video_ids`, preferred primary-actress videos for `|vids=`, guarded `a == b`, and deleted stale `actress_prototypes` for both `winner_id` and `absorbed_id` in `merge_actress_records`. Gated `api.py` `resolve_suggested_merge` index sync on `same_person` merges only.
+  - `graph_cluster.py`: Added `_roles_contradict`, `_pair_backbone_conflict`, and `GRAPH_SFACE_SANITY` guards before emitting borderline pairs, and filtered VLM-vetoed pairs out of `borderline_pairs`.
+  - `incremental_grouping.py`: Hooked `maybe_retrain_adapter(db)` (reports `adapter_retrained`) and persisted near-miss / rival-suppressed `incremental_borderline` suggestions (excluding vetoed and merged pairs).
+- **PC Frontend (`frontend/src/components/ActressesView.tsx`, `frontend/src/styles/theme.css`):**
+  - Actress Detail: Added checkbox multi-select (`.video-select-check`, `.is-selected`, `Shift+click` range select), `.selection-toolbar` (`Select all`, `Select outliers (M)`, `Clear`), sticky `.batch-action-bar` (`Remove from this actress` calling `POST /api/actresses/{id}/videos/separate-batch`), concurrency guard on single-card `Not this person`, and inline learning notice banner with **Run Auto Grouping** CTA.
+  - Review Close Matches: Guarded trigger with `reviewLoading`, awaited fresh `GET /api/actresses/suggested-merges` before unlocking `resolveBusy` (clamping `reviewIndex`), refetched on return from `Inspect card`, moved keyboard shortcuts to a `window` `keydown` listener ignoring form fields and ignoring `Space` on `<button>`/`<a>`, prioritized `helpOpen` in `Escape` handling, made extra crops clickable (`.review-crop-btn`) to swap previews, made representative video titles clickable, tracked session counts, fixed notice copy to reflect auto-retraining, and added a completion summary CTA.
+- **iOS/iPadOS Companion (`companion/vHotpot/vHotpot/` — existing `.swift` files only):**
+  - `Models/Models.swift`: Added optional `centroid_sim` / `is_outlier` on `VideoDTO`, plus `BatchSeparateResponse`, `SuggestedMergeVideoDTO`, `SuggestedMergeDTO`, `SuggestedMergesResponse`, and `ResolveSuggestedMergeResponse`.
+  - `Views/ActressAndMediaViews.swift`: Added `Outliers only` filter chip, `Select` / `Select Outliers` / `Clear` multi-select mode, bottom `Remove N from Actress` bar, context-menu `Not this person`, and learning notice banner with `Run Auto Grouping`.
+  - `Views/CatalogueViews.swift`: Added `Review Close Matches (N)` pill/sheet in `CompanionActressesView` (side-by-side crops, tappable extra crops, Same/Different/Not Sure, fresh reload, completion CTA) plus `mergeBusy` guard and `.confirmationDialog` on `mergeSelected()`.
+- **Tests:** Added `backend/tests/test_v120_actress_batch_remove_and_review.py` (5 tests) and `frontend/src/test/ui-actress-remove-and-review.test.tsx` (2 tests).
+
+**Current state** —
+- Backend pytest (full suite run excluding 2 packaging tests and 1 sandbox-incompatible subprocess port test, plus targeted rerun of the 4 review/onboarding files after Option A contract alignment): **357 passed, 1 skipped, 0 failed** (initial full run had 352 passed / 5 failed on distinct-named & co-star-orphan filters; targeted rerun of `test_v109`, `test_v117`, `test_v119`, `test_v120` passed **23/23** in 3.83s).
+- Frontend: Vitest **13 test files, 63 passed**; `tsc && vite build` passed with **0 errors** (3.54s).
+- `git status --short`: zero new `.swift` files and zero packaging artifacts.
+
+**Next step** — Smoke-test in Xcode 27 (iOS Companion) when on macOS, and test batch removal + Auto Grouping + Close Match review against a real library. Only package when explicitly asked.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 17`, `grouping_calibration_labels` holdout untouched by manual review/separation feedback, and existing named-card + co-star-observation manual-review contracts in `persist_borderline_suggestions` / `list_borderline_suggestions`. Do not add a `.swift` file. No auto-packaging.
+
+### Full-stack bug-fix and optimization audit (v1.19), 30 December 2026
+
+**Completed** — Ran three parallel read-only audits across `backend/vhotpot/`, `frontend/src/`, `src-tauri/src/`, and `companion/vHotpot/vHotpot/` (following the `vHotpot` rename in `b49efefe`) and implemented all verified High and Medium fixes and optimizations. Version pins stay `1.0.9`, schema stays `17`, zero new `.swift` files were added, and no installer, patch, or Xcode package was built.
+
+Key fixes & optimizations:
+- **Backend (`backend/vhotpot/`):**
+  - `file_actions.py`: Fixed `_cleanup_profile_cache_assets` calling `_safe_unlink_profile_asset(pdir, rel)` with 2 args instead of `(config_store, profile, rel)`, restoring cleanup of deleted video/folder cache assets (including Super User `.vhenc`/`.fkenc` files).
+  - `incremental_grouping.py` & `grouping_calibration.py`: Added `save_index: bool = True` to `incremental_group_saved_faces` and passed `save_index=False` from `run_threshold_sweep` so Super User calibration sweeps with incremental grouping enabled no longer crash on `preview_key=None`. Wrapped the incremental candidate loop in `try/finally` to unload `vision_reviewer.backend` when `vision_calls > 0`.
+  - `api.py` & `grouping.py`: Changed `VHotpotRuntime.shutdown()` to call `self.stream_cache.cleanup_all()` so Default-profile FFmpeg HLS subprocesses/caches are cleaned up on exit. Passed `filter_male_costars` through `resolve_borderline_suggestion("same_person")`. Batched `list_borderline_suggestions` crop and representative-video lookups into 2 chunked `IN (...)` queries (eliminating up to 320 N+1 queries). Exposed `enable_incremental_grouping` on `GET /api/actresses/online-lookup/status`.
+  - `thumbnails.py`: Added per-item `np.isfinite` / `math.isfinite` guards in `estimate_occlusion_batch` and `estimate_female_prob_batch`.
+  - `lan_server.py`: Added `h_th.join(timeout=2.0)` after `h_srv.should_exit = True` when the HTTP stream compat server times out starting.
+  - `crypto.py`: Fixed fallback `not_before` typo (`not_valid_after` → `not_valid_before`) in TLS cert validity checking.
+- **PC Frontend (`frontend/src/`):**
+  - `VideoDetailView.tsx`: Added `activeVideoIdRef`, `aliveRef`, and abortable `load(targetId)` guards across all async mutation handlers so slow actions cannot overwrite a newly selected video after Prev/Next navigation (without adding `selectedVideoId` to component `key`).
+  - `App.tsx`: Added Page 2+ `include_facets=false` cache fallback on soft refreshes so the grid never unmounts or flashes loading; deduplicated sidebar total-count refreshes with `lastTotalSyncKeyRef`; forwarded `refreshToken` into `FoldersView`.
+  - `FoldersView.tsx`: Added `refreshToken` prop and forwarded it to `<LibraryPipelineGuide>`.
+  - `ActressesView.tsx`: Read `enable_incremental_grouping` from `/api/actresses/online-lookup/status` and removed the heavy `GET /api/ai/settings` mount request.
+  - `SegmentedGlass.tsx`: Scoped `useLayoutEffect` measurement to `[children]` instead of running on every parent re-render.
+  - `VideoQuickDrawer.tsx`: Merged `PATCH` response directly into state (removing redundant `GET`) and cleared `activeKeyRef` on unmount.
+  - `api/cache.ts`: Captured `freshGen = cacheGen` before the unconditional fallback fetch after a `304`-vs-invalidation race so fresh responses are properly cached.
+- **Tauri (`src-tauri/src/`):**
+  - `lib.rs`: Re-checked `ws.shutting_down` inside the `ws.child.lock()` scope and immediately before `spawn_python_worker(...)` to prevent spawning a zombie worker during shutdown.
+  - `win_native.rs`: Added STA COM initialization (`CoInitializeEx` / `CoUninitialize`) around `ShellExecuteW` in `open_local_video_os` (mirroring `show_in_explorer_os`).
+- **iOS/iPadOS Companion (`companion/vHotpot/vHotpot/` — existing `.swift` files only):**
+  - `CompanionCacheStore.swift` & `CatalogueViews.swift`: Updated `CompanionImageCache.prefetch` to accept `items: [(path: String, cacheVersion: Double?)]` (keeping `[String]` overload) and passed `video.updated_at` from `CompanionVideosView.loadVideos` so prefetched images hit Tier-1 RAM. Serialized `evict` onto `ioQueue.async` and `clearDiskCache` deletion onto `ioQueue.sync`. Added `pendingResyncForceFull` and `incompleteReset` error handling in `CompanionSyncStore.syncDelta`.
+  - `CatalogueViews.swift`: Prevented racing `PUT /api/ai/settings` calls in **Apply Recommended Setup** (`initialized = false` before batch mutation, restored in `saveAI` catch if `self.full != nil`) and removed duplicate explicit `saveAI` calls in **Tagging Style** and **Set Active**.
+  - `VideoPlayerView.swift`: Promoted `didSeekResume` to `@State` for Swift 6 strict concurrency safety, and called `teardownPlayer()` on terminal `.failed` / `.AVPlayerItemFailedToPlayToEndTime`.
+  - `KeychainStore.swift`: Routed `loadSessionToken`, `hasQuickLoginPassword`, `loadQuickLoginPassword`, `hasSuperUserQuickPassword`, and `loadSuperUserQuickPassword` through `readItem(key:)` for complete legacy `com.gframekeep.companion` Keychain migration.
+- **Tests:** Added `backend/tests/test_v119_audit_round6_fixes.py` (6 tests) and `frontend/src/test/ui-audit-round6.test.tsx` (3 tests).
+
+**Current state** —
+- Backend pytest (full suite excluding 2 packaging tests, run with `PYTHONPATH=f:\FramekeeperG\backend`): **349 passed, 1 skipped, 0 failed** (330 passed on initial full run, 39/39 passed on targeted rerun after restoring `save_index: bool = True`, and 1/1 passed on `test_remote_setting_persistence_across_relaunch_and_forced_kill` outside sandbox).
+- Frontend: Vitest **12 test files, 61 passed**; `tsc && vite build` passed with **0 errors** (4.31s).
+- Tauri Rust: `CARGO_NOT_INSTALLED` on this environment; verified `Win32_System_Com` is enabled in `src-tauri/Cargo.toml`.
+- iOS Companion: macOS/Xcode unavailable on Windows; reviewed clean with zero new `.swift` files.
+- `git status --short`: zero new `.swift` files and zero packaging outputs.
+
+**Next step** — Compile/smoke-test in Xcode 27 (iOS) and `cargo check` (when Rust is available), plus live smoke testing of video deletion cache cleanup, incremental calibration sweep, Video Details Prev/Next navigation, and companion AI Settings on the real library. Only package when explicitly asked.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 17`, 144-D `appearance_descriptor`, `POST /api/faces/scan-folder` allowing `source_id=None`, and `default` `VectorIndex` as plaintext `.npz`. Always use `vHotpot` in UI copy (keeping legacy `gframekeep`/`framekeep` pairing/vault compatibility). Do not re-introduce forbidden Video Details Cover/Still elements. Keep `.sheet-viewer-toolbar` exact `46px` height. Do not add a `.swift` file. No auto-packaging.
 
 ### vHotpot iOS icon and Xcode build fixes, 30 December 2026
 

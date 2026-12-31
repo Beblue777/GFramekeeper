@@ -55,7 +55,7 @@ from .face_scan_queue import (
     restore_interrupted,
     set_queue_control,
 )
-from .grouping_adapter import collect_training_pairs, load_adapter, reset_adapter, save_adapter, train_adapter
+from .grouping_adapter import load_adapter, reset_adapter, retrain_adapter
 from .incremental_grouping import incremental_group_saved_faces, sync_index_after_identity_change
 from .prototypes import load_actress_prototypes
 from .grouping_calibration import (
@@ -72,6 +72,7 @@ from .actress_cleanup import (
     latest_merge_provenance,
     preview_actress_split,
     separate_video_from_actress,
+    separate_videos_from_actress,
 )
 from .duplicates import find_duplicate_groups, index_duplicates
 from .file_actions import delete_folder, delete_video, open_folder_in_windows_explorer, show_in_windows_explorer
@@ -83,6 +84,8 @@ from .grouping import (
     auto_group_saved_faces,
     library_pipeline_status,
     list_anchor_faces,
+    REVIEW_PAGE_SIZE,
+    count_borderline_suggestions,
     list_borderline_suggestions,
     list_portrait_candidates_for_actress,
     merge_actress_records,
@@ -393,6 +396,14 @@ class ThumbnailRefreshReq(BaseModel):
 
 class SuggestedMergeResolveReq(BaseModel):
     action: str
+    expected_pair: Optional[tuple[int, int]] = None
+    expected_revision: Optional[str] = None
+    winner_id: Optional[int] = None
+    from_skipped: bool = False
+
+
+class SeparateVideosBatchReq(BaseModel):
+    video_ids: list[int]
 
 
 class AnchorPinReq(BaseModel):
@@ -574,7 +585,7 @@ class VHotpotRuntime:
             pass
         self.lan_server.stop(preserve_preference=True)
         try:
-            self.stream_cache.clear_profile("superuser")
+            self.stream_cache.cleanup_all()
         except Exception:
             pass
         self.db_manager.close_all()
@@ -3154,6 +3165,9 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
     @app.get("/api/actresses/suggested-merges")
     def list_suggested_merges(
         request: Request,
+        skipped: bool = False,
+        counts_only: bool = False,
+        page: int = Query(1, ge=1, le=1000000),
         authorization: Optional[str] = Header(default=None),
         x_vhotpot_profile: Optional[str] = Header(default=None),
         x_vhotpot_epoch: Optional[str] = Header(default=None),
@@ -3161,13 +3175,29 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
         db = rt.db_for(ctx.profile)
         with db.read() as conn:
-            items = list_borderline_suggestions(conn)
+            # Keep counts, card metadata and sampled portraits on one WAL snapshot.
+            conn.execute("BEGIN")
+            try:
+                pending_total = count_borderline_suggestions(conn)
+                skipped_total = count_borderline_suggestions(conn, skipped=True)
+                total = skipped_total if skipped else pending_total
+                pages = max(1, (total + REVIEW_PAGE_SIZE - 1) // REVIEW_PAGE_SIZE)
+                page = min(page, pages)
+                items = list_borderline_suggestions(conn, skipped=skipped, page=page) if total and not counts_only else []
+            finally:
+                conn.rollback()
         for item in items:
+            for side in ("a", "b"):
+                key = f"crop_videos_{side}"
+                item[key] = {_norm_rel(path): clip for path, clip in item[key].items()}
             item["crop_a"] = _norm_rel(item.get("crop_a"))
             item["crop_b"] = _norm_rel(item.get("crop_b"))
             item["crops_a"] = [_norm_rel(c) for c in (item.get("crops_a") or []) if _norm_rel(c)]
             item["crops_b"] = [_norm_rel(c) for c in (item.get("crops_b") or []) if _norm_rel(c)]
-        return {"items": items, "count": len(items)}
+        return {
+            "items": items, "count": len(items), "total": total, "page": page, "pages": pages,
+            "pending_total": pending_total, "skipped_total": skipped_total,
+        }
 
     @app.post("/api/actresses/suggested-merges/{suggestion_id}/resolve")
     def resolve_suggested_merge(
@@ -3182,16 +3212,26 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         try:
             with db.tx() as conn:
-                result = resolve_borderline_suggestion(conn, suggestion_id, (req.action or "").strip())
+                result = resolve_borderline_suggestion(
+                    conn,
+                    suggestion_id,
+                    (req.action or "").strip(),
+                    expected_pair=req.expected_pair,
+                    expected_revision=req.expected_revision,
+                    winner_id=req.winner_id,
+                    from_skipped=req.from_skipped,
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "resolve_suggested_merge"})
-        try:
-            sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
-        except Exception:
-            pass
+        if (req.action or "").strip() == "same_person" and bool((result.get("merge") or {}).get("merged")):
+            try:
+                sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+            except Exception:
+                pass
         return result
 
     @app.post("/api/actresses/{actress_id}/anchors")
@@ -3594,7 +3634,38 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         result["epoch"] = ctx.epoch
         return result
 
-    @app.post("/api/actresses/{actress_id}/reference-face")
+    @app.post("/api/actresses/{actress_id}/videos/separate-batch")
+    def separate_actress_videos_batch(
+        actress_id: int,
+        req: SeparateVideosBatchReq,
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+        x_vhotpot_profile: Optional[str] = Header(default=None),
+        x_vhotpot_epoch: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
+        db = rt.db_for(ctx.profile)
+        try:
+            with db.tx() as conn:
+                result = separate_videos_from_actress(
+                    conn,
+                    actress_id,
+                    req.video_ids,
+                    filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "separate_actress_videos_batch"})
+        if int(result.get("removed_count") or 0) > 0:
+            try:
+                sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
+            except Exception:
+                pass
+        result["profile"] = ctx.profile
+        result["epoch"] = ctx.epoch
+        return result
     async def upload_reference_face(
         actress_id: int,
         request: Request,
@@ -4007,12 +4078,10 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
         db = rt.db_for(ctx.profile)
         pkey = rt.preview_key_for(ctx.profile)
-        # Collect & train outside db.tx() so UI reads never stall behind adapter training.
-        with db.read() as conn:
-            pairs = collect_training_pairs(conn)
-        trained = train_adapter(pairs)
-        with db.tx() as conn:
-            status = save_adapter(conn, trained)
+        trained = retrain_adapter(db, force=True)
+        if not trained["retrained"]:
+            raise HTTPException(status_code=409, detail="Feedback changed during training. Retry with the latest decisions.")
+        status = trained["status"]
         sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=pkey)
         return {"profile": ctx.profile, "epoch": ctx.epoch, "adapter": status}
 
@@ -4137,7 +4206,9 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         x_vhotpot_epoch: Optional[str] = Header(default=None),
     ) -> dict[str, Any]:
         ctx = _resolve_ctx(request, authorization, x_vhotpot_profile, x_vhotpot_epoch)
-        return get_lookup_status(rt.db_for(ctx.profile), rt.secret_store_for(ctx.profile))
+        status = get_lookup_status(rt.db_for(ctx.profile), rt.secret_store_for(ctx.profile))
+        status["enable_incremental_grouping"] = bool(getattr(rt.config_store.config.ai, "enable_incremental_grouping", False))
+        return status
 
     @app.post("/api/actresses/online-lookup/settings")
     def online_lookup_settings(

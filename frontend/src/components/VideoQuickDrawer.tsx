@@ -22,6 +22,10 @@ export const VideoQuickDrawer = React.forwardRef<HTMLDivElement, {
   activeKeyRef.current = `${profile}:${videoId}`;
 
   useEffect(() => {
+    return () => { activeKeyRef.current = ''; };
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     setVideo(null);
     setError('');
@@ -38,11 +42,11 @@ export const VideoQuickDrawer = React.forwardRef<HTMLDivElement, {
     setSaving(true);
     setError('');
     try {
-      await apiRequest(`/api/videos/${videoId}`, { method: 'PATCH', body: JSON.stringify(body) });
+      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${videoId}`, { method: 'PATCH', body: JSON.stringify(body) });
       if (activeKeyRef.current !== reqKey) return;
-      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${videoId}`);
-      if (activeKeyRef.current !== reqKey) return;
-      setVideo(res.video);
+      if (res?.video) {
+        setVideo((prev) => (prev && prev.id === res.video.id ? { ...prev, ...res.video } : res.video));
+      }
       onMutated();
     } catch (err: any) {
       if (activeKeyRef.current !== reqKey) return;

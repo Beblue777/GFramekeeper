@@ -391,13 +391,14 @@ def apply_actress_split(
         new_aid = int(cur.lastrowid)
         new_ids.append(new_aid)
         for vid in owned_vids:
-            conn.execute(
+            obs_cur = conn.execute(
                 "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
                 (new_aid, vid, actress_id),
             )
+            obs_moved = int(obs_cur.rowcount or 0)
             conn.execute(
-                "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
-                (new_aid, now, vid, actress_id),
+                "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = ?, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
+                (new_aid, 0 if obs_moved > 0 else 1, now, vid, actress_id),
             )
             _transfer_frame_exclusions(conn, vid, actress_id, new_aid, now)
             moved_vids.add(vid)
@@ -428,6 +429,85 @@ def apply_actress_split(
     }
 
 
+def _find_representative_video_for_actress(
+    conn: Any,
+    actress_id: int,
+    exclude_video_ids: set[int],
+) -> Optional[int]:
+    """Return a high-quality remaining video ID for actress_id, excluding removed videos."""
+    if exclude_video_ids:
+        ph = ",".join("?" for _ in exclude_video_ids)
+        params: list[Any] = [int(actress_id), *sorted(exclude_video_ids)]
+        row = conn.execute(
+            f"""
+            SELECT v.id
+            FROM videos v
+            LEFT JOIN face_observations fo ON fo.video_id = v.id AND fo.actress_id = v.primary_actress_id AND fo.eligible_cross_video = 1
+            WHERE v.primary_actress_id = ? AND v.id NOT IN ({ph})
+              AND v.probe_status = 'ok' AND v.is_missing = 0
+            GROUP BY v.id
+            ORDER BY COUNT(fo.id) DESC, MAX(COALESCE(fo.det_score, 0.0)) DESC, v.id ASC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT v.id
+            FROM videos v
+            LEFT JOIN face_observations fo ON fo.video_id = v.id AND fo.actress_id = v.primary_actress_id AND fo.eligible_cross_video = 1
+            WHERE v.primary_actress_id = ?
+              AND v.probe_status = 'ok' AND v.is_missing = 0
+            GROUP BY v.id
+            ORDER BY COUNT(fo.id) DESC, MAX(COALESCE(fo.det_score, 0.0)) DESC, v.id ASC
+            LIMIT 1
+            """,
+            (int(actress_id),),
+        ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _record_manual_separation_feedback(
+    conn: Any,
+    actress_id: int,
+    new_aid: int,
+    rep_vid: Optional[int],
+    removed_vid: int,
+    now: float,
+) -> None:
+    """Persist a closed 'different' borderline_suggestions row so video-pair learning survives pruning/merges."""
+    if not _table_exists(conn, "borderline_suggestions"):
+        return
+    a, b = _canon_pair(int(actress_id), int(new_aid))
+    if a == b:
+        return
+    reason = (
+        f"manual_separation|vids={int(rep_vid)},{int(removed_vid)}"
+        if rep_vid is not None and int(rep_vid) != int(removed_vid)
+        else "manual_separation"
+    )
+    conn.execute(
+        """
+        INSERT INTO borderline_suggestions (actress_a, actress_b, score, reason, status, crop_a, crop_b, created_at, resolved_at)
+        VALUES (?, ?, 0.0, ?, 'different', NULL, NULL, ?, ?)
+        ON CONFLICT(actress_a, actress_b) DO UPDATE SET
+            reason = excluded.reason,
+            status = 'different',
+            resolved_at = excluded.resolved_at
+        """,
+        (a, b, reason, now, now),
+    )
+
+
+def _table_exists(conn: Any, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
 def separate_video_from_actress(
     conn: Any,
     actress_id: int,
@@ -441,6 +521,7 @@ def separate_video_from_actress(
     if int(vrow["primary_actress_id"] or 0) != int(actress_id):
         raise ValueError("Video is not assigned to this actress")
     now = time.time()
+    rep_vid = _find_representative_video_for_actress(conn, actress_id, {int(video_id)})
     cover = conn.execute(
         "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND actress_id = ? AND crop_asset_rel IS NOT NULL LIMIT 1",
         (video_id, actress_id),
@@ -453,18 +534,20 @@ def separate_video_from_actress(
         (cover["crop_asset_rel"] if cover else None, now, now),
     )
     new_aid = int(cur.lastrowid)
-    conn.execute(
+    obs_cur = conn.execute(
         "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
         (new_aid, video_id, actress_id),
     )
+    obs_moved = int(obs_cur.rowcount or 0)
     conn.execute(
-        "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = 1, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
-        (new_aid, now, video_id, actress_id),
+        "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = ?, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
+        (new_aid, 0 if obs_moved > 0 else 1, now, video_id, actress_id),
     )
     conn.execute(
         "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
         (*_canon_pair(actress_id, new_aid), video_id, now),
     )
+    _record_manual_separation_feedback(conn, actress_id, new_aid, rep_vid, int(video_id), now)
     _transfer_frame_exclusions(conn, video_id, actress_id, new_aid, now)
     _refresh_cover_if_removed(conn, actress_id, now)
     _invalidate_actress_derived_state(conn, {actress_id, new_aid})
@@ -474,4 +557,112 @@ def separate_video_from_actress(
         video_ids={video_id},
         actress_ids={actress_id, new_aid},
     )
-    return {"video_id": video_id, "old_actress_id": actress_id, "new_actress_id": new_aid}
+    return {
+        "video_id": video_id,
+        "old_actress_id": actress_id,
+        "new_actress_id": new_aid,
+        "obs_moved": obs_moved,
+        "learning_recorded": True,
+    }
+
+
+def separate_videos_from_actress(
+    conn: Any,
+    actress_id: int,
+    video_ids: list[int],
+    *,
+    filter_male_costars: bool = True,
+) -> dict[str, Any]:
+    """Detach multiple wrongly grouped videos into unlocked singleton actresses with negative feedback.
+
+    Each removed video receives its own unlocked singleton actress so unrelated removed
+    videos are never lumped together; the next Auto Grouping run retrains on the saved
+    feedback and re-groups matching videos while honoring manual exclusions.
+    """
+    arow = conn.execute("SELECT id FROM actresses WHERE id = ?", (int(actress_id),)).fetchone()
+    if not arow:
+        raise KeyError("Actress not found")
+
+    deduped: list[int] = list(dict.fromkeys(int(v) for v in (video_ids or []) if v is not None))
+    valid_vids: list[int] = []
+    skipped_vids: list[int] = []
+    for vid in deduped:
+        belongs = conn.execute(
+            "SELECT 1 FROM videos WHERE id = ? AND primary_actress_id = ? LIMIT 1",
+            (vid, int(actress_id)),
+        ).fetchone() or conn.execute(
+            "SELECT 1 FROM face_observations WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference' LIMIT 1",
+            (vid, int(actress_id)),
+        ).fetchone()
+        if belongs:
+            valid_vids.append(vid)
+        else:
+            skipped_vids.append(vid)
+
+    if not valid_vids:
+        return {
+            "actress_id": int(actress_id),
+            "removed_count": 0,
+            "separated": [],
+            "skipped_video_ids": skipped_vids,
+            "learning_recorded": False,
+        }
+
+    now = time.time()
+    rep_vid = _find_representative_video_for_actress(conn, int(actress_id), set(valid_vids))
+    separated: list[dict[str, Any]] = []
+    new_ids: set[int] = set()
+    affected_vids: set[int] = set()
+
+    for vid in valid_vids:
+        cover = conn.execute(
+            "SELECT crop_asset_rel FROM face_observations WHERE video_id = ? AND actress_id = ? AND crop_asset_rel IS NOT NULL LIMIT 1",
+            (vid, int(actress_id)),
+        ).fetchone()
+        cur = conn.execute(
+            """
+            INSERT INTO actresses (name, is_named, is_favorite, cover_asset_rel, cover_source, cover_locked, created_at, updated_at)
+            VALUES (NULL, 0, 0, ?, 'scan', 0, ?, ?)
+            """,
+            (cover["crop_asset_rel"] if cover else None, now, now),
+        )
+        new_aid = int(cur.lastrowid)
+        new_ids.add(new_aid)
+        obs_cur = conn.execute(
+            "UPDATE face_observations SET actress_id = ? WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference'",
+            (new_aid, vid, int(actress_id)),
+        )
+        obs_moved = int(obs_cur.rowcount or 0)
+        conn.execute(
+            "UPDATE videos SET primary_actress_id = ?, primary_actress_locked = ?, updated_at = ? WHERE id = ? AND primary_actress_id = ?",
+            (new_aid, 0 if obs_moved > 0 else 1, now, vid, int(actress_id)),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO actress_exclusions (actress_a, actress_b, reason, video_id, created_at) VALUES (?, ?, 'manual_separation', ?, ?)",
+            (*_canon_pair(int(actress_id), new_aid), vid, now),
+        )
+        _record_manual_separation_feedback(conn, int(actress_id), new_aid, rep_vid, vid, now)
+        _transfer_frame_exclusions(conn, vid, int(actress_id), new_aid, now)
+        affected_vids.add(vid)
+        separated.append({
+            "video_id": vid,
+            "old_actress_id": int(actress_id),
+            "new_actress_id": new_aid,
+            "obs_moved": obs_moved,
+        })
+
+    _refresh_cover_if_removed(conn, int(actress_id), now)
+    _invalidate_actress_derived_state(conn, {int(actress_id), *new_ids})
+    _recompute_primary_actresses(
+        conn,
+        filter_male_costars=filter_male_costars,
+        video_ids=affected_vids,
+        actress_ids={int(actress_id), *new_ids},
+    )
+    return {
+        "actress_id": int(actress_id),
+        "removed_count": len(separated),
+        "separated": separated,
+        "skipped_video_ids": skipped_vids,
+        "learning_recorded": True,
+    }

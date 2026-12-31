@@ -240,6 +240,11 @@ struct CompanionActressDetailView: View {
     @State private var renameDraft = ""
     @State private var newAlias = ""
     @State private var statusMessage: String?
+    @State private var learningMessage: String?
+    @State private var outliersOnly = false
+    @State private var isSelectingVideos = false
+    @State private var selectedVideoIds: Set<Int> = []
+    @State private var batchRemoveBusy = false
     @State private var selectedSheetVideo: VideoDTO?
     @State private var selectedStillVideo: VideoDTO?
     @State private var selectedPlayVideo: VideoDTO?
@@ -413,12 +418,75 @@ struct CompanionActressDetailView: View {
                             .liquidGlassCard(cornerRadius: 12)
                     }
 
+                    if let learnMsg = learningMessage {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(learnMsg)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(VHotpotTheme.primaryText)
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await runAutoGrouping() }
+                                } label: {
+                                    Label("Run Auto Grouping", systemImage: "sparkles")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(VHotpotTheme.accent)
+                                .font(.caption)
+                                Button("Dismiss") {
+                                    learningMessage = nil
+                                }
+                                .font(.caption)
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .liquidGlassCard(cornerRadius: 14)
+                    }
+
                     // Primary videos in PC-matching multi-size grid or list view
+                    let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
+                    let visibleVideos = (outliersOnly && outlierCount > 0) ? detail.videos.filter { $0.is_outlier == true } : detail.videos
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Primary Videos (\(detail.videos.count))")
+                            Text("Primary Videos (\(visibleVideos.count))")
                                 .font(.headline)
                                 .foregroundStyle(VHotpotTheme.primaryText)
+                            Spacer()
+                            Button(isSelectingVideos ? "Done" : "Select") {
+                                isSelectingVideos.toggle()
+                                if !isSelectingVideos { selectedVideoIds.removeAll() }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(VHotpotTheme.accent)
+                            .font(.caption)
+                        }
+
+                        HStack(spacing: 8) {
+                            if outlierCount > 0 {
+                                Button {
+                                    outliersOnly.toggle()
+                                } label: {
+                                    Label("Outliers only (\(outlierCount))", systemImage: "exclamationmark.triangle")
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(outliersOnly ? VHotpotTheme.accent : VHotpotTheme.mutedSage)
+                                .font(.caption)
+                            }
+                            if isSelectingVideos {
+                                if outlierCount > 0 {
+                                    Button("Select Outliers") {
+                                        selectedVideoIds = Set(detail.videos.filter { $0.is_outlier == true }.map(\.id))
+                                    }
+                                    .font(.caption)
+                                    .tint(VHotpotTheme.accent)
+                                }
+                                Button("Clear") {
+                                    selectedVideoIds.removeAll()
+                                }
+                                .font(.caption)
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                            }
                             Spacer()
                             Picker("Videos Layout", selection: $videoViewMode) {
                                 Text("Small").tag("small")
@@ -427,7 +495,7 @@ struct CompanionActressDetailView: View {
                                 Text("List").tag("list")
                             }
                             .pickerStyle(.segmented)
-                            .frame(maxWidth: 250)
+                            .frame(maxWidth: 230)
                             .tint(VHotpotTheme.accent)
                             .onAppear {
                                 if videoViewMode == "grid" { videoViewMode = "medium" }
@@ -436,44 +504,72 @@ struct CompanionActressDetailView: View {
 
                         if videoViewMode == "list" {
                             VStack(spacing: 8) {
-                                ForEach(detail.videos) { v in
-                                    NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: {
-                                        onMutated()
-                                        Task { await loadDetail() }
-                                    })) {
-                                        HStack(spacing: 10) {
-                                            ZStack {
-                                                VHotpotTheme.cinemaWell
-                                                AuthenticatedRemoteImage(
-                                                    path: v.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                                    contentMode: .fit,
-                                                    cacheVersion: v.updated_at
-                                                )
-                                            }
-                                            .frame(width: 96, height: 56)
-                                            .overlay(alignment: .bottom) {
-                                                if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
-                                                    WatchProgressBar(fraction: fraction)
-                                                }
-                                            }
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(v.title)
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(VHotpotTheme.primaryText)
-                                                    .lineLimit(2)
-                                                Text(v.filename)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer()
+                                ForEach(visibleVideos) { v in
+                                    let isSelected = selectedVideoIds.contains(v.id)
+                                    HStack(spacing: 10) {
+                                        if isSelectingVideos {
+                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(isSelected ? VHotpotTheme.accent : VHotpotTheme.mutedSage)
+                                                .font(.title3)
                                         }
-                                        .padding(10)
-                                        .liquidGlassCard(cornerRadius: 14)
+                                        ZStack {
+                                            VHotpotTheme.cinemaWell
+                                            AuthenticatedRemoteImage(
+                                                path: v.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                                contentMode: .fit,
+                                                cacheVersion: v.updated_at
+                                            )
+                                        }
+                                        .frame(width: 96, height: 56)
+                                        .overlay(alignment: .bottom) {
+                                            if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
+                                                WatchProgressBar(fraction: fraction)
+                                            }
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(v.title)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(VHotpotTheme.primaryText)
+                                                .lineLimit(2)
+                                            Text(v.filename)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            if let sim = v.centroid_sim {
+                                                Text("\(v.is_outlier == true ? "Outlier" : "Match") \(String(format: "%.2f", sim))")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(v.is_outlier == true ? Color.red : VHotpotTheme.mutedSage)
+                                            }
+                                        }
+                                        Spacer()
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(10)
+                                    .liquidGlassCard(cornerRadius: 14, isSelected: isSelected)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if isSelectingVideos {
+                                            if isSelected { selectedVideoIds.remove(v.id) }
+                                            else { selectedVideoIds.insert(v.id) }
+                                        }
+                                    }
+                                    .background {
+                                        if !isSelectingVideos {
+                                            NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: {
+                                                onMutated()
+                                                Task { await loadDetail() }
+                                            })) { EmptyView() }
+                                            .opacity(0)
+                                        }
+                                    }
+                                    .contextMenu {
+                                        Button(role: .destructive) {
+                                            Task { await separateSingleVideo(v.id) }
+                                        } label: {
+                                            Label("Not this person", systemImage: "person.fill.xmark")
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -484,28 +580,57 @@ struct CompanionActressDetailView: View {
                                 columns: cols,
                                 spacing: effectiveSize == "small" ? 10 : (effectiveSize == "large" ? 14 : 12)
                             ) {
-                                ForEach(detail.videos) { v in
-                                    CompanionVideoGridCard(
-                                        video: v,
-                                        sizeMode: effectiveSize,
-                                        onMutated: {
-                                            onMutated()
-                                            Task { await loadDetail() }
-                                        },
-                                        onOpenSheetOrStill: { vid in
-                                            if vid.has_sheet {
-                                                selectedSheetVideo = vid
-                                            } else if vid.has_still {
-                                                selectedStillVideo = vid
+                                ForEach(visibleVideos) { v in
+                                    let isSelected = selectedVideoIds.contains(v.id)
+                                    ZStack(alignment: .topLeading) {
+                                        CompanionVideoGridCard(
+                                            video: v,
+                                            sizeMode: effectiveSize,
+                                            onMutated: {
+                                                onMutated()
+                                                Task { await loadDetail() }
+                                            },
+                                            onOpenSheetOrStill: { vid in
+                                                if vid.has_sheet {
+                                                    selectedSheetVideo = vid
+                                                } else if vid.has_still {
+                                                    selectedStillVideo = vid
+                                                }
+                                            },
+                                            onPlay: { vid in
+                                                selectedPlayVideo = vid
+                                            },
+                                            onToggleWatched: { vid in
+                                                Task { await toggleWatched(vid) }
                                             }
-                                        },
-                                        onPlay: { vid in
-                                            selectedPlayVideo = vid
-                                        },
-                                        onToggleWatched: { vid in
-                                            Task { await toggleWatched(vid) }
+                                        )
+                                        .allowsHitTesting(!isSelectingVideos)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .stroke(isSelected ? VHotpotTheme.accent : Color.clear, lineWidth: 2.5)
+                                        )
+                                        if isSelectingVideos {
+                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                .font(.title3)
+                                                .foregroundStyle(isSelected ? VHotpotTheme.accent : Color.white)
+                                                .background(Circle().fill(Color.black.opacity(0.35)))
+                                                .padding(8)
                                         }
-                                    )
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if isSelectingVideos {
+                                            if isSelected { selectedVideoIds.remove(v.id) }
+                                            else { selectedVideoIds.insert(v.id) }
+                                        }
+                                    }
+                                    .contextMenu {
+                                        Button(role: .destructive) {
+                                            Task { await separateSingleVideo(v.id) }
+                                        } label: {
+                                            Label("Not this person", systemImage: "person.fill.xmark")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -518,6 +643,27 @@ struct CompanionActressDetailView: View {
             }
         }
         .background(LiquidGlassAmbientBackground())
+        .safeAreaInset(edge: .bottom) {
+            if !selectedVideoIds.isEmpty {
+                HStack(spacing: 12) {
+                    Text("\(selectedVideoIds.count) selected")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VHotpotTheme.primaryText)
+                    Spacer()
+                    Button(role: .destructive) {
+                        Task { await separateSelectedVideos() }
+                    } label: {
+                        Text(batchRemoveBusy ? "Removing…" : "Remove \(selectedVideoIds.count) from Actress")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(batchRemoveBusy)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .liquidGlassHeaderBar()
+            }
+        }
         .navigationTitle(detail?.actress.display_name ?? "Actress")
         .navigationBarTitleDisplayMode(.inline)
         }
@@ -619,6 +765,73 @@ struct CompanionActressDetailView: View {
             await loadDetail()
             onMutated()
         } catch {
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func separateSingleVideo(_ videoId: Int) async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/actresses/\(actressId)/videos/\(videoId)/separate",
+                method: "POST",
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            selectedVideoIds.remove(videoId)
+            learningMessage = "Removed 1 video from this actress. The separation is saved. Run Auto Grouping to check for a better match."
+            await loadDetail()
+            onMutated()
+        } catch {
+            statusMessage = error.localizedDescription
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func separateSelectedVideos() async {
+        guard !selectedVideoIds.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        batchRemoveBusy = true
+        defer { batchRemoveBusy = false }
+        let ids = Array(selectedVideoIds)
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["video_ids": ids])
+            let res: BatchSeparateResponse = try await client.request(
+                path: "/api/actresses/\(actressId)/videos/separate-batch",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            selectedVideoIds.removeAll()
+            isSelectingVideos = false
+            let n = res.removed_count
+            learningMessage = "Removed \(n) \(n == 1 ? "video" : "videos") from this actress. The separations are saved. Run Auto Grouping to check for better matches."
+            await loadDetail()
+            onMutated()
+        } catch {
+            statusMessage = error.localizedDescription
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func runAutoGrouping() async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        do {
+            let body = try JSONSerialization.data(withJSONObject: ["blocking": false])
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/faces/auto-group",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            statusMessage = "Auto Grouping started — monitor progress in Job Status."
+            learningMessage = nil
+        } catch {
+            statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
     }

@@ -38,6 +38,7 @@ struct VideoPlayerSheetView: View {
     @State private var loadTask: Task<Void, Never>?
     @State private var savedResumeSec: Double = 0
     @State private var resumeApplied = false
+    @State private var didSeekResume = false
     @State private var progressTask: Task<Void, Never>?
 
     private var availableCodecChoices: [StreamCodecPreference] {
@@ -412,13 +413,13 @@ struct VideoPlayerSheetView: View {
             let avPlayer = AVPlayer(playerItem: item)
             avPlayer.automaticallyWaitsToMinimizeStalling = true
 
-            var didSeekResume = false
+            didSeekResume = false
             itemStatusCancellable = item.publisher(for: \.status)
                 .receive(on: DispatchQueue.main)
                 .sink { st in
                     Task { @MainActor in
-                        if st == .readyToPlay && resumeSec > 1.0 && !didSeekResume {
-                            didSeekResume = true
+                        if st == .readyToPlay && resumeSec > 1.0 && !self.didSeekResume {
+                            self.didSeekResume = true
                             let target = CMTime(seconds: resumeSec, preferredTimescale: 600)
                             avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .seconds(2)) { _ in
                                 Task { @MainActor in
@@ -433,11 +434,12 @@ struct VideoPlayerSheetView: View {
                                 self.scheduleLoad(preservePosition: true, forceHLSFallback: true)
                                 return
                             }
-                            self.errorMessage = Self.playbackFailureMessage(
+                            let msg = Self.playbackFailureMessage(
                                 item: item,
                                 directPlay: tryDirect
                             )
-                            self.player = nil
+                            self.teardownPlayer()
+                            self.errorMessage = msg
                         }
                     }
                 }
@@ -446,11 +448,12 @@ struct VideoPlayerSheetView: View {
                 .sink { note in
                     let errMsg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
                     Task { @MainActor in
-                        self.errorMessage = Self.playbackFailureMessage(
+                        let msg = Self.playbackFailureMessage(
                             detail: errMsg,
                             directPlay: self.usingDirectPlay
                         )
-                        self.player = nil
+                        self.teardownPlayer()
+                        self.errorMessage = msg
                     }
                 }
 

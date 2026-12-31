@@ -56,7 +56,16 @@ describe('Adapter, queue, and prototype UI', () => {
       }
       if (url.includes('/api/grouping/adapter/retrain') && init?.method === 'POST') {
         posts.push('retrain');
-        return jsonResp({ adapter: { active: false, reason: 'Need at least 6 Same and 6 Different labels' } });
+        return jsonResp({ adapter: {
+          active: true, spaces: {
+            adaface: {
+              same_labels: 7, diff_labels: 8, active: true, training_pairs: 12, validation_pairs: 3,
+              validation_same: 1, validation_diff: 2, held_out_false_merges_baseline: 1,
+              held_out_false_merges_adapter: 0, held_out_true_pairs_baseline: 1, held_out_true_pairs_adapter: 1,
+            },
+            sface: { same_labels: 3, diff_labels: 4, active: false, reason: 'Need more examples' },
+          },
+        } });
       }
       if (url.includes('/api/grouping/adapter/reset') && init?.method === 'POST') {
         posts.push('reset');
@@ -97,6 +106,13 @@ describe('Adapter, queue, and prototype UI', () => {
     expect(putCalls.length).toBe(0);
     fireEvent.click(screen.getByTestId('ai-adapter-retrain'));
     await waitFor(() => expect(posts).toContain('retrain'));
+    const status = screen.getByTestId('ai-adapter-status');
+    await waitFor(() => expect(status).toHaveTextContent('AdaFace · 7 Same · 8 Different'));
+    expect(status).toHaveTextContent('Passed validation');
+    expect(status).toHaveTextContent('False matches 1 → 0 of 2');
+    expect(status).toHaveTextContent('Correct matches 1 → 1 of 1');
+    expect(status).toHaveTextContent('SFace · 3 Same · 4 Different');
+    expect(status).toHaveTextContent('Need more examples');
     fireEvent.click(screen.getByTestId('ai-adapter-reset'));
     await waitFor(() => expect(posts).toContain('reset'));
 

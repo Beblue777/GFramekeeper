@@ -852,15 +852,15 @@ struct CompanionVideosView: View {
             if !appState.syncStore.sources.isEmpty {
                 self.sources = appState.syncStore.sources
             }
-            let prefPaths = local.items.flatMap { v -> [String] in
-                var out: [String] = []
-                if let tr = v.thumbnail_rel { out.append("/api/assets/\(appState.activeProfile.rawValue)/\(tr)") }
-                if let sr = v.sheet_preview_rel { out.append("/api/assets/\(appState.activeProfile.rawValue)/\(sr)") }
+            let prefItems = local.items.flatMap { v -> [(path: String, cacheVersion: Double?)] in
+                var out: [(path: String, cacheVersion: Double?)] = []
+                if let tr = v.thumbnail_rel { out.append(("/api/assets/\(appState.activeProfile.rawValue)/\(tr)", v.updated_at)) }
+                if let sr = v.sheet_preview_rel { out.append(("/api/assets/\(appState.activeProfile.rawValue)/\(sr)", v.updated_at)) }
                 return out
             }
             CompanionImageCache.shared.prefetch(
                 client: client,
-                paths: prefPaths,
+                items: prefItems,
                 sessionToken: tok,
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
@@ -945,10 +945,13 @@ struct CompanionVideosView: View {
             self.totalPages = res.total_pages
             self.facets = res.facets
             if let s = await srcFetch { self.sources = s.sources }
-            let prefPaths = res.items.compactMap { $0.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" } }
+            let prefItems = res.items.compactMap { v -> (path: String, cacheVersion: Double?)? in
+                guard let tr = v.thumbnail_rel else { return nil }
+                return ("/api/assets/\(appState.activeProfile.rawValue)/\(tr)", v.updated_at)
+            }
             CompanionImageCache.shared.prefetch(
                 client: client,
-                paths: prefPaths,
+                items: prefItems,
                 sessionToken: tok,
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
@@ -2044,6 +2047,27 @@ struct CompanionActressesView: View {
     @State private var totalPages = 1
     @State private var total = 0
     @State private var mergeSelectedIds: [Int] = []
+    @State private var mergeBusy = false
+    @State private var showMergeConfirm = false
+    @State private var suggestedMerges: [SuggestedMergeDTO] = []
+    @State private var showReviewSheet = false
+    @State private var reviewIndex = 0
+    @State private var reviewResolveBusy = false
+    @State private var reviewRequest = 0
+    @State private var pendingTotal = 0
+    @State private var skippedTotal = 0
+    @State private var reviewingSkipped = false
+    @State private var reviewPage = 1
+    @State private var reviewPages = 1
+    @State private var reviewLoadFailed = false
+    @State private var reviewLoading = false
+    @State private var namedReview: SuggestedMergeDTO?
+    @State private var reviewActiveCropA: String?
+    @State private var reviewActiveCropB: String?
+    @State private var reviewCount = 0
+    @State private var reviewMergedCount = 0
+    @State private var reviewDifferentCount = 0
+    @State private var reviewSkippedCount = 0
     @State private var renamingActress: ActressDTO?
     @State private var renameDraft = ""
     @State private var notice: String?
@@ -2057,15 +2081,37 @@ struct CompanionActressesView: View {
                         .font(.caption)
                         .foregroundStyle(VHotpotTheme.mutedSage)
                     Spacer()
+                    if pendingTotal + skippedTotal > 0 || reviewLoadFailed {
+                        Button {
+                            reviewIndex = 0
+                            reviewActiveCropA = nil
+                            reviewActiveCropB = nil
+                            reviewCount = 0
+                            reviewMergedCount = 0
+                            reviewDifferentCount = 0
+                            reviewSkippedCount = 0
+                            reviewingSkipped = pendingTotal == 0 && skippedTotal > 0
+                            reviewPage = 1
+                            reviewLoading = true
+                            showReviewSheet = true
+                            Task { await loadSuggestedMerges() }
+                        } label: {
+                            Label(reviewLoadFailed ? "Reload Close Matches" : "Review Close Matches (\(pendingTotal + skippedTotal))", systemImage: "person.2.crop.square.stack")
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .tint(VHotpotTheme.accent)
+                        .font(.caption)
+                    }
                     if !mergeSelectedIds.isEmpty {
                         Button("Merge selected (\(mergeSelectedIds.count)/2)") {
-                            Task { await mergeSelected() }
+                            showMergeConfirm = true
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
                         .tint(VHotpotTheme.accent)
                         .font(.caption)
-                        .disabled(mergeSelectedIds.count != 2)
+                        .disabled(mergeSelectedIds.count != 2 || mergeBusy)
 
                         Button("Clear") {
                             mergeSelectedIds.removeAll()
@@ -2216,6 +2262,256 @@ struct CompanionActressesView: View {
             }
             Button("Cancel", role: .cancel) { renamingActress = nil }
         }
+        .confirmationDialog("Merge Selected Actresses?", isPresented: $showMergeConfirm, titleVisibility: .visible) {
+            Button("Merge Actresses") {
+                Task { await mergeSelected() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The two selected actress cards and their videos will be combined into one identity.")
+        }
+        .sheet(isPresented: $showReviewSheet, onDismiss: { namedReview = nil }) {
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        Picker("Review queue", selection: Binding(
+                            get: { reviewingSkipped },
+                            set: { skipped in
+                                guard !reviewLoading, !reviewResolveBusy, skipped != reviewingSkipped else { return }
+                                reviewingSkipped = skipped
+                                changeReviewPage(1)
+                            }
+                        )) {
+                            Text("Pending (\(pendingTotal))").tag(false)
+                            Text("Skipped (\(skippedTotal))").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(reviewLoading || reviewResolveBusy)
+                        if reviewLoading {
+                            ProgressView("Refreshing matches…")
+                        } else if reviewLoadFailed {
+                            Text("Could not refresh the review queue.")
+                            Button("Reload matches") { Task { await loadSuggestedMerges() } }
+                        } else if suggestedMerges.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(VHotpotTheme.accent)
+                                Text(reviewingSkipped ? "No skipped pairs" : "No pending pairs")
+                                    .font(.headline)
+                                    .foregroundStyle(VHotpotTheme.primaryText)
+                                if reviewMergedCount + reviewDifferentCount > 0 {
+                                    Text("\(reviewMergedCount) merged · \(reviewDifferentCount) different · \(reviewSkippedCount) skipped")
+                                        .font(.caption)
+                                        .foregroundStyle(VHotpotTheme.mutedSage)
+                                    Button {
+                                        showReviewSheet = false
+                                        Task { await trigger("/api/faces/auto-group") }
+                                    } label: {
+                                        Label("Run Auto-Group Saved Faces", systemImage: "sparkles")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(VHotpotTheme.accent)
+                                }
+                            }
+                            .padding(24)
+                        } else {
+                            let idx = min(reviewIndex, suggestedMerges.count - 1)
+                            let pair = suggestedMerges[idx]
+                            let extraA = reviewCrops(pair.crop_a, pair.crops_a)
+                            let extraB = reviewCrops(pair.crop_b, pair.crops_b)
+                            let previewA = reviewActiveCropA ?? extraA.first
+                            let previewB = reviewActiveCropB ?? extraB.first
+
+                            Text("Pair \(idx + 1) of \(suggestedMerges.count) · Page \(reviewPage) of \(reviewPages) · Similarity \(String(format: "%.3f", pair.score))")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                            Text(pair.reason_label ?? pair.reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+
+                            HStack(alignment: .top, spacing: 14) {
+                                VStack(spacing: 6) {
+                                    AuthenticatedRemoteImage(
+                                        path: previewA.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                        contentMode: .fill,
+                                        alignment: .top
+                                    )
+                                    .frame(width: 132, height: 132)
+                                    .background(VHotpotTheme.cinemaWell)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    if extraA.count > 1 {
+                                        HStack(spacing: 4) {
+                                            ForEach(extraA, id: \.self) { crop in
+                                                Button {
+                                                    reviewActiveCropA = crop
+                                                } label: {
+                                                    AuthenticatedRemoteImage(
+                                                        path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
+                                                        contentMode: .fill,
+                                                        alignment: .top
+                                                    )
+                                                    .frame(width: 30, height: 30)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 6)
+                                                            .stroke(previewA == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
+                                                    )
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                    Text(pair.name_a)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text("\(pair.videos_a) \(pair.videos_a == 1 ? "video" : "videos")")
+                                        .font(.caption2)
+                                        .foregroundStyle(VHotpotTheme.mutedSage)
+                                    let sourcea = pair.crop_videos_a?[previewA ?? ""]
+                                    if let va = sourcea ?? pair.video_a {
+                                        Text((sourcea == nil ? "Example · " : "Source · ") + va.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+
+                                VStack(spacing: 6) {
+                                    AuthenticatedRemoteImage(
+                                        path: previewB.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                        contentMode: .fill,
+                                        alignment: .top
+                                    )
+                                    .frame(width: 132, height: 132)
+                                    .background(VHotpotTheme.cinemaWell)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                    if extraB.count > 1 {
+                                        HStack(spacing: 4) {
+                                            ForEach(extraB, id: \.self) { crop in
+                                                Button {
+                                                    reviewActiveCropB = crop
+                                                } label: {
+                                                    AuthenticatedRemoteImage(
+                                                        path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
+                                                        contentMode: .fill,
+                                                        alignment: .top
+                                                    )
+                                                    .frame(width: 30, height: 30)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 6)
+                                                            .stroke(previewB == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
+                                                    )
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                    Text(pair.name_b)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text("\(pair.videos_b) \(pair.videos_b == 1 ? "video" : "videos")")
+                                        .font(.caption2)
+                                        .foregroundStyle(VHotpotTheme.mutedSage)
+                                    let sourceb = pair.crop_videos_b?[previewB ?? ""]
+                                    if let vb = sourceb ?? pair.video_b {
+                                        Text((sourceb == nil ? "Example · " : "Source · ") + vb.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+
+                            VStack(spacing: 8) {
+                                Button {
+                                    if pair.named_a == true && pair.named_b == true && pair.name_a != pair.name_b {
+                                        namedReview = pair
+                                    } else {
+                                        Task { await resolveSuggestedMerge(pair, action: "same_person") }
+                                    }
+                                } label: {
+                                    Text("Same Person")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(VHotpotTheme.accent)
+                                .disabled(reviewResolveBusy)
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        Task { await resolveSuggestedMerge(pair, action: "different") }
+                                    } label: {
+                                        Text("Different People")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(reviewResolveBusy)
+
+                                    Button {
+                                        Task { await resolveSuggestedMerge(pair, action: reviewingSkipped ? "restore" : "skip") }
+                                    } label: {
+                                        Text(reviewingSkipped ? "Return to Pending" : "Not Sure")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(reviewResolveBusy)
+                                }
+                            }
+                            HStack {
+                                Button("Previous") {
+                                    if idx == 0 { changeReviewPage(reviewPage - 1, last: true) }
+                                    else { selectReviewIndex(idx - 1) }
+                                }.disabled(reviewResolveBusy || (idx == 0 && reviewPage == 1))
+                                Spacer()
+                                Button("Next") {
+                                    if idx + 1 >= suggestedMerges.count { changeReviewPage(reviewPage + 1) }
+                                    else { selectReviewIndex(idx + 1) }
+                                }.disabled(reviewResolveBusy || (idx + 1 >= suggestedMerges.count && reviewPage == reviewPages))
+                            }
+                            Text(reviewingSkipped ? "Skipped pairs do not train grouping until you decide." : "Not Sure moves this pair to Skipped. Next moves on without deciding.")
+                                .font(.caption)
+                            if reviewCount > 0 {
+                                Text("\(reviewCount) reviewed · \(reviewMergedCount) merged · \(reviewDifferentCount) different · \(reviewSkippedCount) skipped")
+                                    .font(.caption2)
+                                    .foregroundStyle(VHotpotTheme.mutedSage)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .background(LiquidGlassAmbientBackground())
+                .interactiveDismissDisabled(reviewResolveBusy)
+                .confirmationDialog("Which name should the merged card keep?", isPresented: Binding(
+                    get: { namedReview != nil }, set: { if !$0 { namedReview = nil } }
+                ), titleVisibility: .visible, presenting: namedReview) { pair in
+                    if pair.revision != nil || pair.actress_a < pair.actress_b {
+                        Button("Keep \(pair.name_a)") {
+                            Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_a) }
+                        }
+                    }
+                    if pair.revision != nil || pair.actress_b < pair.actress_a {
+                        Button("Keep \(pair.name_b)") {
+                            Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_b) }
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("The other name becomes an alias.")
+                }
+                .navigationTitle("Review Close Matches")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { showReviewSheet = false }.disabled(reviewResolveBusy)
+                    }
+                }
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -2257,8 +2553,20 @@ struct CompanionActressesView: View {
             self.actresses = []
             self.sources = []
             self.mergeSelectedIds = []
+            reviewRequest += 1
+            reviewingSkipped = false
+            pendingTotal = 0
+            skippedTotal = 0
+            reviewPage = 1
+            reviewResolveBusy = false
+            reviewLoadFailed = false
+            reviewLoading = false
+            showReviewSheet = false
+            namedReview = nil
+            self.suggestedMerges = []
             self.notice = nil
             await load()
+            await loadSuggestedMerges()
         }
     }
 
@@ -2469,7 +2777,9 @@ struct CompanionActressesView: View {
     }
 
     private func mergeSelected() async {
-        guard mergeSelectedIds.count == 2, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        guard !mergeBusy, mergeSelectedIds.count == 2, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        mergeBusy = true
+        defer { mergeBusy = false }
         do {
             let body = try JSONSerialization.data(withJSONObject: [
                 "winner_id": mergeSelectedIds[0],
@@ -2481,8 +2791,105 @@ struct CompanionActressesView: View {
             mergeSelectedIds.removeAll()
             notice = "Merged selected actresses."
             await load(forceSync: true)
+            await loadSuggestedMerges()
         } catch {
             appState.handleAPIError(error)
+        }
+    }
+
+    private func reviewCrops(_ primary: String?, _ extras: [String]?) -> [String] {
+        var crops: [String] = []
+        for crop in [primary].compactMap({ $0 }) + (extras ?? []) where !crop.isEmpty && !crops.contains(crop) {
+            crops.append(crop)
+            if crops.count == 4 { break }
+        }
+        return crops
+    }
+
+    private func selectReviewIndex(_ index: Int) {
+        reviewActiveCropA = nil
+        reviewActiveCropB = nil
+        reviewIndex = index
+    }
+
+    private func changeReviewPage(_ page: Int, last: Bool = false) {
+        reviewLoading = true
+        reviewPage = page
+        selectReviewIndex(last ? Int.max : 0)
+        Task { await loadSuggestedMerges() }
+    }
+
+    private func loadSuggestedMerges() async {
+        guard let client = appState.apiClient, let tok = appState.sessionToken else {
+            reviewLoading = false
+            reviewLoadFailed = true
+            return
+        }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        reviewRequest += 1
+        let request = reviewRequest
+        reviewLoading = true
+        defer { if request == reviewRequest { reviewLoading = false } }
+        do {
+            let res: SuggestedMergesResponse = try await client.request(
+                path: "/api/actresses/suggested-merges?page=\(reviewPage)&skipped=\(reviewingSkipped)&counts_only=\(!showReviewSheet)",
+                sessionToken: tok, profile: profile, epoch: epoch
+            )
+            guard request == reviewRequest, appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            reviewLoadFailed = false
+            pendingTotal = res.pending_total ?? res.total ?? res.items.count
+            skippedTotal = res.skipped_total ?? 0
+            reviewPage = res.page ?? 1
+            reviewPages = res.pages ?? 1
+            reviewActiveCropA = nil
+            reviewActiveCropB = nil
+            suggestedMerges = res.items
+            reviewIndex = min(reviewIndex, max(0, res.items.count - 1))
+        } catch {
+            if request == reviewRequest { reviewLoadFailed = true }
+        }
+    }
+
+    private func resolveSuggestedMerge(_ pair: SuggestedMergeDTO, action: String, winnerID: Int? = nil) async {
+        guard suggestedMerges.indices.contains(reviewIndex), suggestedMerges[reviewIndex] == pair else { return }
+        guard !reviewResolveBusy, !reviewLoading, !reviewLoadFailed, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        reviewResolveBusy = true
+        defer {
+            if appState.activeProfile == profile && appState.sessionEpoch == epoch { reviewResolveBusy = false }
+        }
+        do {
+            var payload: [String: Any] = ["action": action, "expected_pair": [pair.actress_a, pair.actress_b], "from_skipped": reviewingSkipped]
+            if let revision = pair.revision {
+                payload["expected_revision"] = revision
+                if let winnerID { payload["winner_id"] = winnerID }
+            }
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let _: ResolveSuggestedMergeResponse = try await client.request(
+                path: "/api/actresses/suggested-merges/\(pair.id)/resolve",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: appState.activeProfile,
+                epoch: appState.sessionEpoch
+            )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            if action != "restore" { reviewCount += 1 }
+            if action == "same_person" { reviewMergedCount += 1 }
+            else if action == "different" { reviewDifferentCount += 1 }
+            else if action == "skip" { reviewSkippedCount += 1 }
+            reviewActiveCropA = nil
+            reviewActiveCropB = nil
+            await loadSuggestedMerges()
+            if action == "same_person" {
+                await load(forceSync: true)
+            }
+        } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            appState.handleAPIError(error)
+            await loadSuggestedMerges()
         }
     }
 
@@ -3205,6 +3612,7 @@ struct CompanionAISettingsView: View {
                             let hasGpu = !(full.hardware?.gpus ?? []).isEmpty
                             let recVision = full.hardware?.recommended_use_vision_for_faces
                                 ?? (multiModelReady && ((full.hardware?.gpus?.first?.vram_total_mb ?? 0) >= 10000))
+                            initialized = false
                             selectedTagger = recPack
                             reviewMode = recMode
                             preferGpu = hasGpu
@@ -3305,7 +3713,6 @@ struct CompanionAISettingsView: View {
                                 target = "clip-vit-b32"
                             }
                             selectedTagger = target
-                            if initialized { Task { await saveAI(["selected_tagger": target]) } }
                         }
                     )) {
                         Text("Standard CLIP").tag("general")
@@ -3567,7 +3974,6 @@ struct CompanionAISettingsView: View {
                                     if isTaggerPack && pack.ready && !isActiveTagger {
                                         Button("Set Active") {
                                             selectedTagger = pack.id
-                                            Task { await saveAI(["selected_tagger": pack.id]) }
                                         }
                                         .buttonStyle(.bordered)
                                         .font(.caption)
@@ -3683,6 +4089,7 @@ struct CompanionAISettingsView: View {
             await Task.yield()
             initialized = true
         } catch {
+            if self.full != nil { initialized = true }
             appState.handleAPIError(error)
         }
     }

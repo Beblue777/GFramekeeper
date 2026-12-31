@@ -512,6 +512,7 @@ def run_threshold_sweep(
                         profile=profile,
                         preview_key=None,
                         full_regroup=False,
+                        save_index=False,
                         cancel_check=cancel_check,
                     )
                 else:

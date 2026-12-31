@@ -125,22 +125,37 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   const loadSeqRef = useRef(0);
   const actressSeqRef = useRef(0);
   const suppressNextRefreshRef = useRef(false);
+  const activeVideoIdRef = useRef(videoId);
+  activeVideoIdRef.current = videoId;
+  const aliveRef = useRef(true);
+  const loadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadAbortRef.current?.abort();
+    };
+  }, []);
 
   const notifyMutated = () => {
     suppressNextRefreshRef.current = true;
     onMutated();
   };
 
-  const load = async () => {
+  const load = async (targetId: number = activeVideoIdRef.current) => {
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
     const seq = ++loadSeqRef.current;
     try {
-      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${videoId}`);
-      if (seq !== loadSeqRef.current) return;
+      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${targetId}`, { signal: ac.signal });
+      if (!aliveRef.current || ac.signal.aborted || seq !== loadSeqRef.current || activeVideoIdRef.current !== targetId) return;
       setVideo(res.video);
       setLoadError('');
       setHeroError(false);
     } catch (e: any) {
-      if (seq !== loadSeqRef.current) return;
+      if (!aliveRef.current || ac.signal.aborted || seq !== loadSeqRef.current || activeVideoIdRef.current !== targetId) return;
       const msg = e?.message || 'Failed to load video';
       setLoadError(msg);
       setNotice({ kind: 'error', text: msg });
@@ -148,6 +163,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   };
 
   useEffect(() => {
+    loadAbortRef.current?.abort();
     setVideo(null);
     setLoadError('');
     setHeroError(false);
@@ -159,7 +175,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     setActressQuery('');
     setActressSearchLoaded(false);
     setPlayerOpen(false);
-    void load();
+    void load(videoId);
   }, [videoId, profile, epoch]);
 
   const initialRefreshRef = useRef(refreshToken);
@@ -235,31 +251,37 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   }
 
   const updateMeta = async (patch: Record<string, any>) => {
+    const opVideoId = video.id;
     try {
-      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${video.id}`, {
+      const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${opVideoId}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return false;
       setVideo((prev) => (prev && prev.id === res.video.id ? { ...prev, ...res.video } : prev));
       setNotice(null);
       notifyMutated();
       return true;
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return false;
       setNotice({ kind: 'error', text: err?.message || 'Failed to update video' });
       return false;
     }
   };
 
   const handleResetProgress = async () => {
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/playback`, {
+      await apiRequest(`/api/videos/${opVideoId}/playback`, {
         method: 'PUT',
         body: JSON.stringify({ position_sec: 0, duration_sec: video.duration || undefined }),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'success', text: 'Playback progress reset.' });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not reset playback progress' });
     }
   };
@@ -267,52 +289,64 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   const handleAddTag = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTag.trim()) return;
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/tags`, {
+      await apiRequest(`/api/videos/${opVideoId}/tags`, {
         method: 'POST',
         body: JSON.stringify({ tag: newTag.trim() }),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNewTag('');
       setNotice(null);
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Failed to add keyword' });
     }
   };
 
   const handleRemoveTag = async (tag: string) => {
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/tags?tag=${encodeURIComponent(tag)}`, { method: 'DELETE' });
+      await apiRequest(`/api/videos/${opVideoId}/tags?tag=${encodeURIComponent(tag)}`, { method: 'DELETE' });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice(null);
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || `Failed to remove keyword "${tag}"` });
     }
   };
 
   const handleRestoreTag = async (tag: string) => {
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/tags/restore?tag=${encodeURIComponent(tag)}`, { method: 'POST' });
+      await apiRequest(`/api/videos/${opVideoId}/tags/restore?tag=${encodeURIComponent(tag)}`, { method: 'POST' });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'success', text: `Restored tag "${tag}".` });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || `Failed to restore keyword "${tag}"` });
     }
   };
 
   const handleUnlockThumb = async () => {
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/thumbnails/select`, {
+      await apiRequest(`/api/videos/${opVideoId}/thumbnails/select`, {
         method: 'POST',
         body: JSON.stringify({ unlock: true }),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'success', text: 'Automatic thumbnail selection unlocked.' });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Failed to unlock automatic thumbnail' });
     }
   };
@@ -328,96 +362,111 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   };
 
   const handleReanalyzeTags = async () => {
+    const opVideoId = video.id;
     setBusyMsg('Re-analyzing tags with active model…');
     setNotice(null);
     try {
       const res = await apiRequest<{ models_used: string[]; applied_tags: string[] }>(
-        `/api/videos/${video.id}/reanalyze-tags`,
+        `/api/videos/${opVideoId}/reanalyze-tags`,
         { method: 'POST' },
       );
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({
         kind: 'success',
         text: `Re-analyzed using ${res.models_used.join(' → ')} (${res.applied_tags.length} tags applied).`,
       });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Re-analyze tags failed' });
     } finally {
-      setBusyMsg('');
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) setBusyMsg('');
     }
   };
 
   const handleFindBetterThumbs = async () => {
+    const opVideoId = video.id;
     setBusyMsg('Sampling unexplored timeline positions…');
     setNotice(null);
     try {
       const res = await apiRequest<{ added_candidates: number; exhausted: boolean; message?: string }>(
-        `/api/videos/${video.id}/thumbnails/find-better`,
+        `/api/videos/${opVideoId}/thumbnails/find-better`,
         { method: 'POST' },
       );
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({
         kind: 'info',
         text: res.exhausted
           ? res.message || `Added ${res.added_candidates} candidates — timeline search is now exhausted.`
           : `Sampled ${res.added_candidates} new face thumbnail candidates.`,
       });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Thumbnail search failed' });
     } finally {
-      setBusyMsg('');
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) setBusyMsg('');
     }
   };
 
   const handleSelectCandidate = async (candidateId: number) => {
+    const opVideoId = video.id;
     try {
-      await apiRequest(`/api/videos/${video.id}/thumbnails/select`, {
+      await apiRequest(`/api/videos/${opVideoId}/thumbnails/select`, {
         method: 'POST',
         body: JSON.stringify({ candidate_id: candidateId }),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'success', text: 'Manual thumbnail saved and locked.' });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Failed to select thumbnail candidate' });
     }
   };
 
   const handleResyncSidecars = async () => {
+    const opVideoId = video.id;
     setBusyMsg('Scanning video folder for screenshot sheets…');
     setNotice(null);
     try {
       const res = await apiRequest<{ added: number; updated: number; total: number }>(
-        `/api/videos/${video.id}/sidecars/resync`,
+        `/api/videos/${opVideoId}/sidecars/resync`,
         { method: 'POST' },
       );
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({
         kind: 'success',
         text: `Folder media rescanned: ${res.total} image(s) matched (${res.added} new, ${res.updated} updated).`,
       });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not rescan video folder' });
     } finally {
-      setBusyMsg('');
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) setBusyMsg('');
     }
   };
 
   const handleGenerateSheet = async () => {
+    const opVideoId = video.id;
     setBusyMsg('Generating timestamped screenshot sheet…');
     setNotice(null);
     try {
-      await apiRequest(`/api/videos/${video.id}/sheet/generate`, { method: 'POST' });
+      await apiRequest(`/api/videos/${opVideoId}/sheet/generate`, { method: 'POST' });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'success', text: 'Screenshot sheet generated.' });
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not generate sheet' });
     } finally {
-      setBusyMsg('');
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) setBusyMsg('');
     }
   };
 
@@ -433,16 +482,19 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   };
 
   const handleMoveActress = async (targetId: string) => {
+    const opVideoId = video.id;
     const parsed = targetId === '' ? null : Number(targetId);
     try {
-      await apiRequest(`/api/videos/${video.id}/move-actress`, {
+      await apiRequest(`/api/videos/${opVideoId}/move-actress`, {
         method: 'POST',
         body: JSON.stringify({ target_actress_id: parsed, separate_from_current: true }),
       });
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice(null);
-      await load();
-      notifyMutated();
+      await load(opVideoId);
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Failed to update primary actress' });
     }
   };

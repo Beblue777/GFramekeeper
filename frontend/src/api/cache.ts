@@ -126,12 +126,13 @@ export async function fetchCachedPage<T extends CataloguePage<unknown>>(
   if (cond.notModified && existing) {
     const stillPresent = getCachedPage<T>(profile, epoch, path);
     if (!stillPresent || gen !== cacheGen) {
+      const freshGen = cacheGen;
       const fresh = await apiRequestConditional<T>(path, { etag: null, signal: options.signal });
       options.signal?.throwIfAborted();
       if (fresh.data === undefined || fresh.data?.profile !== profile || fresh.data.epoch !== epoch || !Array.isArray(fresh.data.items)) {
         throw new Error('Invalid catalogue page for this session');
       }
-      if (gen === cacheGen) setCachedPage(profile, epoch, path, fresh.data, fresh.etag);
+      if (freshGen === cacheGen) setCachedPage(profile, epoch, path, fresh.data, fresh.etag);
       return { data: fresh.data, fromCache: false, notModified: false, etag: fresh.etag };
     }
     return {

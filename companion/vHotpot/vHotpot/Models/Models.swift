@@ -505,8 +505,62 @@ struct VideoDTO: Codable, Identifiable, Hashable, Sendable {
     let thumbnail_candidates: [ThumbnailCandidateDTO]?
     let cast_matches: [CastMatchDTO]?
     let rejected_tags: [String]?
+    let centroid_sim: Double?
+    let is_outlier: Bool?
     let added_at: Double?
     let updated_at: Double?
+}
+
+struct BatchSeparateResponse: Codable, Sendable {
+    let actress_id: Int
+    let removed_count: Int
+    let learning_recorded: Bool?
+}
+
+struct SuggestedMergeVideoDTO: Codable, Hashable, Sendable {
+    let id: Int
+    let filename: String
+    let title: String
+}
+
+struct SuggestedMergeDTO: Codable, Identifiable, Hashable, Sendable {
+    let revision: String?
+    let crop_videos_a: [String: SuggestedMergeVideoDTO]?
+    let crop_videos_b: [String: SuggestedMergeVideoDTO]?
+    let id: Int
+    let actress_a: Int
+    let actress_b: Int
+    let name_a: String
+    let name_b: String
+    let named_a: Bool?
+    let named_b: Bool?
+    let videos_a: Int
+    let videos_b: Int
+    let score: Double
+    let reason: String
+    let reason_label: String?
+    let crop_a: String?
+    let crop_b: String?
+    let crops_a: [String]?
+    let crops_b: [String]?
+    let video_a: SuggestedMergeVideoDTO?
+    let video_b: SuggestedMergeVideoDTO?
+}
+
+struct SuggestedMergesResponse: Codable, Sendable {
+    let page: Int?
+    let pages: Int?
+    let pending_total: Int?
+    let skipped_total: Int?
+    let total: Int?
+    let items: [SuggestedMergeDTO]
+    let count: Int
+}
+
+struct ResolveSuggestedMergeResponse: Codable, Sendable {
+    let id: Int
+    let action: String
+    let status: String
 }
 
 struct KeywordFacetDTO: Codable, Hashable, Identifiable, Sendable {

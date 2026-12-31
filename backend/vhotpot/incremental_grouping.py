@@ -31,10 +31,11 @@ from .grouping import (
     _roles_contradict,
     auto_group_saved_faces,
     merge_actress_records,
+    persist_borderline_suggestions,
     persist_merge_provenance,
     persist_vision_vetoes,
 )
-from .grouping_adapter import apply_adapter_for_vec, load_adapter
+from .grouping_adapter import apply_adapter_for_vec, load_adapter, maybe_retrain_adapter
 from .grouping_calibration import active_thresholds
 from .prototypes import build_prototypes, consensus_prototype_similarity
 from .vector_index import VectorIndex, index_path_for, rebuild_index_from_db
@@ -262,6 +263,7 @@ def incremental_group_saved_faces(
     progress_cb: Any = None,
     cancel_check: Any = None,
     full_regroup: bool = False,
+    save_index: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     if full_regroup or not bool(getattr(config_store.config.ai, "enable_incremental_grouping", False)):
@@ -290,8 +292,11 @@ def incremental_group_saved_faces(
     dest = index_path_for(config_store.profile_dir(profile))
     index = VectorIndex()
     adapter = None
-    with db.read() as conn:
-        if use_adapter:
+    adapter_retrained = False
+    if use_adapter:
+        _retrain_res = maybe_retrain_adapter(db)
+        adapter_retrained = bool(_retrain_res.get("retrained"))
+        with db.read() as conn:
             adapter = load_adapter(conn)
 
     th = active_thresholds(config_store, db=db)
@@ -472,184 +477,242 @@ def incremental_group_saved_faces(
     inc_committed: set[int] = set()
     inc_provenance: list[dict[str, Any]] = []
     inc_vetoes: list[dict[str, Any]] = []
+    inc_borderline: list[dict[str, Any]] = []
+    inc_borderline_seen: set[tuple[int, int]] = set()
     cancelled = False
-    for item in candidates:
-        if cancel_check and cancel_check():
-            cancelled = True
-            break
-        aid = int(item["actress_id"])
-        left = proto_cache.get(aid)
-        if left is None:
-            continue
-        examined += 1
-        hit_scores: dict[int, float] = {}
-        for sp in (("adaface", "w600k", "sface") if prefer_512d else ("sface",)):
-            mat = left.get(sp)
-            if mat is None or len(mat) == 0:
+    try:
+        for item in candidates:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            aid = int(item["actress_id"])
+            left = proto_cache.get(aid)
+            if left is None:
                 continue
-            for query in (mat if enable_multi else mat[:1]):
-                for other_id, sc in index.search(query, k=9 + len(excl_adj.get(aid, ())), space=sp):
-                    if other_id != aid and (other_id not in hit_scores or sc > hit_scores[other_id]):
-                        hit_scores[other_id] = sc
-        best_multi: tuple[int, float, float, Optional[float]] | None = None
-        multi_hits: list[tuple[int, float]] = []
-        best_single: tuple[int, float, float, Optional[float]] | None = None
-        single_hits: list[tuple[int, float]] = []
-        for other_id, _sim in sorted(hit_scores.items(), key=lambda kv: kv[1], reverse=True):
-            if other_id == aid or other_id not in targets or other_id in excl_adj.get(aid, ()):
-                continue
-            right = proto_cache.get(other_id)
-            if right is None:
-                continue
-            # Anti-chaining for merged singletons: allow C to join {A, B} ONLY if C passes gates against EVERY member.
-            if aid in merged_singletons or other_id in merged_singletons:
-                if any(
-                    not _pair_allowed_detailed(
-                        lp, rp, sface_floor=sface_floor, floor_512=floor_512,
-                        enable_multi_prototypes=enable_multi, prefer_512d_backbone=prefer_512d,
-                    )[0]
-                    for lp in singleton_member_profiles.get(aid, [left])
-                    for rp in singleton_member_profiles.get(other_id, [right])
-                ):
+            examined += 1
+            hit_scores: dict[int, float] = {}
+            for sp in (("adaface", "w600k", "sface") if prefer_512d else ("sface",)):
+                mat = left.get(sp)
+                if mat is None or len(mat) == 0:
                     continue
-            n1 = named.get(aid, (False, ""))
-            n2 = named.get(other_id, (False, ""))
-            if n1[0] and n2[0] and n1[1].strip() and n2[1].strip() and n1[1].strip().lower() != n2[1].strip().lower():
-                continue
-            ok, score, pair_floor, sf_sim = _pair_allowed_detailed(
-                left,
-                right,
-                sface_floor=sface_floor,
-                floor_512=floor_512,
-                enable_multi_prototypes=enable_multi,
-                prefer_512d_backbone=prefer_512d,
-            )
-            if not ok:
-                continue
-            if other_id in multi_or_named_ids:
-                multi_hits.append((other_id, score))
-                if best_multi is None or score > best_multi[1]:
-                    best_multi = (other_id, score, pair_floor, sf_sim)
-            else:
-                single_hits.append((other_id, score))
-                if best_single is None or score > best_single[1]:
-                    best_single = (other_id, score, pair_floor, sf_sim)
-
-        def _has_close_incompatible_rival(
-            best_cand: tuple[int, float, float, Optional[float]],
-            all_hits: list[tuple[int, float]],
-        ) -> bool:
-            bid, bsc = best_cand[0], best_cand[1]
-            bp = proto_cache.get(bid)
-            if bp is None:
-                return False
-            bn = named.get(bid, (False, ""))
-            for oid, osc in all_hits:
-                if oid == bid or (bsc - osc) >= 0.04:
+                for query in (mat if enable_multi else mat[:1]):
+                    for other_id, sc in index.search(query, k=9 + len(excl_adj.get(aid, ())), space=sp):
+                        if other_id != aid and (other_id not in hit_scores or sc > hit_scores[other_id]):
+                            hit_scores[other_id] = sc
+            best_multi: tuple[int, float, float, Optional[float]] | None = None
+            multi_hits: list[tuple[int, float]] = []
+            best_single: tuple[int, float, float, Optional[float]] | None = None
+            single_hits: list[tuple[int, float]] = []
+            for other_id, _sim in sorted(hit_scores.items(), key=lambda kv: kv[1], reverse=True):
+                if other_id == aid or other_id not in targets or other_id in excl_adj.get(aid, ()):
                     continue
-                if oid in excl_adj.get(bid, ()):
-                    return True
-                on = named.get(oid, (False, ""))
-                if bn[0] and on[0] and bn[1].strip() and on[1].strip() and bn[1].strip().lower() != on[1].strip().lower():
-                    return True
-                op = proto_cache.get(oid)
-                if op is not None and not _pair_allowed_detailed(
-                    bp,
-                    op,
+                right = proto_cache.get(other_id)
+                if right is None:
+                    continue
+                # Anti-chaining for merged singletons: allow C to join {A, B} ONLY if C passes gates against EVERY member.
+                if aid in merged_singletons or other_id in merged_singletons:
+                    if any(
+                        not _pair_allowed_detailed(
+                            lp, rp, sface_floor=sface_floor, floor_512=floor_512,
+                            enable_multi_prototypes=enable_multi, prefer_512d_backbone=prefer_512d,
+                        )[0]
+                        for lp in singleton_member_profiles.get(aid, [left])
+                        for rp in singleton_member_profiles.get(other_id, [right])
+                    ):
+                        continue
+                n1 = named.get(aid, (False, ""))
+                n2 = named.get(other_id, (False, ""))
+                if n1[0] and n2[0] and n1[1].strip() and n2[1].strip() and n1[1].strip().lower() != n2[1].strip().lower():
+                    continue
+                ok, score, pair_floor, sf_sim = _pair_allowed_detailed(
+                    left,
+                    right,
                     sface_floor=sface_floor,
                     floor_512=floor_512,
                     enable_multi_prototypes=enable_multi,
                     prefer_512d_backbone=prefer_512d,
-                )[0]:
-                    return True
-            return False
+                )
+                if not ok:
+                    if score >= (pair_floor - 0.05) and (sf_sim is None or sf_sim >= SFACE_SANITY_MIN):
+                        bkey = (min(aid, other_id), max(aid, other_id))
+                        if bkey not in inc_borderline_seen:
+                            inc_borderline_seen.add(bkey)
+                            ca = left.get("crop_asset_rel") if aid <= other_id else right.get("crop_asset_rel")
+                            cb = right.get("crop_asset_rel") if aid <= other_id else left.get("crop_asset_rel")
+                            inc_borderline.append({
+                                "actress_a": bkey[0],
+                                "actress_b": bkey[1],
+                                "score": round(float(score), 4),
+                                "crop_a": ca,
+                                "crop_b": cb,
+                                "is_512": bool(pair_floor < sface_floor),
+                                "reason": "incremental_borderline",
+                            })
+                    continue
+                if other_id in multi_or_named_ids:
+                    multi_hits.append((other_id, score))
+                    if best_multi is None or score > best_multi[1]:
+                        best_multi = (other_id, score, pair_floor, sf_sim)
+                else:
+                    single_hits.append((other_id, score))
+                    if best_single is None or score > best_single[1]:
+                        best_single = (other_id, score, pair_floor, sf_sim)
 
-        # Require >= 0.04 rival margin ONLY against an incompatible competing identity
-        # (never suppress matches because the same actress has multiple videos!).
-        if best_multi is not None and _has_close_incompatible_rival(best_multi, multi_hits):
-            best_multi = None
-        if best_single is not None and _has_close_incompatible_rival(best_single, single_hits):
-            best_single = None
-
-        # Prefer joining an existing named/multi-video actress over pairing two singletons.
-        chosen = best_multi or best_single
-        if chosen is not None:
-            other_id, chosen_sim, chosen_floor, chosen_sf = chosen
-            right = proto_cache[other_id]
-            if _vision_veto(left, right, chosen_sim, chosen_floor, chosen_sf):
-                inc_vetoes.append({
-                    "actress_a": min(aid, other_id),
-                    "actress_b": max(aid, other_id),
-                    "confidence": 0.72,
-                    "reason": "vision_veto",
-                })
-                excl_adj[aid].add(other_id)
-                excl_adj[other_id].add(aid)
-                continue
-            if cancel_check and cancel_check():
-                cancelled = True
-                break
-            if other_id in multi_or_named_ids:
-                winner, absorbed = other_id, aid
-            else:
-                # Canonical lower-ID-wins for unnamed singleton pairs.
-                winner, absorbed = (min(aid, other_id), max(aid, other_id))
-            merged_ok = False
-            refreshed = None
-            with db.tx() as conn:
-                if merge_actress_records(conn, winner, absorbed, is_manual=False).get("merged"):
-                    merged_ok = True
-                    refreshed = _actress_profile(
-                        conn,
-                        winner,
-                        adapter,
-                        enable_exemplar_quality_gate=enable_quality_gate,
-                    )
-            if merged_ok:
-                assigned += 1
-                inc_merges.append((winner, absorbed, round(chosen_sim, 4)))
-                inc_committed.add(absorbed)
-                inc_provenance.append({
-                    "winner_id": winner,
-                    "absorbed_id": absorbed,
-                    "rule": "incremental",
-                    "score": float(chosen_sim),
-                    "max_sim": float(chosen_sf if chosen_sf is not None else chosen_sim),
-                    "anchor_sim": float(chosen_sf if chosen_sf is not None else chosen_sim),
-                    "consensus_sim": float(chosen_sim),
-                })
-                if winner not in multi_or_named_ids or absorbed in merged_singletons:
-                    merged_singletons.add(winner)
-                    prev_w = singleton_member_profiles.setdefault(winner, [])
-                    if not prev_w:
-                        w_orig = proto_cache.get(winner)
-                        if w_orig is not None:
-                            prev_w.append(w_orig)
-                    # Preserve absorbed singleton's member profiles even when winner < absorbed!
-                    absorbed_members = singleton_member_profiles.pop(absorbed, None)
-                    if absorbed_members:
-                        prev_w.extend(absorbed_members)
-                    else:
-                        a_orig = proto_cache.get(absorbed)
-                        if a_orig is not None:
-                            prev_w.append(a_orig)
-                absorbed_excls = excl_adj.pop(absorbed, set())
-                for other in absorbed_excls:
-                    if other == winner:
+            def _has_close_incompatible_rival(
+                best_cand: tuple[int, float, float, Optional[float]],
+                all_hits: list[tuple[int, float]],
+            ) -> bool:
+                bid, bsc = best_cand[0], best_cand[1]
+                bp = proto_cache.get(bid)
+                if bp is None:
+                    return False
+                bn = named.get(bid, (False, ""))
+                for oid, osc in all_hits:
+                    if oid == bid or (bsc - osc) >= 0.04:
                         continue
-                    excl_adj[other].discard(absorbed)
-                    excl_adj[other].add(winner)
-                    excl_adj[winner].add(other)
-                index.remove(absorbed)
-                proto_cache.pop(absorbed, None)
-                if refreshed is not None:
-                    proto_cache[winner] = refreshed
-                    for sp in ("adaface", "w600k", "sface"):
-                        mat = refreshed.get(sp)
-                        if mat is not None and len(mat) > 0:
-                            index.add_or_replace_many(winner, mat, space=sp)
+                    if oid in excl_adj.get(bid, ()):
+                        return True
+                    on = named.get(oid, (False, ""))
+                    if bn[0] and on[0] and bn[1].strip() and on[1].strip() and bn[1].strip().lower() != on[1].strip().lower():
+                        return True
+                    op = proto_cache.get(oid)
+                    if op is not None and not _pair_allowed_detailed(
+                        bp,
+                        op,
+                        sface_floor=sface_floor,
+                        floor_512=floor_512,
+                        enable_multi_prototypes=enable_multi,
+                        prefer_512d_backbone=prefer_512d,
+                    )[0]:
+                        return True
+                return False
 
-    if inc_vetoes or inc_provenance or inc_committed:
+            # Require >= 0.04 rival margin ONLY against an incompatible competing identity
+            # (never suppress matches because the same actress has multiple videos!).
+            if best_multi is not None and _has_close_incompatible_rival(best_multi, multi_hits):
+                oid, osc, opf, _osf = best_multi
+                bkey = (min(aid, oid), max(aid, oid))
+                if bkey not in inc_borderline_seen:
+                    inc_borderline_seen.add(bkey)
+                    rp = proto_cache.get(oid) or {}
+                    ca = left.get("crop_asset_rel") if aid <= oid else rp.get("crop_asset_rel")
+                    cb = rp.get("crop_asset_rel") if aid <= oid else left.get("crop_asset_rel")
+                    inc_borderline.append({
+                        "actress_a": bkey[0],
+                        "actress_b": bkey[1],
+                        "score": round(float(osc), 4),
+                        "crop_a": ca,
+                        "crop_b": cb,
+                        "is_512": bool(opf < sface_floor),
+                        "reason": "incremental_borderline,asnorm_held",
+                    })
+                best_multi = None
+            if best_single is not None and _has_close_incompatible_rival(best_single, single_hits):
+                oid, osc, opf, _osf = best_single
+                bkey = (min(aid, oid), max(aid, oid))
+                if bkey not in inc_borderline_seen:
+                    inc_borderline_seen.add(bkey)
+                    rp = proto_cache.get(oid) or {}
+                    ca = left.get("crop_asset_rel") if aid <= oid else rp.get("crop_asset_rel")
+                    cb = rp.get("crop_asset_rel") if aid <= oid else left.get("crop_asset_rel")
+                    inc_borderline.append({
+                        "actress_a": bkey[0],
+                        "actress_b": bkey[1],
+                        "score": round(float(osc), 4),
+                        "crop_a": ca,
+                        "crop_b": cb,
+                        "is_512": bool(opf < sface_floor),
+                        "reason": "incremental_borderline,asnorm_held",
+                    })
+                best_single = None
+
+            # Prefer joining an existing named/multi-video actress over pairing two singletons.
+            chosen = best_multi or best_single
+            if chosen is not None:
+                other_id, chosen_sim, chosen_floor, chosen_sf = chosen
+                right = proto_cache[other_id]
+                if _vision_veto(left, right, chosen_sim, chosen_floor, chosen_sf):
+                    inc_vetoes.append({
+                        "actress_a": min(aid, other_id),
+                        "actress_b": max(aid, other_id),
+                        "confidence": 0.72,
+                        "reason": "vision_veto",
+                    })
+                    excl_adj[aid].add(other_id)
+                    excl_adj[other_id].add(aid)
+                    continue
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    break
+                if other_id in multi_or_named_ids:
+                    winner, absorbed = other_id, aid
+                else:
+                    # Canonical lower-ID-wins for unnamed singleton pairs.
+                    winner, absorbed = (min(aid, other_id), max(aid, other_id))
+                merged_ok = False
+                refreshed = None
+                with db.tx() as conn:
+                    if merge_actress_records(conn, winner, absorbed, is_manual=False).get("merged"):
+                        merged_ok = True
+                        refreshed = _actress_profile(
+                            conn,
+                            winner,
+                            adapter,
+                            enable_exemplar_quality_gate=enable_quality_gate,
+                        )
+                if merged_ok:
+                    assigned += 1
+                    inc_merges.append((winner, absorbed, round(chosen_sim, 4)))
+                    inc_committed.add(absorbed)
+                    inc_provenance.append({
+                        "winner_id": winner,
+                        "absorbed_id": absorbed,
+                        "rule": "incremental",
+                        "score": float(chosen_sim),
+                        "max_sim": float(chosen_sf if chosen_sf is not None else chosen_sim),
+                        "anchor_sim": float(chosen_sf if chosen_sf is not None else chosen_sim),
+                        "consensus_sim": float(chosen_sim),
+                    })
+                    if winner not in multi_or_named_ids or absorbed in merged_singletons:
+                        merged_singletons.add(winner)
+                        prev_w = singleton_member_profiles.setdefault(winner, [])
+                        if not prev_w:
+                            w_orig = proto_cache.get(winner)
+                            if w_orig is not None:
+                                prev_w.append(w_orig)
+                        # Preserve absorbed singleton's member profiles even when winner < absorbed!
+                        absorbed_members = singleton_member_profiles.pop(absorbed, None)
+                        if absorbed_members:
+                            prev_w.extend(absorbed_members)
+                        else:
+                            a_orig = proto_cache.get(absorbed)
+                            if a_orig is not None:
+                                prev_w.append(a_orig)
+                    absorbed_excls = excl_adj.pop(absorbed, set())
+                    for other in absorbed_excls:
+                        if other == winner:
+                            continue
+                        excl_adj[other].discard(absorbed)
+                        excl_adj[other].add(winner)
+                        excl_adj[winner].add(other)
+                    index.remove(absorbed)
+                    proto_cache.pop(absorbed, None)
+                    if refreshed is not None:
+                        proto_cache[winner] = refreshed
+                        for sp in ("adaface", "w600k", "sface"):
+                            mat = refreshed.get(sp)
+                            if mat is not None and len(mat) > 0:
+                                index.add_or_replace_many(winner, mat, space=sp)
+    finally:
+        if vision_calls > 0:
+            unload_fn = getattr(getattr(vision_reviewer, "backend", None), "unload", None)
+            if callable(unload_fn):
+                try:
+                    unload_fn()
+                except Exception:
+                    pass
+
+    if inc_vetoes or inc_provenance or inc_committed or inc_borderline:
         with db.tx() as conn:
             if inc_vetoes:
                 persist_vision_vetoes(conn, inc_vetoes)
@@ -662,8 +725,19 @@ def incremental_group_saved_faces(
                     remap_calibration_after_merges(conn, inc_merges, inc_committed)
                 except Exception:
                     pass
+            if inc_borderline:
+                veto_pairs = {(int(v["actress_a"]), int(v["actress_b"])) for v in inc_vetoes}
+                filtered_bl = [
+                    bp for bp in inc_borderline
+                    if (int(bp["actress_a"]), int(bp["actress_b"])) not in veto_pairs
+                    and int(bp["actress_a"]) not in inc_committed
+                    and int(bp["actress_b"]) not in inc_committed
+                ]
+                if filtered_bl:
+                    persist_borderline_suggestions(conn, filtered_bl)
 
-    index.save(dest, profile=profile, preview_key=preview_key)
+    if save_index:
+        index.save(dest, profile=profile, preview_key=preview_key)
     if enable_multi and assigned > 0:
         try:
             _rebuild_all_prototypes(db, config_store)
@@ -696,6 +770,7 @@ def incremental_group_saved_faces(
         "passes": 1,
         "filename_assisted_merges": 0,
         "folder_assisted_merges": 0,
+        "adapter_retrained": adapter_retrained,
     }
 
 
