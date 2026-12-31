@@ -471,13 +471,17 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   };
 
   const handleOpenSheet = async () => {
+    const opVideoId = video.id;
+    const opTitle = video.title;
     try {
-      const openedNative = await openSheetViewerNative(video.id, video.title, profile, epoch);
+      const openedNative = await openSheetViewerNative(opVideoId, opTitle, profile, epoch);
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       if (!openedNative) {
-        onOpenSheetInline(video.id, video.title);
+        onOpenSheetInline(opVideoId, opTitle);
       }
     } catch {
-      onOpenSheetInline(video.id, video.title);
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
+      onOpenSheetInline(opVideoId, opTitle);
     }
   };
 
@@ -504,19 +508,25 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   };
 
   const handleOpenExternalPlayer = async () => {
+    const opVideoId = video.id;
     try {
       await openLocalVideoNative(video.path);
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'info', text: 'Opening in local media player…' });
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not open video in local player' });
     }
   };
 
   const handleShowInExplorer = async () => {
+    const opVideoId = video.id;
     try {
       await showInExplorerNative(video.path);
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'info', text: 'Revealed file in Windows Explorer.' });
     } catch (err: any) {
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not reveal file in Windows Explorer' });
     }
   };

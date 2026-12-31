@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from vhotpot import grouping_adapter as adapter
 from vhotpot.api import VHotpotRuntime
 from vhotpot.grouping import (
+    _pins_before_rescan, _restore_rescanned_pins,
     count_borderline_suggestions, list_borderline_suggestions,
     merge_actress_records, persist_borderline_suggestions, pin_anchor_face,
     resolve_borderline_suggestion, unpin_anchor_face,
@@ -297,3 +298,96 @@ def test_in_place_feedback_correction_invalidates_cached_adapter(library):
         conn.execute("UPDATE borderline_suggestions SET status = 'same' WHERE id = ?", (pair["id"],))
     assert adapter.retrain_adapter(db)["retrained"]
     assert adapter.retrain_adapter(db)["reason"] == "up_to_date"
+
+
+def test_rescan_preserves_only_verified_pin(library):
+    db, ids = library
+    with db.tx() as conn:
+        vid = ids["v1"]
+        obs = conn.execute("SELECT id FROM face_observations WHERE video_id = ?", (vid,)).fetchone()[0]
+        pin_anchor_face(conn, ids["alice"], observation_id=obs)
+        pins = _pins_before_rescan(conn, vid)
+        assert len(pins) == 1
+        conn.execute("DELETE FROM face_observations WHERE id = ?", (obs,))
+        def replace(embedding):
+            conn.execute("""
+                INSERT INTO face_observations(video_id, actress_id, source_kind, source_ref, embedding,
+                                               crop_asset_rel, eligible_cross_video, created_at)
+                VALUES (?, ?, 'frame', '12.0s', ?, 'new.jpg', 1, ?)
+            """, (vid, ids["alice"], embedding, time.time()))
+            _restore_rescanned_pins(conn, vid, pins)
+        replace(np.zeros(128, dtype=np.float32).tobytes())
+        assert not _pins_before_rescan(conn, vid)
+        replace(pins[0]["embedding"])
+        pin, = _pins_before_rescan(conn, vid)
+        assert pin["id"] == pins[0]["id"]
+        assert conn.execute("SELECT crop_asset_rel FROM actress_anchor_faces").fetchone()[0] == "new.jpg"
+
+
+def test_rescan_same_file_rechecks_review_training(library):
+    db, ids = library
+    with db.tx() as conn:
+        merge_actress_records(conn, ids["u1"], ids["u2"], is_manual=True)
+    assert adapter.retrain_adapter(db)["status"]["same_labels"] == 1
+    with db.tx() as conn:
+        conn.execute("DELETE FROM face_observations WHERE video_id = ?", (ids["vu1"],))
+    assert adapter.retrain_adapter(db)["status"]["same_labels"] == 0
+    assert adapter.retrain_adapter(db)["reason"] == "up_to_date"
+
+
+def test_tagging_rejects_unknown_scope_and_cancelled_job_stays_cancelled(tmp_path):
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        client = TestClient(rt.app)
+        for action in ("preview", "run"):
+            response = client.post("/api/ai/analysis/" + action, json={"scope": "typo"})
+            assert response.status_code == 400
+        result = rt.jobs.submit(profile="default", db=rt.db_for("default"), job_type="face_scan_new",
+                                fn=lambda cb, cancel: {"cancelled": True}, blocking=True)
+        assert result["status"] == "cancelled"
+    finally:
+        rt.shutdown()
+
+
+def test_face_job_carries_review_into_full_grouping_and_reports_learning(tmp_path, monkeypatch):
+    from vhotpot import grouping
+
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        db = rt.db_for("default")
+        ids = _seed_library(rt, tmp_path)
+        with db.tx() as conn:
+            persist_borderline_suggestions(conn, [dict(actress_a=ids["u1"], actress_b=ids["u2"], score=0.56)])
+            pair, = list_borderline_suggestions(conn)
+            resolve_borderline_suggestion(conn, pair["id"], "different", expected_revision=pair["revision"])
+        # Existing synthetic observations stand in for the decoder and detector.
+        monkeypatch.setattr(grouping, "scan_video_faces", lambda **kwargs: {"face_detections": 1})
+        summary = grouping.run_face_scan_job(
+            db=db, config_store=rt.config_store, face_engine=None, profile="default", preview_key=None,
+        )
+        assert summary["grouping_mode"] == "full" and summary["videos_scanned"] == 7
+        assert summary["adapter_retrained"] and not summary["adapter_active"]
+        with db.read() as conn:
+            assert summary["pending_reviews"] == count_borderline_suggestions(conn)
+            assert adapter.load_adapter(conn)["status"]["diff_labels"] >= 1
+            owners = conn.execute("SELECT primary_actress_id FROM videos WHERE id IN (?, ?)",
+                                  (ids["vu1"], ids["vu2"])).fetchall()
+            assert owners[0][0] and owners[1][0] and owners[0][0] != owners[1][0]
+    finally:
+        rt.shutdown()
+
+
+def test_full_scan_and_catalogue_tagging_cannot_overlap(tmp_path):
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        db = rt.db_for("default")
+        def during_full_scan(progress, cancel):
+            with pytest.raises(RuntimeError, match="already running"):
+                rt.jobs.submit(profile="default", db=db, job_type="catalogue_analysis",
+                               exclusive_group="catalogue_analysis", fn=lambda *_: {}, blocking=True)
+            return {"verified": True}
+        job = rt.jobs.submit(profile="default", db=db, job_type="scan_full", exclusive_group="folder_scan",
+                             fn=during_full_scan, blocking=True)
+        assert job["summary"]["verified"]
+    finally:
+        rt.shutdown()

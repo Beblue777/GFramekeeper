@@ -30,6 +30,9 @@ describe('Adapter, queue, and prototype UI', () => {
         return jsonResp({ pc_session: { profile: 'default', epoch: 1, superuser_initialized: false, superuser_unlocked: false } });
       }
       if (url.includes('/api/sources')) return jsonResp({ sources: [] });
+      if (url.includes('/api/ai/analysis/preview')) {
+        return jsonResp({ scope: 'all', video_count: 0, previously_analyzed_count: 4, ready: true, model_name: 'CLIP' });
+      }
       if (url.includes('/api/collections')) return jsonResp({ collections: [] });
       if (url.includes('/api/jobs')) return jsonResp({ jobs: [] });
       if (url.includes('/api/ai/settings')) {
@@ -100,6 +103,12 @@ describe('Adapter, queue, and prototype UI', () => {
 
     render(<App />);
     fireEvent.click(await screen.findByText('AI Settings'));
+    fireEvent.click(await screen.findByTestId('ai-settings-tab-tagging'));
+    expect(screen.getByTestId('tagging-guide')).toHaveTextContent('Full Scan and Analyze');
+    expect(screen.getByTestId('tagging-guide')).toHaveTextContent('Face Scan in Actresses');
+    await waitFor(() => expect(screen.getByTestId('preview-analysis-btn')).toBeEnabled());
+    fireEvent.click(screen.getByTestId('preview-analysis-btn'));
+    expect(await screen.findByTestId('analysis-preview-box')).toHaveTextContent('No videos to tag');
     fireEvent.click(await screen.findByTestId('ai-settings-tab-faces'));
     expect(await screen.findByTestId('ai-body-cues-toggle')).toBeInTheDocument();
     expect(screen.getByTestId('ai-incremental-toggle')).toBeInTheDocument();

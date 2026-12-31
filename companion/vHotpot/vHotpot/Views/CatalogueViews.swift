@@ -2047,6 +2047,7 @@ struct CompanionActressesView: View {
     @State private var totalPages = 1
     @State private var total = 0
     @State private var mergeSelectedIds: [Int] = []
+    @State private var pendingMergeIds: [Int] = []
     @State private var mergeBusy = false
     @State private var showMergeConfirm = false
     @State private var suggestedMerges: [SuggestedMergeDTO] = []
@@ -2106,6 +2107,7 @@ struct CompanionActressesView: View {
                     }
                     if !mergeSelectedIds.isEmpty {
                         Button("Merge selected (\(mergeSelectedIds.count)/2)") {
+                            pendingMergeIds = mergeSelectedIds
                             showMergeConfirm = true
                         }
                         .buttonStyle(.borderedProminent)
@@ -2538,15 +2540,11 @@ struct CompanionActressesView: View {
                 .confirmationDialog("Which name should the merged card keep?", isPresented: Binding(
                     get: { namedReview != nil }, set: { if !$0 { namedReview = nil } }
                 ), titleVisibility: .visible, presenting: namedReview) { pair in
-                    if pair.revision != nil || pair.actress_a < pair.actress_b {
-                        Button("Keep \(pair.name_a)") {
-                            Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_a) }
-                        }
+                    Button("Keep \(pair.name_a)") {
+                        Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_a) }
                     }
-                    if pair.revision != nil || pair.actress_b < pair.actress_a {
-                        Button("Keep \(pair.name_b)") {
-                            Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_b) }
-                        }
+                    Button("Keep \(pair.name_b)") {
+                        Task { await resolveSuggestedMerge(pair, action: "same_person", winnerID: pair.actress_b) }
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: { _ in
@@ -2826,18 +2824,20 @@ struct CompanionActressesView: View {
     }
 
     private func mergeSelected() async {
-        guard !mergeBusy, mergeSelectedIds.count == 2, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let ids = pendingMergeIds.count == 2 ? pendingMergeIds : mergeSelectedIds
+        guard !mergeBusy, ids.count == 2, let client = appState.apiClient, let tok = appState.sessionToken else { return }
         mergeBusy = true
         defer { mergeBusy = false }
         do {
             let body = try JSONSerialization.data(withJSONObject: [
-                "winner_id": mergeSelectedIds[0],
-                "absorbed_id": mergeSelectedIds[1]
+                "winner_id": ids[0],
+                "absorbed_id": ids[1]
             ])
             let _: IgnoredJSONResponse = try await client.request(
                 path: "/api/actresses/merge", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
             mergeSelectedIds.removeAll()
+            pendingMergeIds.removeAll()
             notice = "Merged selected actresses."
             await load(forceSync: true)
             await loadSuggestedMerges()
@@ -2896,7 +2896,10 @@ struct CompanionActressesView: View {
             suggestedMerges = res.items
             reviewIndex = min(reviewIndex, max(0, res.items.count - 1))
         } catch {
-            if request == reviewRequest { reviewLoadFailed = true }
+            if request == reviewRequest {
+                reviewLoadFailed = true
+                appState.handleAPIError(error)
+            }
         }
     }
 
@@ -2933,8 +2936,8 @@ struct CompanionActressesView: View {
             var payload: [String: Any] = ["action": action, "expected_pair": [pair.actress_a, pair.actress_b], "from_skipped": reviewingSkipped]
             if let revision = pair.revision {
                 payload["expected_revision"] = revision
-                if let winnerID { payload["winner_id"] = winnerID }
             }
+            if let winnerID { payload["winner_id"] = winnerID }
             let body = try JSONSerialization.data(withJSONObject: payload)
             let resolved: ResolveSuggestedMergeResponse = try await client.request(
                 path: "/api/actresses/suggested-merges/\(pair.id)/resolve",
@@ -3082,14 +3085,20 @@ struct CompanionActressesView: View {
         } catch { appState.handleAPIError(error) }
     }
 
+    private struct FaceJobResponse: Decodable, Sendable {
+        let paused: Bool?
+    }
+
     private func trigger(_ path: String, bodyDict: [String: Any] = ["blocking": false]) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         do {
             let body = try JSONSerialization.data(withJSONObject: bodyDict)
-            let _: IgnoredJSONResponse = try await client.request(
+            let result: FaceJobResponse = try await client.request(
                 path: path, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
-            notice = "Face job queued — check Job Status."
+            notice = result.paused == true
+                ? "Scan queued. Resume the paused queue in Job Status on the PC."
+                : "Face job queued — check Job Status."
         } catch {
             appState.handleAPIError(error)
         }
@@ -3798,6 +3807,7 @@ struct CompanionAISettingsView: View {
                         }
                     }
                     .onChange(of: selectedTagger) { _, val in
+                        previewResult = nil
                         if initialized { Task { await saveAI(["selected_tagger": val]) } }
                     }
 
@@ -3924,7 +3934,10 @@ struct CompanionAISettingsView: View {
 
     @ViewBuilder
     private func analysisSection(_ full: AISettingsFullResponse) -> some View {
-                Section("Catalogue Analysis") {
+                Section("Tag Existing Videos") {
+                    Text("Catalogue Analysis adds searchable tags to videos already on the PC. Use Folder Scan to find new or changed files. Full Scan and Analyze also runs tagging when the model is ready.")
+                    Text("Face Scan and Auto Grouping run separately in Actresses. Tagging is optional.")
+                        .font(.caption)
                     Picker("Scope", selection: $analysisScope) {
                         Text("All Folders").tag("all")
                         Text("Specific Folder").tag("source")
@@ -3942,13 +3955,13 @@ struct CompanionAISettingsView: View {
                         .onChange(of: analysisSourceId) { _, _ in previewResult = nil }
                     }
 
-                    Toggle("Include previously analyzed files", isOn: $includePrevAnalyzed)
+                    Toggle("Retag videos last processed by this model", isOn: $includePrevAnalyzed)
                         .onChange(of: includePrevAnalyzed) { _, _ in previewResult = nil }
 
                     let scopeInvalid = analysisScope == "source" && analysisSourceId == nil
-                    Button("Preview Analysis") { Task { await previewAnalysis() } }
+                    Button("Preview Video Count") { Task { await previewAnalysis() } }
                         .disabled(scopeInvalid)
-                    Button("Run Catalogue Analysis on PC") { Task { await runAnalysis() } }
+                    Button("Tag Videos on PC") { Task { await runAnalysis() } }
                         .disabled(!(full.active_readiness?.ready ?? false) || scopeInvalid)
 
                     if let pr = previewResult {
@@ -4165,6 +4178,10 @@ struct CompanionAISettingsView: View {
     }
 
     private func previewAnalysis() async {
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        let source = analysisSourceId
+        let model = selectedTagger
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         if analysisScope == "source" && analysisSourceId == nil {
             statusBanner = "Select a source folder first."
@@ -4182,6 +4199,9 @@ struct CompanionAISettingsView: View {
             let res: AnalysisPreviewDTO = try await client.request(
                 path: "/api/ai/analysis/preview", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
+            guard profile == appState.activeProfile, epoch == appState.sessionEpoch,
+                  source == analysisSourceId, model == selectedTagger, res.scope == analysisScope,
+                  res.include_previously_analyzed == includePrevAnalyzed else { return }
             self.previewResult = res
         } catch {
             appState.handleAPIError(error)
@@ -4208,7 +4228,8 @@ struct CompanionAISettingsView: View {
             let _: IgnoredJSONResponse = try await client.request(
                 path: "/api/ai/analysis/run", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
             )
-            statusBanner = "Analysis job queued on Windows PC."
+            previewResult = nil
+            statusBanner = "Video tagging queued on Windows PC."
         } catch {
             appState.handleAPIError(error)
             statusBanner = error.localizedDescription

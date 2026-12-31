@@ -177,6 +177,10 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
         )}
         {s.vision_warning && <span className="badge badge-warn">{String(s.vision_warning)}</span>}
         {s.analysis_warning && <span className="badge badge-warn">{String(s.analysis_warning)}</span>}
+        {s.pending_reviews != null && <span className="badge">Close matches at completion: {s.pending_reviews}</span>}
+        {s.adapter_active != null && (
+          <span className="badge">{s.adapter_active ? 'Learned matching' : 'Baseline matching'}{s.adapter_retrained ? ' · retrained' : ''}</span>
+        )}
         {s.grouping_skipped && <span className="badge">Grouping skipped</span>}
         {s.grouping_mode && <span className="badge">Grouping: {String(s.grouping_mode)}</span>}
         {typeof s.grouping_elapsed_sec === 'number' && <span className="badge">Group {s.grouping_elapsed_sec}s</span>}

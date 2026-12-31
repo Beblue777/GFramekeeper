@@ -60,8 +60,8 @@ export const LibraryPipelineGuide: React.FC<LibraryPipelineGuideProps> = ({
         <div>
           <h2>How the library is built</h2>
           <p>
-            Three jobs run in order. Folder Scan and Analyze never detect faces. Face Scan saves faces and then groups them.
-            Auto Grouping can also run later on faces that are already saved.
+            Start with Folder Scan to find videos. For people, run Face Scan and review close matches in Actresses.
+            For searchable tags, use Tag existing videos in AI Settings. You can do either independently.
           </p>
         </div>
         <button type="button" className="btn-quiet" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
@@ -91,11 +91,11 @@ export const LibraryPipelineGuide: React.FC<LibraryPipelineGuideProps> = ({
             </p>
             <p>
               <strong>Full Scan and Analyze</strong> revisits every video, rebuilds unlocked previews, rechecks duplicates,
-              then re-runs visual tagging. Use it after a tagger change, a moved library, or stale previews.
-              Analyze can also run alone from AI Settings. Neither path detects faces.
+              then re-runs visual tagging if the model is ready. If only the tags need updating,
+              use AI Settings → Auto-Tagging → Tag existing videos. Neither path detects faces.
             </p>
             <p className="library-pipeline-when">
-              Re-run incremental scan when you add, rename, or replace files. Re-run Full Scan and Analyze when tags or previews
+              Re-run incremental scan when you add, rename, or replace files. Re-run Full Scan and Analyze when previews
               need a rebuild. Do not use Full Scan just to refresh actress groups.
             </p>
           </section>
@@ -108,7 +108,7 @@ export const LibraryPipelineGuide: React.FC<LibraryPipelineGuideProps> = ({
             </p>
             <p>
               When Face Scan actually processes at least one video, it finishes with Auto Grouping. If every video was already
-              scanned, grouping is left to Auto-group saved faces.
+              scanned, use Auto-group saved faces for corrections. An interrupted grouping can resume automatically.
             </p>
             <p className="library-pipeline-when">
               Re-run Face Scan after new files are ingested, after a face-model change, or when Video Details is missing scanned faces.
@@ -123,7 +123,8 @@ export const LibraryPipelineGuide: React.FC<LibraryPipelineGuideProps> = ({
             </p>
             <p className="library-pipeline-when">
               Re-run Auto Grouping after you name a group, pin anchors, upload a reference face, mark Not this person,
-              review close matches, or change grouping settings. You do not need to rescan videos for those corrections.
+              review close matches, or change grouping settings. With learning enabled, grouping checks new decisions
+              before matching. Skipped pairs stay out of training. These corrections need no new Face Scan.
             </p>
           </section>
         </div>

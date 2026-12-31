@@ -29,6 +29,81 @@ Files: `backend/vhotpot/{__init__,db,api,grouping,review_ops}.py`, `backend/test
 
 **Watchouts** — Keep `project.pbxproj` unchanged. Old clients can still resolve without a revision. Calibration labels stay isolated from review/flag feedback. Super User HKDF labels stay `framekeep-superuser-*`. No packaging.
 
+### vHotpot 1.0.9 packages, 31 December 2026 evening
+
+**Completed** — Committed the audit fixes for `079a3f4` together with the later tagging and face-pipeline follow-ups, then rebuilt the Windows installer, cumulative patch ZIP, and companion Xcode ZIP. Previous `dist/` artifacts were backed up to `.toolchains/dist-vhotpot-1.0.9-20261231-pre-auditfix/`. Frontend production build, a fresh release `vHotpot.exe`, and `scripts/package_release.py` all completed. Version stays 1.0.9, companion build 1009, schema 17.
+
+**Current State** — Backend pytest: 386 passed, 1 skipped. Frontend Vitest: 67 passed. TypeScript and Vite built with existing chunk size warnings. Rust unit tests: 10 passed. Isolated staged `vHotpot.exe` launched and reported app vHotpot / 1.0.9. The companion ZIP contains the shared vHotpot scheme, PrivacyInfo, opaque AppIcon, and `SWIFT_VERSION = 5.0`. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-package file was restored. Swift was not compiled on this Windows host. The live install at `C:\Users\datly\AppData\Local\Programs\vHotpot\vHotpot.exe` was not overwritten.
+
+Artifacts in `dist/`:
+- `vHotpot-1.0.9-x64-setup.exe` SHA-256 `d5cf461d6509967d75bcbc61a69a51222cf73f66b8d18e1f61ee2db567c40f65`
+- `vHotpot-1.0.9-patch.zip` SHA-256 `ae9d376443ab7f2adf3f249ece24725ce5b3c8a84fc32b1cdd7969bfd6f11a16`
+- `vHotpotCompanion-1.0.9-Xcode.zip` SHA-256 `5b97577c55052c1b0429e71d2f2f5c7b8ff4d32ea8cf6110474e7771e738368b`
+- `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
+
+**Next Step** — Close any running vHotpot window, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS.
+
+**Watchouts** — The packages keep version 1.0.9, so the version number alone does not distinguish them from earlier 31 December builds. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install. Missing linker debug symbols were nonfatal. This commit was not pushed.
+
+### Catalogue tagging and face pipeline audit, 31 December 2026
+
+**Completed** — Kept standalone Catalogue Analysis as **Tag existing videos**. Incremental Folder Scan discovers files and metadata. Full Scan and Analyze adds tagging when the active model is ready. Standalone tagging skips file discovery, preview generation and duplicate checks. Face Scan runs separately. Updated desktop `frontend/src/components/AISettingsView.tsx`, `LibraryPipelineGuide.tsx`, `ActressesView.tsx`, `JobStatusView.tsx`, `frontend/src/styles/theme.css` and companion `companion/vHotpot/vHotpot/Views/CatalogueViews.swift`. Preview results are scoped to the current selection. Post-correction buttons run full grouping even when incremental matching is enabled. Paused scans and job results are clearer.
+
+In `backend/vhotpot/vision_ai.py` and `jobs.py`, reject invalid analysis scopes, serialize full scan against standalone tagging for a profile and record cancellation reported by workers. In `grouping.py`, restore verified pins after observation replacement and propagate learning status and review counts from grouping into Face Scan. In `incremental_grouping.py`, remap vision vetoes to surviving cards and let persistence pick the strongest remapped review candidate. In `grouping_adapter.py`, include the latest observation ID for reviewed videos in the feedback snapshot to catch forced rescans. Added regressions in `backend/tests/test_review_feedback.py` and `frontend/src/test/adapter-queue.test.tsx`.
+
+**Current State** — All 67 frontend tests and the TypeScript/Vite production build passed with the existing chunk size warning. The broad backend run had 380 passes, one optional Olivetti skip and one test calling a keyword-only pin argument positionally. After fixing the test, all 61 targeted backend checks passed, including all 22 review feedback tests. Packaging checks and the benchmark that rewrites tracked results were excluded.
+
+**Next Step** — Compile the companion in Xcode. Check the tag-only preview and a paused scan from the phone, then compare the full grouping job summary against the live review queue on a representative library.
+
+**Watchouts** — Pin restoration requires an identical eligible face embedding, owner, video and source location. Changed detections need fresh confirmation. Integration coverage uses synthetic saved observations. No real-library accuracy estimate, live installation or packaging. Preserve pre-existing workspace changes from the preceding audit.
+
+### Audit fixes for commit 079a3f4, 31 December 2026
+
+**Completed** — Fixed the leftover bugs from the audit of `079a3f4`.
+
+In `backend/vhotpot/actress_cleanup.py`, removing the last video or every video now records `manual_separation|vid=<removed>`. Batch separate ignores videos whose primary actress is not the current card, so a co-star-only clip is skipped instead of training on the other person's face.
+
+In `backend/vhotpot/grouping.py`, persist drops unreviewable pairs before the 80-pair cap. `auto_group_saved_faces` now honors `save_index=False`.
+
+In `backend/vhotpot/incremental_grouping.py`, the full-regroup fallback passes that flag through. After incremental merges, in-memory close matches are remapped onto the surviving card, and each surviving winner is rechecked so a near miss is not dropped when the close card merges first. Incremental grouping still defaults off.
+
+In `backend/vhotpot/grouping_adapter.py`, `|vid=` separations train against leftover faces on the original card, calibration holdout happens before the 32-observation cap, and the feedback digest tracks `|vid=`.
+
+Desktop: `ActressesView.tsx` ignores a detail response after Back or another card, blocks Back and double-submit during batch remove, and prunes hidden outlier selections. `VideoQuickDrawer.tsx` still refreshes the catalogue if the drawer closes during PATCH. `App.tsx` no longer treats a cached Videos paint as a finished sidebar-total sync. `VideoDetailView.tsx` ignores sheet, player, and Explorer results after Prev/Next.
+
+Companion: `CompanionCacheStore.swift` restores the previous catalogue if a `reset_required` sync is cancelled or fails, and `clearDiskCache` no longer lets an in-flight decode refill RAM. List and grid taps use navigation outside select mode. Merge confirmation freezes the selected pair. Review load failures call `handleAPIError`, `winner_id` is sent without a revision, and both names can be kept. `VideoPlayerView.swift` ignores stale playback tasks.
+
+Regression coverage is in `backend/tests/test_v120_actress_batch_remove_and_review.py`, `frontend/src/test/ui-audit-round5.test.tsx`, and `frontend/src/test/ui-audit-round6.test.tsx`.
+
+**Current State** — Backend pytest: 381 passed, 1 skipped. Frontend Vitest: 67 passed. TypeScript and Vite built with existing chunk size warnings. Rust unit tests: 10 passed. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-fix file was restored. Swift was not compiled on this Windows host. Live `vHotpot.exe` was not installed over. Changes are uncommitted.
+
+**Next Step** — Review the uncommitted fixes, then commit and push if requested. Compile the companion on macOS and recheck list-row taps, grid select-mode taps, player source changes, and a failed catalogue reset.
+
+**Watchouts** — Older clients can still omit `expected_revision`. Last-video `|vid=` training needs leftover faces on the original card, such as a reference crop; an emptied card with no leftover embeddings still relies on the exclusion. Packages remain 1.0.9. Do not install over the live app. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`.
+
+### Audit of commit 079a3f4, 31 December 2026
+
+**Completed** — Audited the just-pushed review, learning, batch-remove, and audit follow-up commit `079a3f4` on `main`. No product code was changed. Confirmed leftover bugs with source review and isolated Python reproductions against a temporary library:
+
+- Incremental grouping can drop a close-match review after a same-run merge. A named Target card stayed separate from a close unnamed card, that close card merged into a twin, and `borderline_suggestions` stayed empty. The in-memory pair was discarded because the absorbed actress id was in `inc_committed`, and the surviving winner was not rechecked. Incremental grouping still defaults off.
+- Removing the last remaining video, or every video, from a card writes `manual_separation` without `|vids=`. After the original card has no embeddings, `collect_training_pairs` returns no learning pair. A partial removal that leaves a representative video still records `|vids=` and trains.
+- Desktop actress detail can be overwritten after Back or opening another card, because `loadDetail` ignores `selectedActressId`. Back stays enabled during batch remove. Batch remove can also double-submit before re-render. The outliers filter can leave hidden non-outlier IDs selected.
+- Closing the quick drawer during an in-flight watched/rating PATCH skips `onMutated()`. A cached Videos paint can mark the sidebar total as synced, so leaving Videos before revalidation keeps the old count.
+- Companion catalogue reset paints the first snapshot page, then a later failure or cancellation can leave memory, and sometimes disk, half-updated until the next successful full sync.
+- Persist still caps at 80 pairs before the reviewable-card filter, so 80 unreviewable pairs can hide a valid lower-score close match.
+- `incremental_group_saved_faces(..., save_index=False)` still writes `grouping_index.npz` when incremental grouping is off, because the full-regroup fallback always calls `_sync_index`. Calibration only takes that helper when incremental grouping is already on.
+- Batch separate accepts a co-star-only video, leaves the other card as primary, and then trains `|vids=` from that video’s primary face.
+- Actress centroid training loads the top 32 observations before dropping calibration videos, so a card whose best 32 faces are held out can yield no fallback pair even when later faces remain.
+- Omitting `expected_revision` still accepts a decision after a rename. Current desktop and companion clients send the revision.
+
+Smaller v1.19 fixes checked here still look correct: cache-asset unlink signature, crypto `not_valid_before`, LAN thread join, runtime stream-cache cleanup, calibration `save_index=False`, Tauri shutdown recheck, Keychain legacy reads, review revision/expected_pair on current clients, skipped-queue remap of deferrals, and VideoDetailView navigation guards.
+
+**Current State** — Backend pytest: 375 passed, 1 skipped. Frontend Vitest: 66 passed. TypeScript and Vite built with existing chunk size warnings. Rust unit tests: 10 passed. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-audit file was restored. Swift was not compiled on this Windows host. Live `vHotpot.exe` was not installed over. Working tree is clean except this handoff note.
+
+**Next Step** — Fix the confirmed bugs if requested, starting with last-video learning evidence, incremental close-match persistence after a merge, and the desktop `loadDetail` / drawer / sidebar races. Then add regression tests for those cases. Compile the companion on macOS and recheck list-row taps, grid select-mode taps, player failure tasks, and a failed catalogue reset.
+
+**Watchouts** — There is no GitHub PR; the audited work is commit `079a3f4` on `main`. Current matched clients send `revision`, so the companion `winner_id` omission when revision is missing is latent. Older clients can still omit revision. Packages remain version 1.0.9. Do not install over the live app. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`.
+
 ### vHotpot 1.0.9 packages, 31 December 2026
 
 **Completed** — Rebuilt the Windows installer, cumulative patch ZIP, and companion Xcode ZIP from the current 1.0.9 working tree, including the review, audit, and UI follow-ups after `b49efef`. Those follow-ups and their regression tests were then committed together. Previous `dist/` artifacts were backed up to `.toolchains/dist-vhotpot-1.0.9-pre-package/`. Frontend production build, `scripts/build_tauri.ps1 -RunTests -Release`, and `scripts/package_release.py` all completed. Version stays 1.0.9, companion build 1009, schema 17.

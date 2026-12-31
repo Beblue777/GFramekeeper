@@ -384,3 +384,204 @@ def test_incremental_grouping_persists_near_miss_borderline(tmp_path: Path) -> N
             assert "incremental_borderline" in str(row["reason"])
     finally:
         rt.shutdown()
+
+
+def test_last_video_removal_keeps_trainable_separation_evidence(tmp_path: Path) -> None:
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            emb = conn.execute("SELECT embedding FROM face_observations WHERE video_id=?", (ids["v1"],)).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO face_observations(
+                    video_id, actress_id, source_kind, source_ref, crop_asset_rel, embedding,
+                    det_score, eligible_cross_video, created_at
+                ) VALUES (?, ?, 'reference', 'ref', 'crops/alice_ref.jpg', ?, 0.99, 1, ?)
+                """,
+                (ids["v1"], ids["alice"], emb, now),
+            )
+            separate_videos_from_actress(conn, ids["alice"], [ids["v1"], ids["v2"], ids["v3"]])
+            reasons = [str(r[0]) for r in conn.execute("SELECT reason FROM borderline_suggestions WHERE status='different'")]
+            assert reasons and all("|vid=" in reason for reason in reasons)
+            leftover = conn.execute(
+                "SELECT COUNT(*) FROM face_observations WHERE actress_id=? AND source_kind='reference'",
+                (ids["alice"],),
+            ).fetchone()[0]
+            assert int(leftover) == 1
+            assert collect_training_pairs(conn)
+    finally:
+        rt.shutdown()
+
+
+def test_batch_separate_skips_costar_only_videos(tmp_path: Path) -> None:
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            emb = conn.execute("SELECT embedding FROM face_observations WHERE video_id=?", (ids["v1"],)).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO face_observations(
+                    video_id, actress_id, source_kind, source_ref, crop_asset_rel, embedding,
+                    det_score, eligible_cross_video, created_at
+                ) VALUES (?, ?, 'frame', '9', 'crops/alice_on_bella.jpg', ?, 0.9, 1, ?)
+                """,
+                (ids["vb"], ids["alice"], emb, now),
+            )
+            result = separate_videos_from_actress(conn, ids["alice"], [ids["vb"]])
+            assert result["removed_count"] == 0
+            assert ids["vb"] in result["skipped_video_ids"]
+            owner = conn.execute("SELECT primary_actress_id FROM videos WHERE id=?", (ids["vb"],)).fetchone()[0]
+            assert int(owner) == ids["bella"]
+    finally:
+        rt.shutdown()
+
+
+def test_persist_skips_unreviewable_pairs_before_cap(tmp_path: Path) -> None:
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            pairs = []
+            for _ in range(80):
+                aid = int(conn.execute(
+                    "INSERT INTO actresses (name, is_named, created_at, updated_at) VALUES (NULL, 0, ?, ?)",
+                    (now, now),
+                ).lastrowid)
+                pairs.append({"actress_a": ids["alice"], "actress_b": aid, "score": 0.90})
+            pairs.append({"actress_a": ids["u1"], "actress_b": ids["u2"], "score": 0.50})
+            persist_borderline_suggestions(conn, pairs)
+            stored = conn.execute(
+                "SELECT id FROM borderline_suggestions WHERE actress_a=? AND actress_b=?",
+                (min(ids["u1"], ids["u2"]), max(ids["u1"], ids["u2"])),
+            ).fetchone()
+            assert stored is not None
+            assert list_borderline_suggestions(conn)
+    finally:
+        rt.shutdown()
+
+
+def test_calibration_holdout_filters_before_observation_cap(tmp_path: Path) -> None:
+    from vhotpot.grouping import persist_borderline_suggestions, list_borderline_suggestions, resolve_borderline_suggestion
+    from vhotpot.grouping_calibration import save_calibration_label
+
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        ids = _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        now = time.time()
+        with db.tx() as conn:
+            persist_borderline_suggestions(conn, [dict(actress_a=ids["alice"], actress_b=ids["bella"], score=0.56)])
+            pair, = list_borderline_suggestions(conn)
+            resolve_borderline_suggestion(conn, pair["id"], "different")
+            conn.execute("UPDATE borderline_suggestions SET reason='near' WHERE status='different'")
+            emb = conn.execute("SELECT embedding FROM face_observations WHERE video_id=?", (ids["v1"],)).fetchone()[0]
+            for i in range(32):
+                conn.execute(
+                    """
+                    INSERT INTO face_observations(
+                        video_id, actress_id, source_kind, source_ref, crop_asset_rel, embedding,
+                        det_score, eligible_cross_video, created_at
+                    ) VALUES (?, ?, 'frame', ?, ?, ?, 0.999, 1, ?)
+                    """,
+                    (ids["v1"], ids["alice"], f"c{i}", f"crops/cal{i}.jpg", emb, now),
+                )
+            conn.execute("UPDATE face_observations SET det_score=0.10 WHERE video_id IN (?, ?)", (ids["v2"], ids["v3"]))
+            save_calibration_label(conn, video_a=ids["v1"], video_b=ids["vb"], label="same")
+            assert collect_training_pairs(conn)
+    finally:
+        rt.shutdown()
+
+
+def test_incremental_fallback_honors_save_index_false(tmp_path: Path) -> None:
+    from vhotpot.incremental_grouping import index_path_for
+
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        _seed_library(rt, tmp_path)
+        db = rt.db_for("default")
+        rt.config_store.config.ai.enable_incremental_grouping = False
+        dest = index_path_for(rt.config_store.profile_dir("default"))
+        incremental_group_saved_faces(db=db, config_store=rt.config_store, profile="default", save_index=False)
+        assert not dest.exists()
+    finally:
+        rt.shutdown()
+
+
+def test_incremental_near_miss_survives_same_run_merge(tmp_path: Path) -> None:
+    rt = VHotpotRuntime(data_dir=tmp_path / "data")
+    try:
+        db = rt.db_for("default")
+        now = time.time()
+        base = _unit(np.random.default_rng(321).normal(size=128))
+
+        def with_cos(target: float, seed: int) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            orth = _unit(rng.normal(size=128))
+            orth = _unit(orth - float(np.dot(orth, base)) * base)
+            return _unit(target * base + float(np.sqrt(max(0.0, 1.0 - target * target))) * orth)
+
+        near = with_cos(0.59, 7)
+        twin = _unit(0.81 * near + float(np.sqrt(max(0.0, 1.0 - 0.81 ** 2))) * _unit(
+            np.random.default_rng(11).normal(size=128) - float(np.dot(_unit(np.random.default_rng(11).normal(size=128)), near)) * near
+        ))
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT INTO sources(path, name, status, created_at) VALUES (?, 'src', 'online', ?)",
+                (str(tmp_path / "lib"), now),
+            )
+            sid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            def add_actress(name, named):
+                return int(conn.execute(
+                    "INSERT INTO actresses (name, is_named, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (name, named, now, now),
+                ).lastrowid)
+
+            def add_v(name, aid, emb):
+                path = tmp_path / "lib" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fake")
+                vid = int(conn.execute(
+                    """
+                    INSERT INTO videos(source_id, path, filename, title, ext, size_bytes, mtime_ns, quick_hash,
+                        duration, probe_status, is_missing, res_bucket, primary_actress_id, face_scanned_sig, added_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'mp4', 4, 1, 'q', 180, 'ok', 0, '720p', ?, 'sig', ?, ?)
+                    """,
+                    (sid, str(path), name, name, aid, now, now),
+                ).lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO face_observations(video_id, actress_id, source_kind, source_ref, crop_asset_rel, embedding,
+                        det_score, sharpness, pose_yaw, pose_pitch, eligible_cross_video, created_at)
+                    VALUES (?, ?, 'frame', '12', ?, ?, 0.95, 40, 0.05, 0.02, 1, ?)
+                    """,
+                    (vid, aid, f"crops/{name}.jpg", _emb_to_bytes(emb), now),
+                )
+
+            named = add_actress("Target", 1)
+            add_v("t1.mp4", named, base)
+            add_v("t2.mp4", named, base)
+            twin_id = add_actress(None, 0)
+            close_id = add_actress(None, 0)
+            add_v("close.mp4", close_id, near)
+            add_v("twin.mp4", twin_id, twin)
+
+        rt.config_store.config.ai.enable_incremental_grouping = True
+        summary = incremental_group_saved_faces(db=db, config_store=rt.config_store, profile="default", save_index=False)
+        assert summary["grouping_mode"] == "incremental"
+        with db.read() as conn:
+            owners = {r["filename"]: r["primary_actress_id"] for r in conn.execute("SELECT filename, primary_actress_id FROM videos")}
+            rows = list_borderline_suggestions(conn)
+        assert owners["close.mp4"] == owners["twin.mp4"]
+        assert owners["close.mp4"] != named
+        assert any({row["actress_a"], row["actress_b"]} == {named, owners["close.mp4"]} for row in rows)
+    finally:
+        rt.shutdown()

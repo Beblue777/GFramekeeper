@@ -513,7 +513,6 @@ export const App: React.FC = () => {
       setVideoTotal(cached.data.total || 0);
       if (isUnfiltered) {
         setLibraryVideoTotal(cached.data.total || 0);
-        lastTotalSyncKeyRef.current = `${profile}:${epoch}:${refreshToken}`;
       }
       setVideoTotalPages(cached.data.total_pages || 1);
       if (cached.data.facets) {

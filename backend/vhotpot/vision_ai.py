@@ -1200,6 +1200,8 @@ class LocalAIAnalyzer:
             review_mode=ai.review_mode,
             vision_runtime_available=self.vision_reviewer.is_runtime_available(),
         )
+        if scope not in ("all", "source", "selection"):
+            raise ValueError("Choose all videos, a source folder, or a video selection.")
         if scope == "source" and source_id is None:
             raise ValueError("Select a source folder when scope is 'source'.")
         where = ["probe_status = 'ok'", "is_missing = 0"]

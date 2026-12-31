@@ -32,8 +32,10 @@ from .grouping import (
     auto_group_saved_faces,
     merge_actress_records,
     persist_borderline_suggestions,
+    count_borderline_suggestions,
     persist_merge_provenance,
     persist_vision_vetoes,
+    remap_borderline_after_merges,
 )
 from .grouping_adapter import apply_adapter_for_vec, load_adapter, maybe_retrain_adapter
 from .grouping_calibration import active_thresholds
@@ -276,10 +278,12 @@ def incremental_group_saved_faces(
             vision_reviewer=vision_reviewer,
             progress_cb=progress_cb,
             cancel_check=cancel_check,
+            save_index=save_index,
         )
         summary["grouping_mode"] = "full"
         summary["grouping_elapsed_sec"] = round(time.perf_counter() - t0, 4)
-        _sync_index(db, config_store, profile, preview_key=preview_key)
+        if save_index:
+            _sync_index(db, config_store, profile, preview_key=preview_key)
         return summary
 
     ai_cfg = config_store.config.ai
@@ -703,6 +707,73 @@ def incremental_group_saved_faces(
                             mat = refreshed.get(sp)
                             if mat is not None and len(mat) > 0:
                                 index.add_or_replace_many(winner, mat, space=sp)
+
+        # A close card can merge before it is compared with a named neighbour.
+        # Recheck each surviving winner so that review pair is not lost.
+        if inc_merges and not cancelled:
+            winner_map = {int(absorbed): int(winner) for winner, absorbed, _score in inc_merges}
+
+            def _surviving_winner(aid: int) -> int:
+                cur = int(aid)
+                seen: set[int] = set()
+                while cur in winner_map and cur not in seen:
+                    seen.add(cur)
+                    cur = winner_map[cur]
+                return cur
+
+            rechecked: set[int] = set()
+            for winner, _absorbed, _score in inc_merges:
+                aid = _surviving_winner(int(winner))
+                if aid in rechecked:
+                    continue
+                rechecked.add(aid)
+                left = proto_cache.get(aid)
+                if left is None:
+                    continue
+                hit_scores: dict[int, float] = {}
+                for sp in (("adaface", "w600k", "sface") if prefer_512d else ("sface",)):
+                    mat = left.get(sp)
+                    if mat is None or len(mat) == 0:
+                        continue
+                    for query in (mat if enable_multi else mat[:1]):
+                        for other_id, sc in index.search(query, k=9 + len(excl_adj.get(aid, ())), space=sp):
+                            if other_id != aid and (other_id not in hit_scores or sc > hit_scores[other_id]):
+                                hit_scores[other_id] = sc
+                for other_id, _sim in sorted(hit_scores.items(), key=lambda kv: kv[1], reverse=True):
+                    if other_id == aid or other_id not in targets or other_id in excl_adj.get(aid, ()):
+                        continue
+                    right = proto_cache.get(other_id)
+                    if right is None:
+                        continue
+                    n1 = named.get(aid, (False, ""))
+                    n2 = named.get(other_id, (False, ""))
+                    if n1[0] and n2[0] and n1[1].strip() and n2[1].strip() and n1[1].strip().lower() != n2[1].strip().lower():
+                        continue
+                    ok, score, pair_floor, sf_sim = _pair_allowed_detailed(
+                        left,
+                        right,
+                        sface_floor=sface_floor,
+                        floor_512=floor_512,
+                        enable_multi_prototypes=enable_multi,
+                        prefer_512d_backbone=prefer_512d,
+                    )
+                    if ok:
+                        continue
+                    if score >= (pair_floor - 0.05) and (sf_sim is None or sf_sim >= SFACE_SANITY_MIN):
+                        bkey = (min(aid, other_id), max(aid, other_id))
+                        if bkey not in inc_borderline_seen:
+                            inc_borderline_seen.add(bkey)
+                            ca = left.get("crop_asset_rel") if aid <= other_id else right.get("crop_asset_rel")
+                            cb = right.get("crop_asset_rel") if aid <= other_id else left.get("crop_asset_rel")
+                            inc_borderline.append({
+                                "actress_a": bkey[0],
+                                "actress_b": bkey[1],
+                                "score": round(float(score), 4),
+                                "crop_a": ca,
+                                "crop_b": cb,
+                                "is_512": bool(pair_floor < sface_floor),
+                                "reason": "incremental_borderline",
+                            })
     finally:
         if vision_calls > 0:
             unload_fn = getattr(getattr(vision_reviewer, "backend", None), "unload", None)
@@ -713,9 +784,27 @@ def incremental_group_saved_faces(
                     pass
 
     if inc_vetoes or inc_provenance or inc_committed or inc_borderline:
+        winner_map = {
+            int(absorbed): int(winner)
+            for winner, absorbed, _score in inc_merges
+            if int(absorbed) in inc_committed
+        }
+
+        def _surviving(aid: int) -> int:
+            cur = int(aid)
+            seen: set[int] = set()
+            while cur in winner_map and cur not in seen:
+                seen.add(cur)
+                cur = winner_map[cur]
+            return cur
+
         with db.tx() as conn:
             if inc_vetoes:
-                persist_vision_vetoes(conn, inc_vetoes)
+                # A vetoed card can still merge with a third card later in this pass.
+                persist_vision_vetoes(conn, [
+                    {**v, "actress_a": _surviving(v["actress_a"]), "actress_b": _surviving(v["actress_b"])}
+                    for v in inc_vetoes
+                ])
             if inc_provenance:
                 persist_merge_provenance(conn, inc_provenance)
             if inc_committed:
@@ -725,14 +814,22 @@ def incremental_group_saved_faces(
                     remap_calibration_after_merges(conn, inc_merges, inc_committed)
                 except Exception:
                     pass
+                remap_borderline_after_merges(conn, inc_merges, inc_committed)
             if inc_borderline:
-                veto_pairs = {(int(v["actress_a"]), int(v["actress_b"])) for v in inc_vetoes}
-                filtered_bl = [
-                    bp for bp in inc_borderline
-                    if (int(bp["actress_a"]), int(bp["actress_b"])) not in veto_pairs
-                    and int(bp["actress_a"]) not in inc_committed
-                    and int(bp["actress_b"]) not in inc_committed
-                ]
+                filtered_bl = []
+                for bp in inc_borderline:
+                    sa = _surviving(int(bp["actress_a"]))
+                    sb = _surviving(int(bp["actress_b"]))
+                    if sa == sb:
+                        continue
+                    item = dict(bp)
+                    if sa > sb:
+                        item["actress_a"], item["actress_b"] = sb, sa
+                        item["crop_a"], item["crop_b"] = bp.get("crop_b"), bp.get("crop_a")
+                    else:
+                        item["actress_a"], item["actress_b"] = sa, sb
+                    # Persistence keeps the strongest candidate and filters remapped vetoes.
+                    filtered_bl.append(item)
                 if filtered_bl:
                     persist_borderline_suggestions(conn, filtered_bl)
 
@@ -744,6 +841,7 @@ def incremental_group_saved_faces(
         except Exception:
             pass
     with db.read() as conn:
+        pending_reviews = count_borderline_suggestions(conn)
         after_primary = {int(r[0]): r[1] for r in conn.execute(
             "SELECT id, primary_actress_id FROM videos WHERE probe_status = 'ok' AND is_missing = 0"
         )}
@@ -771,6 +869,8 @@ def incremental_group_saved_faces(
         "filename_assisted_merges": 0,
         "folder_assisted_merges": 0,
         "adapter_retrained": adapter_retrained,
+        "adapter_active": bool(adapter and adapter.get("active")),
+        "pending_reviews": pending_reviews,
     }
 
 

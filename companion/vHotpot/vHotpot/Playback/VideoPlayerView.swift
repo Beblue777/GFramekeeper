@@ -39,6 +39,7 @@ struct VideoPlayerSheetView: View {
     @State private var savedResumeSec: Double = 0
     @State private var resumeApplied = false
     @State private var didSeekResume = false
+    @State private var playbackGeneration = 0
     @State private var progressTask: Task<Void, Never>?
 
     private var availableCodecChoices: [StreamCodecPreference] {
@@ -329,6 +330,8 @@ struct VideoPlayerSheetView: View {
         loading = true
         errorMessage = nil
         teardownPlayer()
+        playbackGeneration += 1
+        let generation = playbackGeneration
         didHandoffExternally = false
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -353,6 +356,10 @@ struct VideoPlayerSheetView: View {
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
             )
+            guard generation == playbackGeneration else {
+                revokeTokenAsync(resp.stream_token)
+                return
+            }
             self.streamInfo = resp
             self.activeStreamToken = resp.stream_token
 
@@ -381,7 +388,7 @@ struct VideoPlayerSheetView: View {
                 let newProxy = LocalPinnedHLSProxy(client: client)
                 do {
                     let localPort = try await newProxy.start(upstreamBaseHTTPS: upstreamBase)
-                    if Task.isCancelled {
+                    if Task.isCancelled || generation != playbackGeneration {
                         newProxy.stop()
                         return
                     }
@@ -406,7 +413,7 @@ struct VideoPlayerSheetView: View {
             }
             _ = proxy
 
-            guard !Task.isCancelled else { return }
+            guard generation == playbackGeneration, !Task.isCancelled else { return }
 
             let asset = AVURLAsset(url: playURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
             let item = AVPlayerItem(asset: asset)
@@ -418,11 +425,13 @@ struct VideoPlayerSheetView: View {
                 .receive(on: DispatchQueue.main)
                 .sink { st in
                     Task { @MainActor in
+                        guard generation == self.playbackGeneration else { return }
                         if st == .readyToPlay && resumeSec > 1.0 && !self.didSeekResume {
                             self.didSeekResume = true
                             let target = CMTime(seconds: resumeSec, preferredTimescale: 600)
                             avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .seconds(2)) { _ in
                                 Task { @MainActor in
+                                    guard generation == self.playbackGeneration else { return }
                                     self.resumeApplied = true
                                 }
                             }
@@ -448,6 +457,7 @@ struct VideoPlayerSheetView: View {
                 .sink { note in
                     let errMsg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
                     Task { @MainActor in
+                        guard generation == self.playbackGeneration else { return }
                         let msg = Self.playbackFailureMessage(
                             detail: errMsg,
                             directPlay: self.usingDirectPlay
@@ -462,6 +472,7 @@ struct VideoPlayerSheetView: View {
         } catch is CancellationError {
             return
         } catch {
+            guard generation == playbackGeneration else { return }
             if !Task.isCancelled {
                 errorMessage = Self.playbackFailureMessage(
                     detail: CompanionAPIError.friendlyMessage(for: error),
@@ -470,7 +481,9 @@ struct VideoPlayerSheetView: View {
                 appState.handleAPIError(error)
             }
         }
-        loading = false
+        if generation == playbackGeneration {
+            loading = false
+        }
     }
 
     private static func playbackFailureMessage(item: AVPlayerItem, directPlay: Bool) -> String {

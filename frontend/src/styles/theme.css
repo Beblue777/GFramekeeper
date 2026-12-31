@@ -2349,6 +2349,13 @@ button.password-eye-btn:hover:not(:disabled) {
   gap: 8px;
   flex-wrap: wrap;
 }
+.ai-tagging-guide {
+  display: grid;
+  gap: 6px;
+  line-height: 1.45;
+  margin-bottom: 14px;
+}
+.ai-analysis-controls select { max-width: 100%; }
 .ai-analysis-controls {
   display: flex;
   gap: 10px;

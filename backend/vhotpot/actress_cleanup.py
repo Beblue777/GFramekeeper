@@ -482,11 +482,12 @@ def _record_manual_separation_feedback(
     a, b = _canon_pair(int(actress_id), int(new_aid))
     if a == b:
         return
-    reason = (
-        f"manual_separation|vids={int(rep_vid)},{int(removed_vid)}"
-        if rep_vid is not None and int(rep_vid) != int(removed_vid)
-        else "manual_separation"
-    )
+    if rep_vid is not None and int(rep_vid) != int(removed_vid):
+        reason = f"manual_separation|vids={int(rep_vid)},{int(removed_vid)}"
+    else:
+        # The original card has no remaining video. Keep the removed clip so training
+        # can still pair that face with any leftover observations on the original card.
+        reason = f"manual_separation|vid={int(removed_vid)}"
     conn.execute(
         """
         INSERT INTO borderline_suggestions (actress_a, actress_b, score, reason, status, crop_a, crop_b, created_at, resolved_at)
@@ -589,9 +590,6 @@ def separate_videos_from_actress(
     for vid in deduped:
         belongs = conn.execute(
             "SELECT 1 FROM videos WHERE id = ? AND primary_actress_id = ? LIMIT 1",
-            (vid, int(actress_id)),
-        ).fetchone() or conn.execute(
-            "SELECT 1 FROM face_observations WHERE video_id = ? AND actress_id = ? AND source_kind != 'reference' LIMIT 1",
             (vid, int(actress_id)),
         ).fetchone()
         if belongs:

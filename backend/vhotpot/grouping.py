@@ -357,6 +357,8 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
         rb = conn.execute("SELECT id FROM actresses WHERE id = ?", (b,)).fetchone()
         if not ra or not rb:
             continue
+        if not _actress_is_reviewable(conn, a) or not _actress_is_reviewable(conn, b):
+            continue
         existing = conn.execute(
             "SELECT * FROM borderline_suggestions WHERE actress_a = ? AND actress_b = ?",
             (a, b),
@@ -549,6 +551,32 @@ def humanize_borderline_reason(reason: str) -> str:
 
 
 REVIEW_PAGE_SIZE = 80
+
+
+def _actress_is_reviewable(conn: Any, actress_id: int) -> bool:
+    """Named cards, cards with a playable video, and cards with eligible faces can be reviewed."""
+    row = conn.execute(
+        """
+        SELECT 1 FROM actresses a
+        WHERE a.id = ?
+          AND (
+              COALESCE(a.is_named, 0) = 1
+              OR EXISTS (
+                  SELECT 1 FROM videos v
+                  WHERE v.primary_actress_id = a.id AND v.probe_status = 'ok' AND v.is_missing = 0
+              )
+              OR EXISTS (
+                  SELECT 1 FROM face_observations fo
+                  WHERE fo.actress_id = a.id AND fo.eligible_cross_video = 1
+              )
+          )
+        LIMIT 1
+        """,
+        (int(actress_id),),
+    ).fetchone()
+    return row is not None
+
+
 _REVIEWABLE_PAIRS = """
         FROM borderline_suggestions s
         JOIN actresses aa ON aa.id = s.actress_a
@@ -4540,6 +4568,34 @@ def _apply_body_cue_within_video_links(
 FACE_DETECTOR_SCAN_REV = "det1103"
 
 
+def _pins_before_rescan(conn: Any, video_id: int) -> list[Any]:
+    # Deleting an observation cascades to its pin. Snapshot the few pinned
+    # detections so exact replacements can inherit the original user decision.
+    return conn.execute("""
+        SELECT p.id, p.actress_id, p.pose_hint, p.created_at, f.source_kind,
+               f.source_ref, f.embedding
+        FROM face_observations f JOIN actress_anchor_faces p
+          ON p.observation_id = f.id AND p.actress_id = f.actress_id
+        WHERE f.video_id = ? AND f.source_kind != 'reference'
+    """, (video_id,)).fetchall()
+
+
+def _restore_rescanned_pins(conn: Any, video_id: int, pins: list[Any]) -> None:
+    for pin in pins:
+        # A different face at the same timestamp must never inherit a pin.
+        conn.execute("""
+            INSERT OR IGNORE INTO actress_anchor_faces
+                (id, actress_id, observation_id, crop_asset_rel, pose_hint, created_at)
+            SELECT ?, f.actress_id, f.id, f.crop_asset_rel, ?, ?
+            FROM face_observations f
+            WHERE f.video_id = ? AND f.actress_id = ? AND f.source_kind = ?
+              AND f.source_ref IS ? AND f.embedding = ? AND f.eligible_cross_video = 1
+              AND f.crop_asset_rel IS NOT NULL AND f.crop_asset_rel != ''
+            ORDER BY f.id LIMIT 1
+        """, (pin["id"], pin["pose_hint"], pin["created_at"], video_id, pin["actress_id"],
+              pin["source_kind"], pin["source_ref"], pin["embedding"]))
+
+
 def scan_video_faces(
     *,
     db: ProfileDatabase,
@@ -5301,6 +5357,7 @@ def scan_video_faces(
         created_groups = 0
         safe_prune_crops: list[str] = []
         with db.tx() as conn:
+            old_pins = _pins_before_rescan(conn, video_id) if sheet_error is None else []
             prev_sheet_aids: set[int] = set()
             if sheet_error is None:
                 for r in conn.execute(
@@ -5368,6 +5425,7 @@ def scan_video_faces(
                         )
                     except Exception:
                         pass
+            _restore_rescanned_pins(conn, video_id, old_pins)
             for lg_a, lg_b in sheet_sf_pairs:
                 a_id = lg_to_aid.get(lg_a)
                 b_id = lg_to_aid.get(lg_b)
@@ -5681,6 +5739,7 @@ def scan_video_faces(
                 f"SELECT crop_asset_rel FROM face_observations WHERE {replaced} AND crop_asset_rel IS NOT NULL", args
             )
         ]
+        old_pins = _pins_before_rescan(conn, video_id)
         conn.execute(f"DELETE FROM face_observations WHERE {replaced}", args)
         _prune_replaced_frame_pairs(conn, video_id)
 
@@ -5776,6 +5835,7 @@ def scan_video_faces(
                 except Exception:
                     pass
 
+        _restore_rescanned_pins(conn, video_id, old_pins)
         # Record same-frame exclusions between persisted groups
         for lg_a, lg_b in local_same_frame:
             a_id = local_to_actress.get(lg_a)
@@ -7696,6 +7756,7 @@ def auto_group_saved_faces(
     vision_reviewer: Optional[Any] = None,
     progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    save_index: bool = True,
 ) -> dict[str, Any]:
     """0.30.1 full visual ensemble + per-backbone AS-Norm + constrained graph clustering. Works 100% offline!"""
     ai_cfg = config_store.config.ai
@@ -8261,6 +8322,7 @@ def auto_group_saved_faces(
     with db.tx() as conn:
         videos_displayed = _recompute_primary_actresses(conn, filter_male_costars=filter_male_costars)
         pruned_count += _prune_noise_and_orphan_actresses(conn)
+        pending_reviews = count_borderline_suggestions(conn)
         after_primary = {
             int(r["id"]): r["primary_actress_id"]
             for r in conn.execute("SELECT id, primary_actress_id FROM videos").fetchall()
@@ -8305,12 +8367,15 @@ def auto_group_saved_faces(
         "prefer_512d_backbone": prefer_512d,
         "grouping_mode": "full",
         "adapter_retrained": _adapter_retrained,
+        "adapter_active": bool(_adapter.get("active")),
+        "pending_reviews": pending_reviews,
     }
-    try:
-        from .incremental_grouping import sync_index_after_identity_change
-        sync_index_after_identity_change(db, config_store, profile, preview_key=preview_key)
-    except Exception:
-        pass
+    if save_index:
+        try:
+            from .incremental_grouping import sync_index_after_identity_change
+            sync_index_after_identity_change(db, config_store, profile, preview_key=preview_key)
+        except Exception:
+            pass
     if bool(getattr(ai_cfg, "enable_multi_prototypes", True)):
         try:
             _rebuild_all_prototypes(db, config_store)
@@ -8448,7 +8513,6 @@ def run_face_scan_job(
         }
 
     skip_grouping = videos_scanned == 0
-    resume_full_grouping = False
     if skip_grouping:
         # Finish grouping left behind by a cancelled or failed face job.
         with db.read() as conn:
@@ -8462,7 +8526,6 @@ def run_face_scan_job(
             ).fetchone()
         if last_face_job is not None and str(last_face_job["status"]) != "completed":
             skip_grouping = False
-            resume_full_grouping = True
     if skip_grouping:
         return {
             "scope": scope,
@@ -8529,6 +8592,10 @@ def run_face_scan_job(
         "aux_backfilled": group_summary.get("aux_backfilled", 0),
         "vision_warning": group_summary.get("vision_warning"),
         "grouping_skipped": False,
+        "grouping_mode": group_summary.get("grouping_mode", "full"),
+        "adapter_retrained": group_summary.get("adapter_retrained", False),
+        "adapter_active": group_summary.get("adapter_active", False),
+        "pending_reviews": group_summary.get("pending_reviews"),
         "sheet_errors": sheet_errors,
         "video_errors": video_errors,
     }

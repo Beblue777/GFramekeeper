@@ -114,7 +114,8 @@ final class CompanionImageCache: @unchecked Sendable {
         return memoryCache.object(forKey: k as NSString)
     }
 
-    private func storeMemoryImage(_ img: UIImage, key: String, profile: CompanionProfile) {
+    private func storeMemoryImage(_ img: UIImage, key: String, profile: CompanionProfile, generation: Int) {
+        guard generation == currentGeneration() else { return }
         let cost = Int(img.size.width * img.size.height * max(1, img.scale) * max(1, img.scale) * 4)
         memoryCache.setObject(img, forKey: key as NSString, cost: max(1, cost))
         memoryKeysLock.lock()
@@ -251,6 +252,7 @@ final class CompanionImageCache: @unchecked Sendable {
     ) async -> UIImage? {
         let serverKey = client.serverCacheKey
         let mk = memKey(serverKey: serverKey, profile: profile, path: path, maxPixelSize: maxPixelSize, cacheVersion: cacheVersion)
+        let generation = currentGeneration()
         if let mem = memoryCache.object(forKey: mk as NSString) {
             return mem
         }
@@ -269,7 +271,7 @@ final class CompanionImageCache: @unchecked Sendable {
                 }
             }
             if let img = decoded {
-                storeMemoryImage(img, key: mk, profile: profile)
+                storeMemoryImage(img, key: mk, profile: profile, generation: generation)
                 return img
             }
         }
@@ -303,7 +305,7 @@ final class CompanionImageCache: @unchecked Sendable {
                 }
             }
             if let img = decoded {
-                storeMemoryImage(img, key: mk, profile: profile)
+                storeMemoryImage(img, key: mk, profile: profile, generation: generation)
                 return img
             }
         } catch {
@@ -314,7 +316,7 @@ final class CompanionImageCache: @unchecked Sendable {
                     }
                 }
                 if let img = decoded {
-                    storeMemoryImage(img, key: mk, profile: profile)
+                    storeMemoryImage(img, key: mk, profile: profile, generation: generation)
                     return img
                 }
             }
@@ -625,6 +627,14 @@ final class CompanionSyncStore: ObservableObject {
         var snapshotStartRev = 0
         var didMutate = false
         var incompleteReset = false
+        var rollbackVideos: [Int: VideoDTO]?
+        var rollbackActresses: [Int: ActressDTO]?
+        var rollbackSources: [SourceFolderDTO]?
+        var rollbackFacets: VideoFacetsDTO?
+        var rollbackEpoch = ""
+        var rollbackRev = 0
+        var rollbackSyncedAt: Date?
+        var rollbackHydrated = false
 
         do {
             repeat {
@@ -663,6 +673,16 @@ final class CompanionSyncStore: ObservableObject {
                     }
 
                     if chunk.reset_required {
+                        if rollbackVideos == nil {
+                            rollbackVideos = videosById
+                            rollbackActresses = actressesById
+                            rollbackSources = sourcesList
+                            rollbackFacets = cachedFacets
+                            rollbackEpoch = syncEpoch
+                            rollbackRev = lastRev
+                            rollbackSyncedAt = lastSyncedAt
+                            rollbackHydrated = isHydrated
+                        }
                         videosById.removeAll()
                         actressesById.removeAll()
                         sinceRev = 0
@@ -758,13 +778,36 @@ final class CompanionSyncStore: ObservableObject {
                 snapshotStartRev = 0
             } while pendingResync && !Task.isCancelled
 
+            if incompleteReset {
+                restoreResetRollback(
+                    videos: rollbackVideos,
+                    actresses: rollbackActresses,
+                    sources: rollbackSources,
+                    facets: rollbackFacets,
+                    epoch: rollbackEpoch,
+                    rev: rollbackRev,
+                    syncedAt: rollbackSyncedAt,
+                    hydrated: rollbackHydrated
+                )
+                lastSyncError = "Catalogue reset was interrupted."
+                return nil
+            }
             if didMutate {
                 persistToDisk(serverKey: serverKey, profile: profile)
             }
             return nil
         } catch let apiErr as CompanionAPIError {
             if incompleteReset {
-                self.isHydrated = false
+                restoreResetRollback(
+                    videos: rollbackVideos,
+                    actresses: rollbackActresses,
+                    sources: rollbackSources,
+                    facets: rollbackFacets,
+                    epoch: rollbackEpoch,
+                    rev: rollbackRev,
+                    syncedAt: rollbackSyncedAt,
+                    hydrated: rollbackHydrated
+                )
             }
             lastSyncError = apiErr.localizedDescription
             switch apiErr {
@@ -775,11 +818,47 @@ final class CompanionSyncStore: ObservableObject {
             }
         } catch {
             if incompleteReset {
-                self.isHydrated = false
+                restoreResetRollback(
+                    videos: rollbackVideos,
+                    actresses: rollbackActresses,
+                    sources: rollbackSources,
+                    facets: rollbackFacets,
+                    epoch: rollbackEpoch,
+                    rev: rollbackRev,
+                    syncedAt: rollbackSyncedAt,
+                    hydrated: rollbackHydrated
+                )
             }
             lastSyncError = error.localizedDescription
             return nil
         }
+    }
+
+    private func restoreResetRollback(
+        videos: [Int: VideoDTO]?,
+        actresses: [Int: ActressDTO]?,
+        sources: [SourceFolderDTO]?,
+        facets: VideoFacetsDTO?,
+        epoch: String,
+        rev: Int,
+        syncedAt: Date?,
+        hydrated: Bool
+    ) {
+        guard let videos, let actresses else {
+            isHydrated = false
+            return
+        }
+        videosById = videos
+        actressesById = actresses
+        sourcesList = sources ?? []
+        cachedFacets = facets
+        syncEpoch = epoch
+        lastRev = rev
+        lastSyncedAt = syncedAt
+        syncedVideoCount = videosById.count
+        syncedActressCount = actressesById.count
+        isHydrated = hydrated || !videosById.isEmpty
+        dataVersion &+= 1
     }
 
     func clearCacheOnDisk(serverKey: String, profile: CompanionProfile) {

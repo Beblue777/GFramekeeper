@@ -169,9 +169,10 @@ class JobManager:
                     if (
                         active_rec.profile == profile
                         and active_rec.status in ("queued", "running")
-                        and self._job_groups.get(active_id) == exclusive_group
+                        and (self._job_groups.get(active_id) == exclusive_group
+                             or {active_rec.job_type, job_type} == {"scan_full", "catalogue_analysis"})
                     ):
-                        label = exclusive_group.replace("_", " ")
+                        label = (self._job_groups.get(active_id) or active_rec.job_type).replace("_", " ")
                         raise RuntimeError(
                             f"Another {label} job is already running for this profile ({active_id})."
                         )
@@ -210,7 +211,7 @@ class JobManager:
                     rec.summary = result if isinstance(result, dict) else {"result": result}
                     rec.progress = 1.0
                     rec.finished_at = time.time()
-                    if cancel_ev.is_set():
+                    if cancel_ev.is_set() or rec.summary.get("cancelled") is True:
                         rec.status = "cancelled"
                         rec.stage = "Cancelled"
                     else:

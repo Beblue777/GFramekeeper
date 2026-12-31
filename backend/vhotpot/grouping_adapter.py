@@ -72,7 +72,7 @@ def _actress_embs_by_space(
                    occlusion_score, detector_kind
             FROM face_observations
             WHERE actress_id = ? AND eligible_cross_video = 1
-            ORDER BY det_score DESC LIMIT 32
+            ORDER BY det_score DESC
             """,
             (actress_id,),
         ).fetchall()
@@ -81,11 +81,11 @@ def _actress_embs_by_space(
             """
             SELECT video_id, embedding, emb_w600k, emb_adaface FROM face_observations
             WHERE actress_id = ? AND eligible_cross_video = 1
-            ORDER BY det_score DESC LIMIT 32
+            ORDER BY det_score DESC
             """,
             (actress_id,),
         ).fetchall()
-    usable = [r for r in rows if r["video_id"] not in held_out]
+    usable = [r for r in rows if r["video_id"] not in held_out][:32]
     if source_videos is not None:
         source_videos.update(int(r["video_id"]) for r in usable if r["video_id"])
     return _centroids(usable)
@@ -147,6 +147,14 @@ def _review_video_ids(reason: str) -> tuple[int, int]:
     if va == vb or not (0 < va < 2**63 and 0 < vb < 2**63):
         raise ValueError("Invalid review video IDs")
     return va, vb
+
+
+def _separation_video_id(reason: str) -> int:
+    raw = reason.split("|vid=", 1)[1].split("|", 1)[0].split(" ", 1)[0]
+    vid = int(raw)
+    if not (0 < vid < 2**63):
+        raise ValueError("Invalid separation video ID")
+    return vid
 
 
 def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> list[dict[str, Any]]:
@@ -215,6 +223,7 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
             embs_a: dict[str, np.ndarray] = {}
             embs_b: dict[str, np.ndarray] = {}
             vpair: Optional[tuple[int, int]] = None
+            sep_videos: Optional[tuple[int, ...]] = None
             reason_s = str(r["reason"] or "")
             if "|vids=" in reason_s:
                 try:
@@ -238,6 +247,30 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
                     embs_b = _get_video(vb_i)
                 except (ValueError, IndexError):
                     continue
+            if vpair is None and "|vid=" in reason_s:
+                try:
+                    removed_vid = _separation_video_id(reason_s)
+                    if removed_vid in held_out:
+                        seen_actress_pairs.add(pkey)
+                        continue
+                    owner = _owner(removed_vid)
+                    if not owner:
+                        continue
+                    # The removed clip now belongs to the singleton. Train against
+                    # leftover faces on the original card, not the clip's new owner.
+                    kept_aid = ab if owner == aa else aa if owner == ab else None
+                    if kept_aid is None:
+                        continue
+                    embs_removed = _get_video(removed_vid)
+                    embs_kept = _get_actress(kept_aid)
+                    if owner == aa:
+                        embs_a, embs_b = embs_removed, embs_kept
+                    else:
+                        embs_a, embs_b = embs_kept, embs_removed
+                    sep_videos = (removed_vid,)
+                    vpair = (removed_vid, removed_vid)
+                except (ValueError, IndexError):
+                    continue
             if vpair is None:
                 embs_a, embs_b = _get_actress(aa), _get_actress(ab)
             if not embs_a or not embs_b:
@@ -256,7 +289,7 @@ def collect_training_pairs(conn: Any, *, holdout_calibration: bool = True) -> li
             )
             for item in pairs[pre_len:]:
                 item["entity_key"] = f"a:{pkey[0]}:{pkey[1]}"
-                item["video_ids"] = vpair or tuple(actress_videos[aa] | actress_videos[ab])
+                item["video_ids"] = sep_videos or vpair or tuple(actress_videos[aa] | actress_videos[ab])
 
     if _table_exists(conn, "actress_exclusions"):
         for r in conn.execute(
@@ -717,9 +750,15 @@ def _feedback_snapshot(conn: Any) -> dict[str, list[Any]]:
             count += 1
             latest = max(latest, float(row[0] or 0))
             digest.update(repr(tuple(row)).encode())
-            if table == "borderline_suggestions" and "|vids=" in str(row[4]):
+            reason_s = str(row[4]) if table == "borderline_suggestions" else ""
+            if "|vids=" in reason_s:
                 try:
-                    videos.update(_review_video_ids(row[4]))
+                    videos.update(_review_video_ids(reason_s))
+                except ValueError:
+                    pass
+            elif "|vid=" in reason_s:
+                try:
+                    videos.add(_separation_video_id(reason_s))
                 except ValueError:
                     pass
         ids = sorted(videos)
@@ -727,7 +766,10 @@ def _feedback_snapshot(conn: Any) -> dict[str, list[Any]]:
             batch = ids[i:i + 500]
             ph = ",".join("?" for _ in batch)
             for row in conn.execute(
-                f"SELECT id, primary_actress_id, face_scanned_sig FROM videos WHERE id IN ({ph}) ORDER BY id", batch
+                # A forced rescan can replace observations without changing the file signature.
+                f"""SELECT v.id, v.primary_actress_id, v.face_scanned_sig,
+                           (SELECT MAX(f.id) FROM face_observations f WHERE f.video_id = v.id)
+                    FROM videos v WHERE v.id IN ({ph}) ORDER BY v.id""", batch
             ):
                 digest.update(repr(tuple(row)).encode())
         result[table] = [count, latest, digest.hexdigest()]

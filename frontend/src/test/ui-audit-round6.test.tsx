@@ -134,4 +134,43 @@ describe('Round-6 UI audit fixes', () => {
     const getCallsAfter = apiRequestMock.mock.calls.filter((c) => !c[1]?.method).length;
     expect(getCallsAfter).toBe(getCallsBefore);
   });
+
+  it('still refreshes the catalogue if the quick drawer closes before PATCH returns', async () => {
+    const baseVideo = {
+      id: 42,
+      title: 'Sample Video',
+      filename: 'sample.mp4',
+      watched: false,
+      rating: null,
+      duration: 180,
+      res_bucket: '1080p',
+      has_sheet: false,
+      has_still: false,
+      tags: [],
+    };
+    let finishPatch: (value: unknown) => void = () => {};
+    apiRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (opts?.method === 'PATCH') {
+        return await new Promise((resolve) => { finishPatch = resolve; });
+      }
+      return { video: baseVideo };
+    });
+
+    const onMutated = vi.fn();
+    const view = render(
+      <VideoQuickDrawer
+        videoId={42}
+        profile="default"
+        onClose={vi.fn()}
+        onExpand={vi.fn()}
+        onPlay={vi.fn()}
+        onMutated={onMutated}
+      />,
+    );
+    await screen.findByText('Sample Video');
+    fireEvent.click(screen.getByRole('button', { name: /Mark watched/i }));
+    view.unmount();
+    finishPatch({ video: { ...baseVideo, watched: true } });
+    await waitFor(() => expect(onMutated).toHaveBeenCalledTimes(1));
+  });
 });

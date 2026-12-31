@@ -169,6 +169,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [scopeSourceId, setScopeSourceId] = useState<string>('');
   const [includePrev, setIncludePrev] = useState(false);
   const [preview, setPreview] = useState<any | null>(null);
+  const analysisRequest = useRef(0);
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  useEffect(() => {
+    setPreview(null);
+    setAnalysisBusy(false);
+    return () => { analysisRequest.current++; };
+  }, [profile, epoch, scope, scopeSourceId, includePrev, selectedTagger, reviewMode]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -245,6 +252,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     setCalNotice('');
     setCalBusy(false);
     setAdapterStatus(null);
+    setScope('all');
+    setScopeSourceId('');
+    setIncludePrev(false);
     setPreview(null);
     setNotice('');
     setError('');
@@ -338,46 +348,29 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     }
   };
 
-  const handlePreviewAnalysis = async () => {
-    setError('');
-    if (scope === 'source' && !scopeSourceId) {
-      setError('Select a source folder before previewing analysis.');
-      return;
-    }
-    try {
-      const res = await apiRequest<any>('/api/ai/analysis/preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          scope,
-          source_id: scope === 'source' && scopeSourceId ? Number(scopeSourceId) : null,
-          include_previously_analyzed: includePrev,
-        }),
-      });
-      setPreview(res);
-    } catch (err: any) {
-      setError(err?.message || 'Preview failed');
-    }
-  };
-
-  const handleRunAnalysis = async () => {
+  const handleAnalysis = async (action: 'preview' | 'run') => {
+    if (!initialized || analysisBusy || (scope === 'source' && !scopeSourceId)) return;
+    const request = ++analysisRequest.current;
+    setAnalysisBusy(true);
     setError('');
     setNotice('');
-    if (scope === 'source' && !scopeSourceId) {
-      setError('Select a source folder before running analysis.');
-      return;
-    }
+    setPreview(null);
     try {
-      await apiRequest('/api/ai/analysis/run', {
+      const res = await apiRequest<any>(`/api/ai/analysis/${action}`, {
         method: 'POST',
         body: JSON.stringify({
           scope,
-          source_id: scope === 'source' && scopeSourceId ? Number(scopeSourceId) : null,
+          source_id: scope === 'source' ? Number(scopeSourceId) : null,
           include_previously_analyzed: includePrev,
         }),
       });
-      setNotice('Catalogue analysis started with the active local model.');
+      if (request !== analysisRequest.current) return;
+      if (action === 'preview') setPreview(res);
+      else setNotice('Video tagging started. Follow its progress in Job Status.');
     } catch (err: any) {
-      setError(err?.message || 'Analysis could not start');
+      if (request === analysisRequest.current) setError(err?.message || 'Could not start video tagging.');
+    } finally {
+      if (request === analysisRequest.current) setAnalysisBusy(false);
     }
   };
 
@@ -659,7 +652,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           <div className="panel ai-how-it-works-body" data-testid="ai-feature-pipeline-overview">
             <h3>How each feature uses these settings</h3>
             <div className="ai-how-it-works-copy">
-              <div><strong>Folder Scan and Analyze</strong> does not detect faces. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full Scan and Analyze revisits every video, then re-analyzes tags with the active tagger. Analyze can also run alone on this tab.</div>
+              <div><strong>Folder Scan and Analyze</strong> does not detect faces. Incremental scan adds new or changed videos, refreshes sidecars and filename tags, and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full Scan and Analyze revisits every video, then re-analyzes tags with the active tagger. Use Tag existing videos under Auto-Tagging to refresh tags alone.</div>
               <div><strong>Face Scanning</strong> detects faces and stores embeddings with SCRFD or YuNet plus SFace and ArcFace. It does not call Vision Review. When at least one video is scanned, Face Scan finishes with Auto Grouping. If no video needed a new scan, grouping is left to Auto-Group.</div>
               <div><strong>Actress Auto Grouping</strong> clusters saved faces with AS-Norm and graph constraints. When Vision Review is on and the pack is ready, it checks at most 40 close pairs and only adds a merge on a confident match. Unclear lookalikes go to Review close matches. Re-run Auto Grouping after names, pins, reference faces, or review decisions. Use Help Auto Grouping on Actresses to label lookalike pairs.</div>
               <div><strong>Auto Tagging</strong> uses the active tagger on the Auto-Tagging tab. CLIP ViT-B/32 is the default for general scenes. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT when StashTag is not installed. The 3-step vision pack is optional review tagging, not the bulk default.</div>
@@ -816,41 +809,47 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           </div>
 
           <div className="panel">
-            <h3 className="ai-panel-title">Catalogue Analysis</h3>
+            <h3 className="ai-panel-title">Tag existing videos</h3>
             <p className="ai-panel-lead">
-              Run the active tagger on videos already in this profile. Preview first to see how many files will be analyzed.
+              Catalogue Analysis uses the selected local model to add searchable tags to videos already in your library.
+              Use it after importing files or switching taggers. It skips folder discovery, preview generation and duplicate checks.
             </p>
+            <div className="glass-well ai-preview-box ai-tagging-guide" data-testid="tagging-guide">
+              <div><strong>New or changed files?</strong> Run Folder Scan in Folders first. It reads filenames and metadata.</div>
+              <div><strong>Already ran Full Scan and Analyze?</strong> It also runs this tagging step when the model is ready.</div>
+              <div><strong>Looking for people?</strong> Use Face Scan in Actresses. Video tags are optional for grouping.</div>
+            </div>
             <div className="ai-analysis-controls">
-              <select value={scope} onChange={(e) => { setScope(e.target.value as 'all' | 'source'); setPreview(null); }}>
+              <select aria-label="Videos to tag" value={scope} onChange={(e) => { setScope(e.target.value as 'all' | 'source'); setPreview(null); }}>
                 <option value="all">Entire active profile catalogue</option>
                 <option value="source">Specific source folder</option>
               </select>
               {scope === 'source' && (
-                <select value={scopeSourceId} onChange={(e) => { setScopeSourceId(e.target.value); setPreview(null); }}>
+                <select aria-label="Folder to tag" value={scopeSourceId} onChange={(e) => { setScopeSourceId(e.target.value); setPreview(null); }}>
                   <option value="">Choose folder…</option>
                   {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
               )}
               <button
-                onClick={handlePreviewAnalysis}
-                disabled={scope === 'source' && !scopeSourceId}
+                onClick={() => void handleAnalysis('preview')}
+                disabled={!initialized || analysisBusy || (scope === 'source' && !scopeSourceId)}
                 data-testid="preview-analysis-btn"
               >
-                Preview analysis
+                Preview video count
               </button>
               <button
                 className="btn-primary"
-                onClick={handleRunAnalysis}
-                disabled={!readiness?.ready || (scope === 'source' && !scopeSourceId)}
+                onClick={() => void handleAnalysis('run')}
+                disabled={!initialized || analysisBusy || !readiness?.ready || preview?.video_count === 0 || (scope === 'source' && !scopeSourceId)}
                 data-testid="run-analysis-btn"
               >
-                <Sparkles size={14} /> Analyze existing catalogue
+                <Sparkles size={14} /> Tag videos
               </button>
             </div>
             <ToggleRow
               checked={includePrev}
-              title="Include previously analyzed files"
-              subtitle="Re-runs the active tagger on videos that already have visual tags"
+              title="Retag videos already processed by this model"
+              subtitle="By default, videos last tagged by this model are skipped. Retagging or switching models replaces old visual tags and keeps rejected tags excluded."
               onChange={(next) => { setIncludePrev(next); setPreview(null); }}
             />
             {scope === 'source' && !scopeSourceId && (
@@ -861,15 +860,16 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
             {preview && (
               <div className="glass-well ai-preview-box" data-testid="analysis-preview-box">
-                <div><strong>Scope:</strong> {preview.scope} · <strong>Videos to analyze:</strong> {preview.video_count}</div>
-                <div><strong>Active model / mode:</strong> {preview.model_name} ({preview.review_mode})</div>
-                <div><strong>Previously analyzed by this model:</strong> {preview.previously_analyzed_count} (included: {preview.include_previously_analyzed ? 'Yes' : 'No'})</div>
+                {preview.video_count === 0 && <div role="status">No videos to tag in this scope. Choose another folder, enable retagging, or preview again after a scan.</div>}
+                <div><strong>{preview.video_count} videos to tag</strong> · {scope === 'source'
+                  ? sources.find((s) => String(s.id) === scopeSourceId)?.name : 'Entire profile'}</div>
+                <div>{preview.previously_analyzed_count} last tagged by this model · {preview.include_previously_analyzed ? 'Included' : 'Skipped'}</div>
                 <div>
-                  <strong>Readiness:</strong>{' '}
+                  <strong>{preview.model_name}</strong>{' '}
                   {preview.ready ? (
-                    <span className="badge badge-green">Ready — will invoke {preview.model_name}</span>
+                    <span className="badge badge-green">Ready</span>
                   ) : (
-                    <span className="badge badge-danger">Blocked — {preview.reasons?.join('; ')} (no silent fallback)</span>
+                    <span className="badge badge-danger">Blocked — {preview.reasons?.join(' · ')}</span>
                   )}
                 </div>
               </div>
@@ -957,7 +957,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 checked={enableAdapter}
                 testId="ai-adapter-toggle"
                 title="Learn from corrections"
-                subtitle="Auto Grouping checks your reviews, separations and pinned faces locally. Each model needs at least six usable Same and six Different examples."
+                subtitle="Auto Grouping learns locally from review decisions, separations and pinned faces. Skips do not train it. Each model needs at least six usable Same and six Different pairs, including independent validation examples."
                 onChange={(next) => {
                   setEnableAdapter(next);
                   saveSettings({ enable_grouping_adapter: next });
@@ -1032,7 +1032,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 checked={enableIncremental}
                 testId="ai-incremental-toggle"
                 title="Incremental Auto-group"
-                subtitle="Optional faster match for new videos. Off by default so Face Scan uses the full Auto-group gates."
+                subtitle="Speeds up manual matching of new faces. Face Scan and regrouping after corrections always use full grouping."
                 onChange={(next) => {
                   setEnableIncremental(next);
                   saveSettings({ enable_incremental_grouping: next });

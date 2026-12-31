@@ -598,19 +598,22 @@ struct CompanionActressDetailView: View {
                                     .padding(10)
                                     .liquidGlassCard(cornerRadius: 14, isSelected: isSelected)
                                     .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    .overlay {
                                         if isSelectingVideos {
-                                            if isSelected { selectedVideoIds.remove(v.id) }
-                                            else { selectedVideoIds.insert(v.id) }
-                                        }
-                                    }
-                                    .background {
-                                        if !isSelectingVideos {
+                                            Color.clear
+                                                .contentShape(Rectangle())
+                                                .onTapGesture {
+                                                    if isSelected { selectedVideoIds.remove(v.id) }
+                                                    else { selectedVideoIds.insert(v.id) }
+                                                }
+                                        } else {
                                             NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: {
                                                 onMutated()
                                                 Task { await loadDetail() }
-                                            })) { EmptyView() }
-                                            .opacity(0)
+                                            })) {
+                                                Color.clear
+                                            }
+                                            .opacity(0.02)
                                         }
                                     }
                                     .contextMenu {
@@ -687,10 +690,14 @@ struct CompanionActressDetailView: View {
                                         }
                                     }
                                     .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    .overlay {
                                         if isSelectingVideos {
-                                            if isSelected { selectedVideoIds.remove(v.id) }
-                                            else { selectedVideoIds.insert(v.id) }
+                                            Color.clear
+                                                .contentShape(Rectangle())
+                                                .onTapGesture {
+                                                    if isSelected { selectedVideoIds.remove(v.id) }
+                                                    else { selectedVideoIds.insert(v.id) }
+                                                }
                                         }
                                     }
                                     .contextMenu {

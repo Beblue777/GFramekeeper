@@ -167,7 +167,7 @@ describe('UI Audit Round 5 optimizations & fixes', () => {
       expect(screen.getByText('Video 56')).toBeInTheDocument();
       expect(screen.queryByText('Sample 55')).not.toBeInTheDocument();
     });
-    expect(onMutated).not.toHaveBeenCalled();
+    expect(onMutated).toHaveBeenCalledTimes(1);
   });
 
   it('App does not hijack Enter/Space on focused buttons and closes VideoPlayerModal on Super User lock', async () => {

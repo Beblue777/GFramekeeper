@@ -173,6 +173,9 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [detailError, setDetailError] = useState('');
   const detailSeqRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const selectedActressIdRef = useRef(selectedActressId);
+  selectedActressIdRef.current = selectedActressId;
+  const batchSeparateBusyRef = useRef(false);
 
   // Drill-down detail state
   const [detail, setDetail] = useState<{
@@ -717,11 +720,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     setDetailLoading(true);
     try {
       const res = await apiRequest<any>(`/api/actresses/${id}`, { signal: ac.signal });
-      if (seq !== detailSeqRef.current) return;
+      if (seq !== detailSeqRef.current || selectedActressIdRef.current !== id) return;
       setDetail(res);
       restoreScrollIfPending();
     } catch (err: any) {
-      if (err?.name === 'AbortError' || seq !== detailSeqRef.current) return;
+      if (err?.name === 'AbortError' || seq !== detailSeqRef.current || selectedActressIdRef.current !== id) return;
       setDetailError(err?.message || 'Could not load actress details.');
       restoreScrollIfPending();
     } finally {
@@ -748,6 +751,15 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     setDetail((prev) => (prev && prev.actress?.id === selectedActressId ? prev : null));
     setDetailError('');
   }, [selectedActressId, profile, epoch]);
+
+  useEffect(() => {
+    if (!detail?.videos) return;
+    const present = new Set(detail.videos.map((video: { id: number }) => video.id));
+    setSelectedVideoIds((prev) => {
+      const next = prev.filter((id) => present.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [detail]);
 
   // Notice: refreshToken (from SSE/job progress) reloads CURRENT page without ever resetting `page` to 1!
   useEffect(() => {
@@ -858,8 +870,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     setJobBusy(true);
     setNotice(null);
     try {
-      await apiRequest(endpoint, { method: 'POST', body: JSON.stringify(body) });
-      setNotice({ kind: 'info', text: 'Face job started — monitor progress in Job Status.' });
+      const result = await apiRequest<{ paused?: boolean }>(endpoint, { method: 'POST', body: JSON.stringify(body) });
+      setNotice({ kind: 'info', text: result?.paused
+        ? 'Face Scan queued. Resume the paused queue in Job Status to start scanning.'
+        : 'Face job started — monitor progress in Job Status.' });
     } catch (err: any) {
       setNotice({ kind: 'error', text: err?.message || 'Could not start face job' });
     } finally {
@@ -1071,7 +1085,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     return (
       <div className="content-scroll" ref={setScrollNode}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn">
+          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null}>
             <ArrowLeft size={14} /> Back to Actresses
           </button>
         </div>
@@ -1103,7 +1117,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     return (
       <div className="content-scroll" ref={setScrollNode}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
-          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn">
+          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null}>
             <ArrowLeft size={14} /> Back to Actresses
           </button>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1546,7 +1560,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             {outlierCount > 0 && (
               <button
                 className={outliersOnly ? 'btn-primary' : ''}
-                onClick={() => setOutliersOnly((prev) => !prev)}
+                onClick={() => setOutliersOnly((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    const outlierIds = new Set(detail.videos.filter((v) => v.is_outlier).map((v) => v.id));
+                    setSelectedVideoIds((ids) => ids.filter((id) => outlierIds.has(id)));
+                  }
+                  return next;
+                })}
                 data-testid="toggle-outliers-only"
               >
                 <AlertTriangle size={13} /> Outliers only ({outlierCount})
@@ -1585,7 +1606,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 className="btn-primary"
                 data-testid="run-auto-group-after-remove"
                 disabled={jobBusy}
-                onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+                onClick={() => void triggerFaceJob('/api/faces/auto-group')}
               >
                 <Sparkles size={13} /> Run Auto Grouping
               </button>
@@ -1745,6 +1766,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                         invalidateProfileCache(profile);
                         setSelectedVideoIds((prev) => prev.filter((id) => id !== v.id));
                         await loadDetail(a.id);
+                        if (selectedActressIdRef.current !== a.id) return;
                         setLearningNotice({
                           count: 1,
                           message: 'Removed 1 video from this actress. The separation is saved. Run Auto Grouping to check for a better match.',
@@ -1773,6 +1795,8 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               data-testid="batch-remove-from-actress"
               disabled={batchSeparateBusy || separatingVideoId !== null}
               onClick={async () => {
+                if (batchSeparateBusyRef.current) return;
+                batchSeparateBusyRef.current = true;
                 setBatchSeparateBusy(true);
                 const toRemove = [...selectedVideoIds];
                 try {
@@ -1785,6 +1809,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   setSelectedVideoIds([]);
                   setLastSelectedVideoId(null);
                   await loadDetail(a.id);
+                  if (selectedActressIdRef.current !== a.id) return;
                   setLearningNotice({
                     count,
                     message: `Removed ${count} ${count === 1 ? 'video' : 'videos'} from this actress. The separations are saved. Run Auto Grouping to check for better matches.`,
@@ -1796,6 +1821,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 } catch (err: any) {
                   setNotice({ kind: 'error', text: err?.message || 'Could not remove selected videos' });
                 } finally {
+                  batchSeparateBusyRef.current = false;
                   setBatchSeparateBusy(false);
                 }
               }}
@@ -1997,10 +2023,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </select>
             <button
               disabled={jobBusy}
-              title="Revisit every video in the chosen folder. Use after a face-model change or missed faces."
+              title={scanFolderId ? 'Rescan every video in the chosen folder.' : 'Rescan every video in this profile, then run full grouping.'}
               onClick={() => void triggerFaceJob('/api/faces/scan-folder', scanFolderId ? { source_id: Number(scanFolderId) } : {})}
             >
-              Rescan faces in folder
+              {scanFolderId ? 'Rescan faces in folder' : 'Rescan faces in all folders'}
             </button>
           </div>
 
@@ -2129,7 +2155,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   className="btn-primary"
                   data-testid="review-complete-run-auto-group"
                   disabled={jobBusy}
-                  onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+                  onClick={() => void triggerFaceJob('/api/faces/auto-group')}
                 >
                   <Sparkles size={13} /> Run Auto Grouping
                 </button>}
@@ -2274,7 +2300,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
             </button>
             <button
               disabled={jobBusy || teachBusy}
-              onClick={() => void triggerFaceJob(enableIncrementalGrouping ? '/api/faces/auto-group-incremental' : '/api/faces/auto-group')}
+              onClick={() => void triggerFaceJob('/api/faces/auto-group')}
             >
               Re-run Auto Grouping
             </button>

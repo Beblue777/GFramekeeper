@@ -43,11 +43,11 @@ export const VideoQuickDrawer = React.forwardRef<HTMLDivElement, {
     setError('');
     try {
       const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${videoId}`, { method: 'PATCH', body: JSON.stringify(body) });
+      onMutated();
       if (activeKeyRef.current !== reqKey) return;
       if (res?.video) {
         setVideo((prev) => (prev && prev.id === res.video.id ? { ...prev, ...res.video } : res.video));
       }
-      onMutated();
     } catch (err: any) {
       if (activeKeyRef.current !== reqKey) return;
       setError(err?.message || 'Could not update video');
