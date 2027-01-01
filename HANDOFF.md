@@ -1,8 +1,18 @@
 # vHotpot handoff
 
-Updated 31 December 2026. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 1 January 2027. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### Rebase onto origin/main and push, 31 December 2026
+
+**Completed** — Rebased the local audit-fix and version-bump commits onto `origin/main` (`d6f7719`, PR #13 schema 18). Resolved conflicts in `HANDOFF.md` and `backend/vhotpot/grouping.py`, keeping origin’s Close Match Review upgrades section, the local package/audit sections, missing-actress skip, exclusion skip, and unreviewable-pair skip before the 80-pair cap. Pushed `main` to `origin/main` (`d6f7719..5e49328`). Local commits after rebase: `74c757e` (audit/tagging follow-ups; subject remains `Co-authored-by:`) and `5e49328` (next-package version bump). This handoff note records that rebase, the 1 January 2027 recheck, and the next-package schema pin of 18. No packaging.
+
+**Current State** — Rechecked 1 January 2027. First full pytest under concurrent frontend/Rust load: 392 passed, 1 skipped, 1 failed (`test_0302_10_db_read_not_starved_during_scan_and_sheet_generation`, `db.read()` stalled 96.2ms vs 50ms). Isolated retry of that test passed. Full pytest rerun alone: 393 passed, 1 skipped. Frontend Vitest: 69 passed. `tsc && vite build` succeeded with the existing chunk-size warnings. Rust unit tests: 10 passed. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-test file was restored. Schema on this tree is **18**. Packages on disk remain 1.0.9. Swift was not compiled on this Windows host. Live install was not overwritten.
+
+**Next Step** — Push this handoff commit if requested. On the next packaging run, bump to app `1.0.10`, companion build `1010`, and keep schema **18** unless the database schema changes again. Compile the companion in Xcode. Restart the desktop worker so schema 18 migrates.
+
+**Watchouts** — The next-package note now keeps schema `18` to match the integrated tree. Commit `74c757e` still has the broken `Co-authored-by:` subject, and `5e49328` still has a UTF-8 BOM in the subject; do not amend unless asked. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. No live install.
 
 ### Close Match Review upgrades and wrong-group flagging, 31 December 2026
 
@@ -41,7 +51,7 @@ Artifacts in `dist/`:
 - `vHotpotCompanion-1.0.9-Xcode.zip` SHA-256 `5b97577c55052c1b0429e71d2f2f5c7b8ff4d32ea8cf6110474e7771e738368b`
 - `RELEASE_CHECKSUMS.txt` and `RELEASE_MANIFEST.json`
 
-**Next Step** — Close any running vHotpot window, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS. The next packaging run must bump the version first: app `1.0.10`, companion build `1010`, and matching installer, patch, and Xcode ZIP names. Keep schema `17` unless the database schema itself changes.
+**Next Step** — Close any running vHotpot window, then install `dist/vHotpot-1.0.9-x64-setup.exe` or apply the patch. After install, re-pair iPhone/iPad if needed and rerun Folder Scan, Face Scan, and Auto Grouping. Compile and sign the companion from the Xcode zip on macOS. The next packaging run must bump the version first: app `1.0.10`, companion build `1010`, and matching installer, patch, and Xcode ZIP names. Keep schema `18` unless the database schema itself changes.
 
 **Watchouts** — These packages keep version 1.0.9, so the version number alone does not distinguish them from earlier 31 December builds. From the next package onward, increase the version appropriately instead of rebuilding under the same number. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. `F:\FramekeeperG` is still the workspace folder. No live install. Missing linker debug symbols were nonfatal. This commit was not pushed. Commit `4abadb3` recorded the subject as `Co-authored-by:` because the commit message quoting failed.
 
