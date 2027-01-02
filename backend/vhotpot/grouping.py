@@ -367,14 +367,21 @@ def persist_borderline_suggestions(conn: Any, pairs: list[dict[str, Any]]) -> in
             continue
         reopen_different = False
         if existing and str(existing["status"]) == "different":
+            if str(existing["reason"] or "").startswith("manual_separation"):
+                continue
+            has_hard_excl = conn.execute(
+                "SELECT 1 FROM actress_exclusions WHERE actress_a = ? AND actress_b = ? "
+                "AND NOT (reason = 'manual_separation' AND COALESCE(video_id, 0) = 0) LIMIT 1",
+                (a, b),
+            ).fetchone()
+            if has_hard_excl:
+                continue
             from .review_ops import different_evidence_changed, pair_prototype_similarity
             new_score = float(pair.get("score") or 0.0)
             new_evidence = pair_prototype_similarity(conn, a, b)
             keys = existing.keys()
             stored_score = existing["decision_score"] if "decision_score" in keys else None
             stored_evidence = existing["decision_evidence"] if "decision_evidence" in keys else None
-            if stored_score is None:
-                stored_score = existing["score"]
             if not different_evidence_changed(
                 new_score=new_score,
                 new_evidence=new_evidence,
@@ -685,24 +692,28 @@ def list_borderline_suggestions(
     sources: dict[tuple[int, str], dict[str, Any]] = {}
     primary_sources: set[tuple[int, str]] = set()
     if paths:
-        ph = ",".join("?" for _ in paths)
-        for cr in conn.execute(
-            f"""
-            SELECT fo.crop_asset_rel, fo.actress_id, fo.eligible_cross_video, v.id, v.filename, v.title, v.primary_actress_id
-            FROM face_observations fo
-            LEFT JOIN videos v ON v.id = fo.video_id AND v.probe_status = 'ok' AND v.is_missing = 0
-            WHERE fo.crop_asset_rel IN ({ph}) ORDER BY fo.id
-            """, tuple(paths),
-        ):
-            path = cr["crop_asset_rel"]
-            known.add(path)
-            if cr["eligible_cross_video"] and cr["actress_id"]:
-                key = (cr["actress_id"], path)
-                valid.add(key)
-                if cr["id"] and key not in sources:
-                    sources[key] = {"id": cr["id"], "filename": cr["filename"], "title": cr["title"] or cr["filename"]}
-                    if cr["primary_actress_id"] == cr["actress_id"]:
-                        primary_sources.add(key)
+        paths_list = sorted(paths)
+        for start in range(0, len(paths_list), 400):
+            chunk_paths = paths_list[start:start + 400]
+            ph = ",".join("?" for _ in chunk_paths)
+            for cr in conn.execute(
+                f"""
+                SELECT fo.crop_asset_rel, fo.actress_id, fo.eligible_cross_video, v.id, v.filename, v.title, v.primary_actress_id
+                FROM face_observations fo
+                LEFT JOIN videos v ON v.id = fo.video_id AND v.probe_status = 'ok' AND v.is_missing = 0
+                WHERE fo.crop_asset_rel IN ({ph}) ORDER BY fo.id
+                """,
+                tuple(chunk_paths),
+            ):
+                path = cr["crop_asset_rel"]
+                known.add(path)
+                if cr["eligible_cross_video"] and cr["actress_id"]:
+                    key = (cr["actress_id"], path)
+                    valid.add(key)
+                    if cr["id"] and key not in sources:
+                        sources[key] = {"id": cr["id"], "filename": cr["filename"], "title": cr["title"] or cr["filename"]}
+                        if cr["primary_actress_id"] == cr["actress_id"]:
+                            primary_sources.add(key)
 
     def portraits(aid: int, original: Optional[str]) -> dict[str, Any]:
         if original in known and (aid, original) not in valid:
@@ -940,6 +951,8 @@ def resolve_borderline_suggestion(
     rb = conn.execute("SELECT id, is_named, name FROM actresses WHERE id = ?", (b,)).fetchone()
     if not ra or not rb:
         raise KeyError("Actress not found for merge")
+    if winner_id is None and ra["is_named"] and rb["is_named"] and (ra["name"] or "") != (rb["name"] or ""):
+        raise ValueError("Choose which name to keep before merging two named cards.")
     if winner_id is not None:
         if not (ra["is_named"] and rb["is_named"]):
             raise ValueError("The name choice requires two named cards.")

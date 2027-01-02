@@ -20,6 +20,17 @@ interface StreamUrlResponse {
   force_hls?: boolean;
 }
 
+let activePlaybackFlush: (() => Promise<void>) | null = null;
+
+/** Save the open player's position before its profile is locked. Never delays the lock by more than a second. */
+export async function flushActivePlayback(): Promise<void> {
+  if (!activePlaybackFlush) return;
+  await Promise.race([
+    activePlaybackFlush(),
+    new Promise<void>((resolve) => { window.setTimeout(resolve, 1000); }),
+  ]);
+}
+
 type PlayMode = 'direct' | 'hls';
 type HlsHandle = { destroy: () => void };
 
@@ -161,6 +172,13 @@ export const VideoPlayerModal = React.forwardRef<HTMLDivElement, VideoPlayerModa
     playbackStartedRef.current = false;
     reachedResumeRef.current = false;
     codecRef.current = video.video_codec || null;
+    const flush = async () => {
+      const el = videoRef.current;
+      if (!el) return;
+      el.pause();
+      await saveProgress(el.currentTime || 0, el.duration || undefined);
+    };
+    activePlaybackFlush = flush;
     (async () => {
       try {
         const detail = await apiRequest<{ video: VideoItem }>(`/api/videos/${video.id}`);
@@ -182,6 +200,7 @@ export const VideoPlayerModal = React.forwardRef<HTMLDivElement, VideoPlayerModa
     return () => {
       cancelled = true;
       aliveRef.current = false;
+      if (activePlaybackFlush === flush) activePlaybackFlush = null;
       const el = videoRef.current;
       if (el && !savedOnCloseRef.current) void saveProgress(el.currentTime || 0, el.duration || undefined);
       destroyHls();

@@ -48,7 +48,7 @@ From an installed GFramekeep/vHotpot 0.15.0–1.0.8 folder:
 ```powershell
 "<InstallDir>\runtime\python\python.exe" apply_patch.py vHotpot-1.0.9-patch.zip "<InstallDir>"
 ```
-The patcher validates target compatibility, including an older `backend/framekeep` install, writes `backend/vhotpot`, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
+Quit vHotpot first. The patcher also stops a running `vHotpot.exe` from that install folder, then validates target compatibility, including an older `backend/framekeep` install, writes `backend/vhotpot`, refuses unsupported binaries/modules, preserves independent fixes, applies atomically with rollback, and safely tolerates running a second time.
 
 ## 4. Pairing the Universal iPhone / iPad Companion
 1. On your Windows PC, open **Companion Devices**, set a companion username/password, choose your LAN adapter & port, and click **Enable remote access** (your on/off preference persists across restarts).

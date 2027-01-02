@@ -20,6 +20,8 @@ export const CompanionView: React.FC = () => {
   const [error, setError] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
   const timersRef = useRef<number[]>([]);
+  const settingsSeqRef = useRef(0);
+  const [settingsBusy, setSettingsBusy] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -92,6 +94,8 @@ export const CompanionView: React.FC = () => {
   };
 
   const updateSettings = async (patch: Record<string, any>) => {
+    const seq = ++settingsSeqRef.current;
+    setSettingsBusy(true);
     setError('');
     setNotice('');
     try {
@@ -100,6 +104,7 @@ export const CompanionView: React.FC = () => {
         skipEpochHeaders: true,
         body: JSON.stringify(patch),
       });
+      if (seq !== settingsSeqRef.current) return;
       setRemote(res.remote);
       setDevices(res.devices || []);
       if (typeof patch.minimize_to_tray === 'boolean') {
@@ -115,7 +120,10 @@ export const CompanionView: React.FC = () => {
       }
       setNotice('Companion LAN settings saved.');
     } catch (err: any) {
+      if (seq !== settingsSeqRef.current) return;
       setError(err?.message || 'Failed to update settings');
+    } finally {
+      if (seq === settingsSeqRef.current) setSettingsBusy(false);
     }
   };
 
@@ -239,6 +247,7 @@ export const CompanionView: React.FC = () => {
           <button
             className={remote.enabled_pref ? 'btn-danger' : 'btn-primary'}
             onClick={() => updateSettings({ enabled: !remote.enabled_pref })}
+            disabled={settingsBusy}
             data-testid="companion-toggle-btn"
           >
             {remote.enabled_pref ? 'Turn remote access off' : 'Enable remote access'}
@@ -292,6 +301,7 @@ export const CompanionView: React.FC = () => {
             <input
               type="checkbox"
               checked={Boolean(remote.allow_insecure_http_stream)}
+              disabled={settingsBusy}
               onChange={(e) => updateSettings({ allow_insecure_http_stream: e.target.checked })}
             />
           </label>
@@ -316,6 +326,7 @@ export const CompanionView: React.FC = () => {
                 type="checkbox"
                 data-testid="minimize-to-tray-toggle"
                 checked={Boolean(remote.minimize_to_tray)}
+                disabled={settingsBusy}
                 onChange={(e) => updateSettings({ minimize_to_tray: e.target.checked })}
               />
             </div>
@@ -356,7 +367,10 @@ export const CompanionView: React.FC = () => {
           )}
         </div>
 
-        <button onClick={() => updateSettings({ bind_host: bindHost, port, bonjour_name: bonjourName })}>
+        <button
+          disabled={settingsBusy}
+          onClick={() => updateSettings({ bind_host: bindHost, port, bonjour_name: bonjourName })}
+        >
           Apply network settings
         </button>
 

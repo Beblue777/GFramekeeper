@@ -29,7 +29,7 @@ import { SheetViewerWindow } from './components/SheetViewerWindow';
 import { CatalogueStatus, type PageState } from './components/CatalogueStatus';
 import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
-import { VideoPlayerModal } from './components/VideoPlayerModal';
+import { flushActivePlayback, VideoPlayerModal } from './components/VideoPlayerModal';
 import { WatchProgressBar } from './components/WatchProgressBar';
 import { VideoHoverThumb, clearScrubCache } from './components/VideoHoverThumb';
 import { VideoQuickDrawer } from './components/VideoQuickDrawer';
@@ -231,6 +231,14 @@ export const App: React.FC = () => {
 
   // Refs for stale-response prevention, prefetching & scroll restoration
   const videoSeqRef = useRef(0);
+  // Saved rating/watched edits that a list response requested earlier may not include yet.
+  const videoPatchSeqRef = useRef(0);
+  const savedVideoPatchesRef = useRef<Map<number, { seq: number; patch: Partial<VideoItem> }>>(new Map());
+  const videoPatchInFlightRef = useRef<Set<string>>(new Set());
+  const profileRef = useRef(profileState.profile);
+  const epochRef = useRef(profileState.epoch);
+  profileRef.current = profileState.profile;
+  epochRef.current = profileState.epoch;
   const videoAbortRef = useRef<AbortController | null>(null);
   const videoPrefetchTimerRef = useRef<number | null>(null);
   const sideMetaSeqRef = useRef(0);
@@ -487,6 +495,17 @@ export const App: React.FC = () => {
     const ac = new AbortController();
     videoAbortRef.current = ac;
     const seq = ++videoSeqRef.current;
+    const patchSeqAtStart = videoPatchSeqRef.current;
+    const withSavedPatches = (items: VideoItem[]) => items.map((item) => {
+      const saved = savedVideoPatchesRef.current.get(item.id);
+      return saved ? { ...item, ...saved.patch } : item;
+    });
+    // This response was requested after these edits were saved, so it already has them.
+    const dropConfirmedPatches = () => {
+      for (const [id, saved] of savedVideoPatchesRef.current) {
+        if (saved.seq <= patchSeqAtStart) savedVideoPatchesRef.current.delete(id);
+      }
+    };
 
     const isUnfiltered = (
       !debouncedQ.trim()
@@ -509,7 +528,7 @@ export const App: React.FC = () => {
       ?? (includeFacets && videoPage > 1 ? getCachedPage<VideoPage>(profile, epoch, buildVideosPath(videoPage, false)) : undefined);
     setVideoState(cached ? 'ready' : 'loading');
     if (cached) {
-      setVideos(cached.data.items || []);
+      setVideos(withSavedPatches(cached.data.items || []));
       setVideoTotal(cached.data.total || 0);
       if (isUnfiltered) {
         setLibraryVideoTotal(cached.data.total || 0);
@@ -537,8 +556,9 @@ export const App: React.FC = () => {
         setLibraryVideoTotal(res.total || 0);
         lastTotalSyncKeyRef.current = `${profile}:${epoch}:${refreshToken}`;
       }
+      dropConfirmedPatches();
       if (!result.notModified) {
-        setVideos(res.items || []);
+        setVideos(withSavedPatches(res.items || []));
         setVideoTotal(res.total || 0);
         setVideoTotalPages(totalPagesNow);
         if (res.facets) {
@@ -622,6 +642,8 @@ export const App: React.FC = () => {
   const applySwitchedProfile = (next: ProfileState) => {
     videoAbortRef.current?.abort();
     videoSeqRef.current += 1;
+    videoPatchInFlightRef.current.clear();
+    savedVideoPatchesRef.current.clear();
     if (videoPrefetchTimerRef.current) {
       window.clearTimeout(videoPrefetchTimerRef.current);
       videoPrefetchTimerRef.current = null;
@@ -678,6 +700,7 @@ export const App: React.FC = () => {
     if (profileSwitching) return;
     setProfileSwitching(true);
     try {
+      await flushActivePlayback();
       const next = await apiRequest<ProfileState & { cancelled_jobs?: number }>('/api/profiles/switch', {
         method: 'POST',
         skipEpochHeaders: true,
@@ -700,6 +723,7 @@ export const App: React.FC = () => {
     if (profileSwitching) return;
     setProfileSwitching(true);
     try {
+      await flushActivePlayback();
       const next = await apiRequest<ProfileState & { cancelled_jobs?: number }>('/api/profiles/superuser/lock', {
         method: 'POST',
         skipEpochHeaders: true,
@@ -837,6 +861,8 @@ export const App: React.FC = () => {
   };
 
   const handleApplyCollection = (col: SavedCollection) => {
+    navStackRef.current = [];
+    setNavStack([]);
     setSelectedVideoId(null);
     setSelectedActressId(null);
     setTab('videos');
@@ -918,11 +944,15 @@ export const App: React.FC = () => {
   }
 
   const handleOpenSheetForVideo = async (v: VideoItem) => {
+    const sheetProfile = profile;
+    const sheetEpoch = epoch;
     if (v.has_sheet) {
       try {
         const opened = await openSheetViewerNative(v.id, v.title, profile, epoch);
+        if (sheetProfile !== profileRef.current || sheetEpoch !== epochRef.current) return;
         if (!opened) setInlineSheet({ videoId: v.id, title: v.title });
       } catch {
+        if (sheetProfile !== profileRef.current || sheetEpoch !== epochRef.current) return;
         setInlineSheet({ videoId: v.id, title: v.title });
       }
     } else if (v.has_still) {
@@ -959,10 +989,20 @@ export const App: React.FC = () => {
   }, [videos]);
 
   const updateVideo = useCallback(async (id: number, patch: Pick<VideoItem, 'rating'> | Pick<VideoItem, 'watched'>) => {
+    const lockKey = `${profile}:${epoch}:${id}`;
+    if (videoPatchInFlightRef.current.has(lockKey)) return;
+    videoPatchInFlightRef.current.add(lockKey);
     const seq = videoSeqRef.current;
+    const reqProfile = profile;
+    const reqEpoch = epoch;
     try {
       await apiRequest(`/api/videos/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+      if (profileRef.current !== reqProfile || epochRef.current !== reqEpoch) return;
       invalidateProfileCache(profile);
+      savedVideoPatchesRef.current.set(id, {
+        seq: ++videoPatchSeqRef.current,
+        patch: { ...savedVideoPatchesRef.current.get(id)?.patch, ...patch },
+      });
       if (seq !== videoSeqRef.current) {
         setRefreshToken((t) => t + 1);
         return;
@@ -975,15 +1015,20 @@ export const App: React.FC = () => {
         setRefreshToken((t) => t + 1);
       }
     } catch (err: any) {
+      if (profileRef.current !== reqProfile || epochRef.current !== reqEpoch) return;
       pushToast(err?.message || 'Could not update video', 'err');
+    } finally {
+      videoPatchInFlightRef.current.delete(lockKey);
     }
-  }, [profile, filters, pushToast]);
+  }, [profile, epoch, filters, pushToast]);
 
   const groupedSectionsRef = useRef(groupedSections);
   groupedSectionsRef.current = groupedSections;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Holding an arrow keeps moving; other shortcuts fire once per press.
+      if (e.repeat && !e.key.startsWith('Arrow')) return;
       if (tab !== 'videos' || selectedVideoId !== null || !showVideos || e.altKey) return;
       const selectPage = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a';
       if ((e.ctrlKey || e.metaKey) && !selectPage) return;
@@ -1161,7 +1206,7 @@ export const App: React.FC = () => {
         <div className="nav-section-label">Library</div>
         <button
           className={`nav-item ${tab === 'videos' && selectedVideoId === null ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('videos'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('videos'); }}
         >
           <span className="nav-item-left"><Film size={15} /> Videos</span>
           {(libraryVideoTotal !== null || showVideos) && (
@@ -1170,20 +1215,20 @@ export const App: React.FC = () => {
         </button>
         <button
           className={`nav-item ${tab === 'actresses' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('actresses'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('actresses'); }}
         >
           <span className="nav-item-left"><Users size={15} /> Actresses</span>
         </button>
         <button
           className={`nav-item ${tab === 'folders' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('folders'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('folders'); }}
         >
           <span className="nav-item-left"><Folder size={15} /> Folders</span>
           <span className="badge"><AnimatedNumber value={sources.length} /></span>
         </button>
         <button
           className={`nav-item ${tab === 'duplicates' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('duplicates'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('duplicates'); }}
         >
           <span className="nav-item-left"><Copy size={15} /> Duplicates</span>
         </button>
@@ -1221,19 +1266,19 @@ export const App: React.FC = () => {
         <div className="nav-section-label">Controls</div>
         <button
           className={`nav-item ${tab === 'ai' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('ai'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('ai'); }}
         >
           <span className="nav-item-left"><Sparkles size={15} /> AI Settings</span>
         </button>
         <button
           className={`nav-item ${tab === 'companion' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('companion'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('companion'); }}
         >
           <span className="nav-item-left"><Smartphone size={15} /> Companion Devices</span>
         </button>
         <button
           className={`nav-item ${tab === 'jobs' ? 'active' : ''}`}
-          onClick={() => { setSelectedVideoId(null); setSelectedActressId(null); setTab('jobs'); }}
+          onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('jobs'); }}
         >
           <span className="nav-item-left"><Activity size={15} /> Job Status</span>
           {jobs.filter((j) => j.status === 'running' || j.status === 'queued').length > 0 && (
@@ -1247,7 +1292,7 @@ export const App: React.FC = () => {
         <div className="job-footer">
           {activeJob ? (
             <div
-              onClick={() => { setSelectedVideoId(null); setTab('jobs'); }}
+              onClick={() => { navStackRef.current = []; setNavStack([]); setSelectedVideoId(null); setSelectedActressId(null); setTab('jobs'); }}
               className="job-footer-pod"
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, fontWeight: 600 }}>
@@ -1789,18 +1834,22 @@ export const App: React.FC = () => {
                 {(() => {
                   const runBulk = async (payload: Record<string, unknown>, okMsg: string, clearInputs?: () => void) => {
                     if (bulkBusy) return;
+                    const reqProfile = profile;
+                    const reqEpoch = epoch;
                     setBulkBusy(true);
                     try {
                       await apiRequest('/api/videos/bulk', {
                         method: 'POST',
                         body: JSON.stringify({ video_ids: selectedIds, ...payload }),
                       });
+                      if (profileRef.current !== reqProfile || epochRef.current !== reqEpoch) return;
                       clearInputs?.();
                       clearVideoSelection();
                       invalidateProfileCache(profile, true);
                       setRefreshToken((t) => t + 1);
                       pushToast(okMsg);
                     } catch (err: any) {
+                      if (profileRef.current !== reqProfile || epochRef.current !== reqEpoch) return;
                       pushToast(err?.message || 'Bulk action failed', 'err');
                     } finally {
                       setBulkBusy(false);
@@ -1964,6 +2013,9 @@ export const App: React.FC = () => {
               }
               if (selectedVideoId !== null) {
                 handleBack();
+              }
+              if (drawerVideoId !== null) {
+                setDrawerVideoId(null);
               }
               setRefreshToken((t) => t + 1);
             }}

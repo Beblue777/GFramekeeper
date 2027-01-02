@@ -75,7 +75,8 @@ struct AuthenticatedRemoteImage: View {
                 epoch: appState.sessionEpoch,
                 maxPixelSize: maxPixelSize,
                 cacheVersion: cacheVersion
-            ) {
+            ), !Task.isCancelled {
+                // A reused cell may already be showing another path or profile.
                 self.uiImage = img
             }
         }
@@ -118,7 +119,7 @@ func companionActressGridColumns(width: CGFloat, sizeMode: String) -> [GridItem]
     switch sizeMode {
     case "small":
         spacing = 10
-        count = max(3, Int((safeW - 20) / 116))
+        count = (safeW < 390) ? 2 : max(3, Int((safeW - 20) / 120))
     case "large":
         spacing = 16
         count = (safeW < 500) ? 1 : max(2, Int((safeW - 28) / 245))
@@ -163,8 +164,8 @@ struct CompanionVideoGridCard: View {
         VStack(alignment: .leading, spacing: 0) {
             // Side-by-side visual stage: Auto-fitted face thumbnail (left) + Top-cropped Screenshot Sheet (right)
             GeometryReader { geo in
-                let leftW = max(72, geo.size.width * 0.58 - 1)
-                let rightW = max(56, geo.size.width - leftW - 2)
+                let leftW = max(0, geo.size.width * 0.58 - 1)
+                let rightW = max(0, geo.size.width - leftW - 2)
                 HStack(spacing: 2) {
                     NavigationLink(destination: CompanionVideoDetailView(video: video, onMutated: onMutated)) {
                         ZStack {
@@ -179,7 +180,9 @@ struct CompanionVideoGridCard: View {
                                 HStack {
                                     if video.watched {
                                         Text("Watched")
-                                            .font(.system(size: isSmall ? 8.5 : 10, weight: .semibold))
+                                            .font(VHotpotTheme.badgeFont)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
                                             .padding(.horizontal, isSmall ? 5 : 7)
                                             .padding(.vertical, 2.5)
                                             .background(VHotpotTheme.accent.opacity(0.86))
@@ -192,7 +195,8 @@ struct CompanionVideoGridCard: View {
                                 HStack {
                                     Spacer()
                                     Text(formatDurationShort(video.duration))
-                                        .font(.system(size: isSmall ? 9 : 10.5, weight: .semibold))
+                                        .font(VHotpotTheme.numericBadgeFont)
+                                        .lineLimit(1)
                                         .padding(.horizontal, isSmall ? 5 : 7)
                                         .padding(.vertical, 2.5)
                                         .background(.ultraThinMaterial, in: Capsule())
@@ -231,7 +235,7 @@ struct CompanionVideoGridCard: View {
                     }
                 }
             }
-            .aspectRatio(sizeMode == "large" ? (16.0 / 6.6) : (sizeMode == "small" ? (16.0 / 5.6) : (16.0 / 5.4)), contentMode: .fit)
+            .aspectRatio(sizeMode == "large" ? (16.0 / 7.0) : (sizeMode == "small" ? (16.0 / 7.2) : (16.0 / 6.4)), contentMode: .fit)
             .background(VHotpotTheme.cinemaWell)
 
             VStack(alignment: .leading, spacing: isSmall ? 3 : 5) {
@@ -255,24 +259,32 @@ struct CompanionVideoGridCard: View {
 
                 HStack(spacing: isSmall ? 4 : 6) {
                     Text(video.res_bucket.uppercased())
-                        .font(.system(size: isSmall ? 9.5 : 10.5, weight: .medium))
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, isSmall ? 5 : 7)
                         .padding(.vertical, 2)
-                        .background(VHotpotTheme.outerStroke)
+                        .background(VHotpotTheme.chipFill)
                         .foregroundStyle(VHotpotTheme.mutedSage)
                         .clipShape(Capsule())
 
-                    Text(video.ext.uppercased())
-                        .font(.system(size: isSmall ? 9.5 : 10.5, weight: .medium))
-                        .padding(.horizontal, isSmall ? 5 : 7)
-                        .padding(.vertical, 2)
-                        .background(VHotpotTheme.outerStroke)
-                        .foregroundStyle(VHotpotTheme.mutedSage)
-                        .clipShape(Capsule())
+                    if !(isSmall && video.rating != nil) {
+                        Text(video.ext.uppercased())
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, isSmall ? 5 : 7)
+                            .padding(.vertical, 2)
+                            .background(VHotpotTheme.chipFill)
+                            .foregroundStyle(VHotpotTheme.mutedSage)
+                            .clipShape(Capsule())
+                    }
 
                     if let r = video.rating {
                         Text(r)
-                            .font(.caption2.weight(.semibold))
+                            .font(VHotpotTheme.badgeFont)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(VHotpotTheme.accent.opacity(0.16))
@@ -293,11 +305,13 @@ struct CompanionVideoGridCard: View {
                                     .lineLimit(1)
                             }
                             .buttonStyle(.plain)
+                            .layoutPriority(0)
                         } else {
                             Text(act)
                                 .font(.caption2)
                                 .foregroundStyle(VHotpotTheme.primaryText)
                                 .lineLimit(1)
+                                .layoutPriority(0)
                         }
                     }
                     Spacer(minLength: 0)
@@ -368,7 +382,8 @@ struct CompanionVideoGridCard: View {
                 HStack {
                     Spacer()
                     Text(video.has_sheet ? "Sheet" : (video.has_still ? "Still" : "None"))
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(VHotpotTheme.badgeFont)
+                        .lineLimit(1)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(.ultraThinMaterial, in: Capsule())
@@ -389,6 +404,8 @@ private struct CompanionGroupedVideoSection: Identifiable {
 
 struct CompanionVideosView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("vh_ios_videos_view") private var viewMode: String = "medium"
 
     @State private var showFilterSheet = false
@@ -437,6 +454,7 @@ struct CompanionVideosView: View {
         if f.uncredited || f.actressId != nil { c += 1 }
         if !f.watched.isEmpty { c += 1 }
         if !f.rating.isEmpty { c += 1 }
+        if !f.durationMin.isEmpty || !f.durationMax.isEmpty { c += 1 }
         return c
     }
 
@@ -461,27 +479,31 @@ struct CompanionVideosView: View {
                     Button {
                         showFilterSheet = true
                     } label: {
-                        Label(activeFilterCount > 0 ? "Filters (\(activeFilterCount))" : "Filters", systemImage: "line.3.horizontal.decrease.circle")
+                        Label(activeFilterCount > 0 ? "Filter (\(activeFilterCount))" : "Filter", systemImage: "line.3.horizontal.decrease.circle")
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                     .tint(VHotpotTheme.accent)
                 }
 
-                Picker("Layout", selection: $viewMode) {
-                    Text("Small").tag("small")
-                    Text("Medium").tag("medium")
-                    Text("Large").tag("large")
-                    Text("List").tag("list")
-                }
-                .pickerStyle(.segmented)
-                .tint(VHotpotTheme.accent)
-                .onAppear {
-                    if viewMode == "grid" {
-                        viewMode = "medium"
+                if verticalSizeClass != .compact {
+                    Picker("Layout", selection: $viewMode) {
+                        Text("Small").tag("small")
+                        Text("Medium").tag("medium")
+                        Text("Large").tag("large")
+                        Text("List").tag("list")
                     }
-                }
+                    .pickerStyle(.segmented)
+                    .tint(VHotpotTheme.accent)
+                    .onAppear {
+                        if viewMode == "grid" {
+                            viewMode = "medium"
+                        }
+                    }
 
-                ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         Picker("Watch", selection: $appState.videoFilters.watched) {
                             Text("All").tag("")
@@ -551,6 +573,7 @@ struct CompanionVideosView: View {
                         .onChange(of: pageSize) { _, _ in page = 1; scheduleReload() }
                     }
                 }
+                }
             }
             .padding(12)
             .liquidGlassHeaderBar()
@@ -563,7 +586,8 @@ struct CompanionVideosView: View {
                                 HStack(spacing: 4) {
                                     Text(label)
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.caption2.weight(.bold))
+                                        .imageScale(.small)
                                 }
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 9)
@@ -599,16 +623,30 @@ struct CompanionVideosView: View {
 
             if viewMode == "list" {
                 List {
-                    ForEach(groupedSections) { section in
-                        if let heading = section.heading {
-                            Section(heading) {
+                    if videos.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "film.stack")
+                                .font(.largeTitle)
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                            Text("No videos match your current search or filters.")
+                                .font(.subheadline)
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(groupedSections) { section in
+                            if let heading = section.heading {
+                                Section(heading) {
+                                    ForEach(section.items) { v in
+                                        videoListRow(v)
+                                    }
+                                }
+                            } else {
                                 ForEach(section.items) { v in
                                     videoListRow(v)
                                 }
-                            }
-                        } else {
-                            ForEach(section.items) { v in
-                                videoListRow(v)
                             }
                         }
                     }
@@ -616,6 +654,7 @@ struct CompanionVideosView: View {
                     paginationRow
                 }
                 .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
                 .scrollContentBackground(.hidden)
                 .background(LiquidGlassAmbientBackground())
                 .refreshable { await loadVideos(forceSync: true) }
@@ -737,8 +776,9 @@ struct CompanionVideosView: View {
             }
         }
         .onChange(of: appState.syncStore.dataVersion) { _, _ in
-            guard appState.syncStore.isHydrated else { return }
+            guard appState.syncStore.isHydrated, appState.syncStore.catalogueProfile == appState.activeProfile else { return }
             let local = appState.syncStore.queryVideos(filters: appState.videoFilters, page: page, pageSize: pageSize)
+            if page > local.totalPages { page = local.totalPages }
             self.videos = local.items
             self.total = local.total
             self.totalPages = local.totalPages
@@ -747,7 +787,7 @@ struct CompanionVideosView: View {
                 self.sources = appState.syncStore.sources
             }
         }
-        .task(id: "\(appState.activeProfile.rawValue):\(appState.sessionEpoch):\(appState.videoFilters.q):\(appState.videoFilters.sourceId ?? -1):\(appState.videoFilters.keyword):\(appState.videoFilters.ext):\(appState.videoFilters.resolution):\(appState.videoFilters.actressId ?? -1):\(appState.videoFilters.uncredited)") {
+        .task(id: "\(appState.activeProfile.rawValue):\(appState.sessionEpoch):\(appState.videoFilters.q):\(appState.videoFilters.sourceId ?? -1):\(appState.videoFilters.keyword):\(appState.videoFilters.ext):\(appState.videoFilters.resolution):\(appState.videoFilters.actressId ?? -1):\(appState.videoFilters.uncredited):\(appState.videoFilters.watched):\(appState.videoFilters.rating):\(appState.videoFilters.sortBy):\(appState.videoFilters.sortDir):\(appState.videoFilters.durationMin):\(appState.videoFilters.durationMax):\(appState.videoFilters.continueWatching)") {
             if !appState.videoFilters.q.trimmingCharacters(in: .whitespaces).isEmpty {
                 try? await Task.sleep(nanoseconds: 180_000_000)
                 if Task.isCancelled { return }
@@ -773,6 +813,12 @@ struct CompanionVideosView: View {
                             Text("720p").tag("720p")
                             Text("SD").tag("sd")
                         }
+                        TextField("Min duration (sec)", text: $appState.videoFilters.durationMin)
+                            .keyboardType(.numberPad)
+                            .accessibilityLabel("Minimum duration in seconds")
+                        TextField("Max duration (sec)", text: $appState.videoFilters.durationMax)
+                            .keyboardType(.numberPad)
+                            .accessibilityLabel("Maximum duration in seconds")
                     }
                     Section("People & Keywords") {
                         Toggle("Uncredited only", isOn: $appState.videoFilters.uncredited)
@@ -840,11 +886,14 @@ struct CompanionVideosView: View {
 
     private func loadVideos(forceSync: Bool = false) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         let f = appState.videoFilters
 
         // Fast path: 0ms local query from persistent delta-synced snapshot!
-        if appState.syncStore.isHydrated {
+        if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
             let local = appState.syncStore.queryVideos(filters: f, page: page, pageSize: pageSize)
+            if page > local.totalPages { page = local.totalPages }
             self.videos = local.items
             self.total = local.total
             self.totalPages = local.totalPages
@@ -862,16 +911,17 @@ struct CompanionVideosView: View {
                 client: client,
                 items: prefItems,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
             if forceSync {
-                if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                     appState.handleAPIError(authErr)
                     return
                 }
-                if appState.syncStore.isHydrated {
+                if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
                     let refreshed = appState.syncStore.queryVideos(filters: appState.videoFilters, page: page, pageSize: pageSize)
+                    if page > refreshed.totalPages { page = refreshed.totalPages }
                     self.videos = refreshed.items
                     self.total = refreshed.total
                     self.totalPages = refreshed.totalPages
@@ -885,12 +935,13 @@ struct CompanionVideosView: View {
                 let shouldSync = appState.syncStore.lastSyncedAt.map { Date().timeIntervalSince($0) >= 15 } ?? true
                 if shouldSync {
                     Task {
-                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                             appState.handleAPIError(authErr)
                             return
                         }
-                        if appState.syncStore.isHydrated {
+                        if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
                             let refreshed = appState.syncStore.queryVideos(filters: appState.videoFilters, page: page, pageSize: pageSize)
+                            if page > refreshed.totalPages { page = refreshed.totalPages }
                             self.videos = refreshed.items
                             self.total = refreshed.total
                             self.totalPages = refreshed.totalPages
@@ -919,6 +970,8 @@ struct CompanionVideosView: View {
         if !f.keyword.isEmpty { qItems.append(URLQueryItem(name: "keyword", value: f.keyword)) }
         if !f.ext.isEmpty { qItems.append(URLQueryItem(name: "ext", value: f.ext)) }
         if !f.resolution.isEmpty { qItems.append(URLQueryItem(name: "resolution", value: f.resolution)) }
+        if !f.durationMin.isEmpty { qItems.append(URLQueryItem(name: "duration_min", value: f.durationMin)) }
+        if !f.durationMax.isEmpty { qItems.append(URLQueryItem(name: "duration_max", value: f.durationMax)) }
         if f.uncredited {
             qItems.append(URLQueryItem(name: "uncredited", value: "true"))
         } else if let aid = f.actressId {
@@ -934,11 +987,12 @@ struct CompanionVideosView: View {
 
         do {
             async let srcFetch: SourcesResponse? = try? client.request(
-                path: "/api/sources", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/sources", sessionToken: tok, profile: profile, epoch: epoch
             )
             let res: VideosPageResponse = try await client.request(
-                path: reqPath, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: reqPath, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             if Task.isCancelled { return }
             self.videos = res.items
             self.total = res.total
@@ -953,10 +1007,11 @@ struct CompanionVideosView: View {
                 client: client,
                 items: prefItems,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             if !Task.isCancelled { appState.handleAPIError(error) }
         }
     }
@@ -964,6 +1019,8 @@ struct CompanionVideosView: View {
     private func saveCollection() async {
         let trimmed = collectionNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let payload: [String: Any] = [
                 "name": trimmed,
@@ -971,10 +1028,12 @@ struct CompanionVideosView: View {
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/collections", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/collections", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusBanner = "Saved collection \"\(trimmed)\"."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -1010,6 +1069,16 @@ struct CompanionVideosView: View {
         if !f.rating.isEmpty {
             chips.append(("Rating: \(f.rating)", { appState.videoFilters.rating = ""; page = 1; scheduleReload() }))
         }
+        if !f.durationMin.isEmpty || !f.durationMax.isEmpty {
+            let minLabel = f.durationMin.isEmpty ? "0" : f.durationMin
+            let maxLabel = f.durationMax.isEmpty ? "∞" : f.durationMax
+            chips.append(("Duration: \(minLabel)s–\(maxLabel)s", {
+                appState.videoFilters.durationMin = ""
+                appState.videoFilters.durationMax = ""
+                page = 1
+                scheduleReload()
+            }))
+        }
         if f.continueWatching || f.sortBy == "continue_watching" {
             chips.append(("Continue Watching", {
                 appState.videoFilters.continueWatching = false
@@ -1043,20 +1112,22 @@ struct CompanionVideosView: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                if v.has_sheet {
-                    let sheetPath = v.sheet_preview_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" }
-                        ?? "/api/videos/\(v.id)/sheet-image?preview=1"
-                    AuthenticatedRemoteImage(
-                        path: sheetPath,
-                        alignment: .top,
-                        cacheVersion: v.updated_at
-                    )
-                    .frame(width: 62, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else if v.has_still {
-                    AuthenticatedRemoteImage(path: "/api/videos/\(v.id)/still-image", cacheVersion: v.updated_at)
+                if horizontalSizeClass != .compact {
+                    if v.has_sheet {
+                        let sheetPath = v.sheet_preview_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" }
+                            ?? "/api/videos/\(v.id)/sheet-image?preview=1"
+                        AuthenticatedRemoteImage(
+                            path: sheetPath,
+                            alignment: .top,
+                            cacheVersion: v.updated_at
+                        )
                         .frame(width: 62, height: 58)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else if v.has_still {
+                        AuthenticatedRemoteImage(path: "/api/videos/\(v.id)/still-image", cacheVersion: v.updated_at)
+                            .frame(width: 62, height: 58)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -1069,13 +1140,25 @@ struct CompanionVideosView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     HStack(spacing: 6) {
-                        Text(formatDurationShort(v.duration)).font(.caption2).foregroundStyle(VHotpotTheme.mutedSage)
-                        Text(v.res_bucket.uppercased()).font(.caption2).foregroundStyle(VHotpotTheme.mutedSage)
+                        Text(formatDurationShort(v.duration))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(VHotpotTheme.mutedSage)
+                            .lineLimit(1)
+                        Text(v.res_bucket.uppercased())
+                            .font(.caption2)
+                            .foregroundStyle(VHotpotTheme.mutedSage)
+                            .lineLimit(1)
                         if let r = v.rating {
-                            Text(r).font(.caption2.weight(.semibold)).foregroundStyle(VHotpotTheme.accent)
+                            Text(r)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VHotpotTheme.accent)
+                                .lineLimit(1)
                         }
                         if let act = v.primary_actress_name {
-                            Text(act).font(.caption2).foregroundStyle(.secondary)
+                            Text(act)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                 }
@@ -1087,6 +1170,8 @@ struct CompanionVideosView: View {
 
     private func toggleWatched(_ video: VideoDTO) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["watched": !video.watched])
             let _: IgnoredJSONResponse = try await client.request(
@@ -1094,26 +1179,32 @@ struct CompanionVideosView: View {
                 method: "PATCH",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadVideos(forceSync: true)
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func triggerPost(_ endpoint: String, notice: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let empty: [String: Any] = [:]
             let body = try JSONSerialization.data(withJSONObject: empty)
             let _: IgnoredJSONResponse = try await client.request(
-                path: endpoint, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: endpoint, method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusBanner = notice
             await loadVideos(forceSync: true)
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -1236,7 +1327,7 @@ private struct CompanionActressPickerSheet: View {
 
     private func searchActresses() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if appState.syncStore.isHydrated && appState.syncStore.syncedActressCount > 0 {
+        if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile && appState.syncStore.syncedActressCount > 0 {
             let local = appState.syncStore.queryActresses(
                 q: trimmed,
                 favoritesOnly: false,
@@ -1294,8 +1385,11 @@ struct CompanionVideoDetailView: View {
     @State private var showActressPicker = false
     @State private var statusNotice: String?
     @State private var busy = false
+    @State private var fullDetailReady = false
+    @State private var detailSeq = 0
 
     var body: some View {
+        GeometryReader { detailGeo in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 // Full-width uncropped hero thumbnail stage (object-fit / scaledToFit — zero horizontal cropping!)
@@ -1317,7 +1411,8 @@ struct CompanionVideoDetailView: View {
                 )
                 .overlay(alignment: .bottomTrailing) {
                     Text("\(formatDurationShort(video.duration)) · \(video.res_bucket.uppercased())")
-                        .font(.caption2.weight(.semibold))
+                        .font(VHotpotTheme.numericBadgeFont)
+                        .lineLimit(1)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(.ultraThinMaterial, in: Capsule())
@@ -1330,7 +1425,7 @@ struct CompanionVideoDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .top, spacing: 8) {
                         Text(video.title)
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(VHotpotTheme.detailTitleFont)
                             .foregroundStyle(VHotpotTheme.primaryText)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button {
@@ -1342,6 +1437,7 @@ struct CompanionVideoDetailView: View {
                                 .foregroundStyle(VHotpotTheme.accent)
                                 .padding(6)
                         }
+                        .disabled(!fullDetailReady || busy)
                         .accessibilityLabel("Rename video title")
                     }
 
@@ -1377,8 +1473,8 @@ struct CompanionVideoDetailView: View {
                     .controlSize(.large)
                 }
 
-                // Adaptive 2-column split on wide iPads, single column stack on iPhone
-                if horizontalSizeClass == .regular {
+                // Adaptive 2-column split only when detail pane actually has >=720pt width
+                if detailGeo.size.width >= 720 {
                     HStack(alignment: .top, spacing: 16) {
                         VStack(alignment: .leading, spacing: 14) {
                             secondaryVisualsCard
@@ -1424,6 +1520,8 @@ struct CompanionVideoDetailView: View {
                 .padding(.top, 6)
             }
             .padding(16)
+        }
+        .scrollDismissesKeyboard(.interactively)
         }
         .background(LiquidGlassAmbientBackground())
         .navigationTitle("Video Details")
@@ -1519,10 +1617,13 @@ struct CompanionVideoDetailView: View {
                 Button {
                     Task { await resyncFolderMedia() }
                 } label: {
-                    Label("Scan Folder", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Rescan", systemImage: "arrow.triangle.2.circlepath")
                         .font(.caption2)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(busy)
             }
 
@@ -1573,15 +1674,19 @@ struct CompanionVideoDetailView: View {
         let cands = video.thumbnail_candidates ?? []
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Face Thumbnails (\(cands.count))")
+                Text("Thumbnails (\(cands.count))")
                     .font(.headline)
                     .foregroundStyle(VHotpotTheme.primaryText)
+                    .lineLimit(1)
                 Spacer()
                 if video.thumbnail_locked == true {
                     Button("Unlock") {
                         Task { await unlockAutoThumbnail() }
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .tint(VHotpotTheme.accent)
                     .font(.caption)
                     .disabled(busy)
@@ -1590,6 +1695,9 @@ struct CompanionVideoDetailView: View {
                     Task { await findBetterThumbs() }
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .tint(VHotpotTheme.accent)
                 .font(.caption)
                 .disabled(busy || video.thumbnail_search_exhausted == true)
@@ -1638,6 +1746,7 @@ struct CompanionVideoDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(VHotpotTheme.accent)
+                .disabled(!fullDetailReady || busy)
                 Spacer()
                 Button("Re-analyze tags") {
                     Task { await reanalyzeTags() }
@@ -1656,11 +1765,13 @@ struct CompanionVideoDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(video.rating == r.rawValue ? VHotpotTheme.accent : .secondary)
+                        .disabled(!fullDetailReady || busy)
                     }
                     Button("Unrated") {
                         Task { await patchVideo(["rating": NSNull()]) }
                     }
                     .buttonStyle(.bordered)
+                    .disabled(!fullDetailReady || busy)
                 }
             }
         }
@@ -1683,9 +1794,10 @@ struct CompanionVideoDetailView: View {
                         .foregroundStyle(VHotpotTheme.accent)
                 }
                 .padding(10)
-                .background(VHotpotTheme.outerStroke)
+                .background(VHotpotTheme.chipFill)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+            .disabled(!fullDetailReady || busy)
             if let cast = video.cast_matches, !cast.isEmpty {
                 ForEach(cast) { cm in
                     NavigationLink(destination: CompanionActressDetailView(actressId: cm.actress_id, onMutated: {
@@ -1736,10 +1848,11 @@ struct CompanionVideoDetailView: View {
                                 .font(.caption)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(t.source == "manual" ? VHotpotTheme.accent.opacity(0.16) : VHotpotTheme.outerStroke)
+                                .background(t.source == "manual" ? VHotpotTheme.accent.opacity(0.16) : VHotpotTheme.chipFill)
                                 .foregroundStyle(VHotpotTheme.primaryText)
                                 .clipShape(Capsule())
                             }
+                            .disabled(!fullDetailReady || busy)
                         }
                     }
                 }
@@ -1750,7 +1863,7 @@ struct CompanionVideoDetailView: View {
                 Button("Add") { Task { await addManualTag() } }
                     .buttonStyle(.bordered)
                     .tint(VHotpotTheme.accent)
-                    .disabled(newTagText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!fullDetailReady || busy || newTagText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if let rej = video.rejected_tags, !rej.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1798,43 +1911,62 @@ struct CompanionVideoDetailView: View {
 
     private func loadFullDetail() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        detailSeq += 1
+        let seq = detailSeq
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        let videoId = video.id
         do {
             let det: VideoDetailResponse = try await client.request(
-                path: "/api/videos/\(video.id)", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(videoId)", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard !Task.isCancelled, seq == detailSeq, appState.activeProfile == profile, appState.sessionEpoch == epoch, video.id == videoId else { return }
             self.video = det.video
+            self.fullDetailReady = true
         } catch {
+            guard !Task.isCancelled, seq == detailSeq, appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func patchVideo(_ dict: [String: Any]) async {
-        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        guard !busy, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        let videoId = video.id
+        busy = true
+        defer { busy = false }
         do {
             let body = try JSONSerialization.data(withJSONObject: dict)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)", method: "PATCH", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(videoId)", method: "PATCH", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch, video.id == videoId else { return }
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func reanalyzeTags() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         busy = true
         defer { busy = false }
         do {
             struct ReResp: Decodable, Sendable { let models_used: [String] }
             let res: ReResp = try await client.request(
-                path: "/api/videos/\(video.id)/reanalyze-tags", method: "POST", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/reanalyze-tags", method: "POST", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusNotice = "Re-analyzed using \(res.models_used.joined(separator: " → "))."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1842,17 +1974,21 @@ struct CompanionVideoDetailView: View {
 
     private func findBetterThumbs() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         busy = true
         defer { busy = false }
         do {
             struct ThumbRes: Decodable, Sendable { let added_candidates: Int; let exhausted: Bool; let message: String? }
             let res: ThumbRes = try await client.request(
-                path: "/api/videos/\(video.id)/thumbnails/find-better", method: "POST", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/thumbnails/find-better", method: "POST", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusNotice = res.exhausted ? (res.message ?? "Timeline search exhausted.") : "Added \(res.added_candidates) new face candidates."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1860,15 +1996,19 @@ struct CompanionVideoDetailView: View {
 
     private func selectCandidate(_ cid: Int) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["candidate_id": cid])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/thumbnails/select", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/thumbnails/select", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusNotice = "Thumbnail updated."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1876,17 +2016,21 @@ struct CompanionVideoDetailView: View {
 
     private func unlockAutoThumbnail() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         busy = true
         defer { busy = false }
         do {
             let body = try JSONSerialization.data(withJSONObject: ["unlock": true])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/thumbnails/select", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/thumbnails/select", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusNotice = "Automatic thumbnail selection unlocked."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1894,6 +2038,8 @@ struct CompanionVideoDetailView: View {
 
     private func resyncFolderMedia() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         busy = true
         defer { busy = false }
         do {
@@ -1904,14 +2050,16 @@ struct CompanionVideoDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             evictVideoMediaCache()
             statusNotice = "Rescanned video folder for screenshot sheets."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1919,34 +2067,45 @@ struct CompanionVideoDetailView: View {
 
     private func generateSheet() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         busy = true
         defer { busy = false }
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/sheet/generate", method: "POST", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/sheet/generate", method: "POST", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             evictVideoMediaCache()
             statusNotice = "Screenshot sheet generated."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
     }
 
     private func moveActress(_ targetId: Int?) async {
-        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        // List rows can lack the actress, so wait for the full record before replacing it.
+        guard fullDetailReady, !busy, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        busy = true
+        defer { busy = false }
         do {
             var payload: [String: Any] = ["separate_from_current": true]
             payload["target_actress_id"] = targetId.map { $0 as Any } ?? NSNull()
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/move-actress", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/move-actress", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1954,16 +2113,21 @@ struct CompanionVideoDetailView: View {
 
     private func addManualTag() async {
         let trimmed = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        guard fullDetailReady, !busy, !trimmed.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        let videoId = video.id
         do {
             let body = try JSONSerialization.data(withJSONObject: ["tag": trimmed])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/tags", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(videoId)/tags", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch, video.id == videoId else { return }
             newTagText = ""
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1977,14 +2141,18 @@ struct CompanionVideoDetailView: View {
 
     private func removeOrRejectTag(_ tag: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         let enc = queryEncodedTag(tag)
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/tags?tag=\(enc)", method: "DELETE", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/tags?tag=\(enc)", method: "DELETE", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -1992,15 +2160,19 @@ struct CompanionVideoDetailView: View {
 
     private func restoreRejectedTag(_ tag: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         let enc = queryEncodedTag(tag)
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/\(video.id)/tags/restore?tag=\(enc)", method: "POST", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/\(video.id)/tags/restore?tag=\(enc)", method: "POST", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusNotice = "Restored keyword \"\(tag)\"."
             await loadFullDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -2008,6 +2180,8 @@ struct CompanionVideoDetailView: View {
 
     private func deleteVideo(deleteFile: Bool, permanent: Bool) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let payload: [String: Any] = [
                 "video_id": video.id,
@@ -2017,15 +2191,17 @@ struct CompanionVideoDetailView: View {
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/files/delete-video", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/files/delete-video", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             evictVideoMediaCache()
-            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                 appState.handleAPIError(authErr)
             }
             onMutated()
             dismiss()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusNotice = error.localizedDescription
         }
@@ -2065,6 +2241,13 @@ struct CompanionActressesView: View {
     @State private var namedReview: SuggestedMergeDTO?
     @State private var reviewActiveCropA: String?
     @State private var reviewActiveCropB: String?
+    @State private var splitActressId: Int?
+    @State private var splitPreview: SplitPreviewResponse?
+    @State private var showSplitSheet = false
+    @State private var splitBusy = false
+    @State private var pendingPartlySame: SuggestedMergeDTO?
+    @State private var splitProfile: CompanionProfile = .default
+    @State private var splitEpoch: Int = 1
     @State private var reviewCount = 0
     @State private var reviewMergedCount = 0
     @State private var reviewDifferentCount = 0
@@ -2078,11 +2261,12 @@ struct CompanionActressesView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 8) {
-                HStack {
-                    Text("\(total) named and unnamed face groups")
-                        .font(.caption)
+                HStack(spacing: 8) {
+                    Text("\(total) groups")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(VHotpotTheme.mutedSage)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     if pendingTotal + skippedTotal > 0 || reviewLoadFailed {
                         Button {
                             reviewIndex = 0
@@ -2098,23 +2282,33 @@ struct CompanionActressesView: View {
                             showReviewSheet = true
                             Task { await loadSuggestedMerges() }
                         } label: {
-                            Label(reviewLoadFailed ? "Reload Close Matches" : "Review Close Matches (\(pendingTotal + skippedTotal))", systemImage: "person.2.crop.square.stack")
+                            Label(reviewLoadFailed ? "Reload Reviews" : "Review (\(pendingTotal + skippedTotal))", systemImage: "person.2.crop.square.stack")
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                         .buttonBorderShape(.capsule)
                         .tint(VHotpotTheme.accent)
                         .font(.caption)
                     }
-                    if !mergeSelectedIds.isEmpty {
+                }
+
+                if !mergeSelectedIds.isEmpty {
+                    HStack(spacing: 8) {
                         Button("Merge selected (\(mergeSelectedIds.count)/2)") {
                             pendingMergeIds = mergeSelectedIds
                             showMergeConfirm = true
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .lineLimit(1)
                         .buttonBorderShape(.capsule)
                         .tint(VHotpotTheme.accent)
                         .font(.caption)
                         .disabled(mergeSelectedIds.count != 2 || mergeBusy)
+
+                        Spacer()
 
                         Button("Clear") {
                             mergeSelectedIds.removeAll()
@@ -2150,19 +2344,16 @@ struct CompanionActressesView: View {
                     .overlay(Capsule().strokeBorder(VHotpotTheme.outerStroke, lineWidth: 0.75))
 
                     Toggle(isOn: $favoritesOnly) {
-                        Label("Favorites", systemImage: favoritesOnly ? "heart.fill" : "heart")
+                        Label("Favs", systemImage: favoritesOnly ? "heart.fill" : "heart")
+                            .lineLimit(1)
                     }
                     .toggleStyle(.button)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                     .font(.caption)
                     .tint(favoritesOnly ? VHotpotTheme.favoriteRose : VHotpotTheme.accent)
                     .onChange(of: favoritesOnly) { _, _ in page = 1; Task { await load() } }
                     .onChange(of: appState.hideMaleCostarGroups) { _, _ in page = 1; Task { await load() } }
-
-                    Picker("Per Page", selection: $pageSize) {
-                        ForEach([24, 48, 100, 200], id: \.self) { ps in Text("\(ps)/pg").tag(ps) }
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: pageSize) { _, _ in page = 1; Task { await load() } }
                 }
 
                 HStack(spacing: 8) {
@@ -2183,6 +2374,12 @@ struct CompanionActressesView: View {
                     .onChange(of: sortBy) { _, _ in page = 1; Task { await load() } }
 
                     Spacer(minLength: 0)
+
+                    Picker("Per Page", selection: $pageSize) {
+                        ForEach([24, 48, 100, 200], id: \.self) { ps in Text("\(ps)/pg").tag(ps) }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: pageSize) { _, _ in page = 1; Task { await load() } }
                 }
                 .font(.caption)
 
@@ -2273,7 +2470,68 @@ struct CompanionActressesView: View {
         } message: {
             Text("The two selected actress cards and their videos will be combined into one identity.")
         }
-        .sheet(isPresented: $showReviewSheet, onDismiss: { namedReview = nil }) {
+        .sheet(isPresented: $showSplitSheet, onDismiss: {
+            splitPreview = nil
+            splitActressId = nil
+        }) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if splitBusy && splitPreview == nil {
+                            ProgressView("Loading split preview…")
+                        } else if let preview = splitPreview {
+                            if !preview.can_split {
+                                Text(preview.reason ?? "No distinct groups found.")
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("vHotpot found \(preview.clusters.count) face groups. The largest anchored group stays on this actress.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                ForEach(Array(preview.clusters.enumerated()), id: \.offset) { _, cluster in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(cluster.label).font(.headline)
+                                        Text("\(cluster.video_count) videos · intra similarity \(String(format: "%.3f", cluster.intra_similarity))")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .liquidGlassCard(cornerRadius: 12)
+                                }
+                                Button {
+                                    Task { await confirmSplit() }
+                                } label: {
+                                    Text(splitBusy ? "Splitting…" : "Confirm split")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(splitBusy)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .navigationTitle("Split actress")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") {
+                            showSplitSheet = false
+                            splitPreview = nil
+                            splitActressId = nil
+                        }
+                        .disabled(splitBusy)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showReviewSheet, onDismiss: {
+            namedReview = nil
+            if let pair = pendingPartlySame {
+                pendingPartlySame = nil
+                Task { await openPartlySame(pair) }
+            }
+        }) {
             NavigationStack {
                 ScrollView {
                     VStack(spacing: 16) {
@@ -2327,64 +2585,79 @@ struct CompanionActressesView: View {
                             let previewB = reviewActiveCropB ?? extraB.first
 
                             Text("Pair \(idx + 1) of \(suggestedMerges.count) · Page \(reviewPage) of \(reviewPages) · Similarity \(String(format: "%.3f", pair.score))")
-                                .font(.caption.weight(.medium))
+                                .font(.caption.weight(.medium).monospacedDigit())
                                 .foregroundStyle(VHotpotTheme.mutedSage)
+                                .multilineTextAlignment(.center)
                             Text(pair.reason_label ?? pair.reason)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                            if let compare = pair.compare_pairs, !compare.isEmpty {
-                                VStack(spacing: 6) {
-                                    ForEach(Array(compare.enumerated()), id: \.offset) { _, row in
-                                        HStack(spacing: 8) {
-                                            AuthenticatedRemoteImage(
-                                                path: row.crop_a.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                                contentMode: .fill,
-                                                alignment: .top
-                                            )
-                                            .frame(width: 56, height: 56)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                            AuthenticatedRemoteImage(
-                                                path: row.crop_b.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                                contentMode: .fill,
-                                                alignment: .top
-                                            )
-                                            .frame(width: 56, height: 56)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                            HStack(alignment: .top, spacing: 12) {
+                                AuthenticatedRemoteImage(
+                                    path: previewA.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                    contentMode: .fill,
+                                    alignment: .top
+                                )
+                                .aspectRatio(1, contentMode: .fit)
+                                .frame(maxWidth: 168)
+                                .background(VHotpotTheme.cinemaWell)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .frame(maxWidth: .infinity)
+
+                                AuthenticatedRemoteImage(
+                                    path: previewB.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                    contentMode: .fill,
+                                    alignment: .top
+                                )
+                                .aspectRatio(1, contentMode: .fit)
+                                .frame(maxWidth: 168)
+                                .background(VHotpotTheme.cinemaWell)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 40)
+                                    .onEnded { value in
+                                        guard !reviewResolveBusy else { return }
+                                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                                        if value.translation.width > 60 {
+                                            if pair.named_a == true && pair.named_b == true && pair.name_a != pair.name_b {
+                                                namedReview = pair
+                                            } else {
+                                                Task { await resolveSuggestedMerge(pair, action: "same_person") }
+                                            }
+                                        } else if value.translation.width < -60 {
+                                            Task { await resolveSuggestedMerge(pair, action: "different") }
                                         }
                                     }
-                                }
-                            }
+                            )
 
-                            HStack(alignment: .top, spacing: 14) {
+                            // Crop strips sit outside the swipe gesture subtree so scrolling crops never triggers Same/Different.
+                            HStack(alignment: .top, spacing: 12) {
                                 VStack(spacing: 6) {
-                                    AuthenticatedRemoteImage(
-                                        path: previewA.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                        contentMode: .fill,
-                                        alignment: .top
-                                    )
-                                    .frame(width: 132, height: 132)
-                                    .background(VHotpotTheme.cinemaWell)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
                                     if extraA.count > 1 {
-                                        HStack(spacing: 4) {
-                                            ForEach(extraA, id: \.self) { crop in
-                                                Button {
-                                                    reviewActiveCropA = crop
-                                                } label: {
-                                                    AuthenticatedRemoteImage(
-                                                        path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
-                                                        contentMode: .fill,
-                                                        alignment: .top
-                                                    )
-                                                    .frame(width: 30, height: 30)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                                    .overlay(
-                                                        RoundedRectangle(cornerRadius: 6)
-                                                            .stroke(previewA == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
-                                                    )
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 4) {
+                                                ForEach(extraA, id: \.self) { crop in
+                                                    Button {
+                                                        reviewActiveCropA = crop
+                                                    } label: {
+                                                        AuthenticatedRemoteImage(
+                                                            path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
+                                                            contentMode: .fill,
+                                                            alignment: .top
+                                                        )
+                                                        .frame(width: 30, height: 30)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 6)
+                                                                .stroke(previewA == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
+                                                        )
+                                                    }
+                                                    .buttonStyle(.plain)
                                                 }
-                                                .buttonStyle(.plain)
                                             }
                                         }
                                     }
@@ -2392,7 +2665,7 @@ struct CompanionActressesView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .lineLimit(1)
                                     Text("\(pair.videos_a) \(pair.videos_a == 1 ? "video" : "videos")")
-                                        .font(.caption2)
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundStyle(VHotpotTheme.mutedSage)
                                     let sourcea = pair.crop_videos_a?[previewA ?? ""]
                                     if let va = sourcea ?? pair.video_a {
@@ -2405,33 +2678,27 @@ struct CompanionActressesView: View {
                                 .frame(maxWidth: .infinity)
 
                                 VStack(spacing: 6) {
-                                    AuthenticatedRemoteImage(
-                                        path: previewB.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                        contentMode: .fill,
-                                        alignment: .top
-                                    )
-                                    .frame(width: 132, height: 132)
-                                    .background(VHotpotTheme.cinemaWell)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
                                     if extraB.count > 1 {
-                                        HStack(spacing: 4) {
-                                            ForEach(extraB, id: \.self) { crop in
-                                                Button {
-                                                    reviewActiveCropB = crop
-                                                } label: {
-                                                    AuthenticatedRemoteImage(
-                                                        path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
-                                                        contentMode: .fill,
-                                                        alignment: .top
-                                                    )
-                                                    .frame(width: 30, height: 30)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                                    .overlay(
-                                                        RoundedRectangle(cornerRadius: 6)
-                                                            .stroke(previewB == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
-                                                    )
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 4) {
+                                                ForEach(extraB, id: \.self) { crop in
+                                                    Button {
+                                                        reviewActiveCropB = crop
+                                                    } label: {
+                                                        AuthenticatedRemoteImage(
+                                                            path: "/api/assets/\(appState.activeProfile.rawValue)/\(crop)",
+                                                            contentMode: .fill,
+                                                            alignment: .top
+                                                        )
+                                                        .frame(width: 30, height: 30)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 6)
+                                                                .stroke(previewB == crop ? VHotpotTheme.accent : Color.clear, lineWidth: 2)
+                                                        )
+                                                    }
+                                                    .buttonStyle(.plain)
                                                 }
-                                                .buttonStyle(.plain)
                                             }
                                         }
                                     }
@@ -2439,7 +2706,7 @@ struct CompanionActressesView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .lineLimit(1)
                                     Text("\(pair.videos_b) \(pair.videos_b == 1 ? "video" : "videos")")
-                                        .font(.caption2)
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundStyle(VHotpotTheme.mutedSage)
                                     let sourceb = pair.crop_videos_b?[previewB ?? ""]
                                     if let vb = sourceb ?? pair.video_b {
@@ -2461,6 +2728,7 @@ struct CompanionActressesView: View {
                                     }
                                 } label: {
                                     Text("Same Person")
+                                        .lineLimit(1)
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -2472,6 +2740,8 @@ struct CompanionActressesView: View {
                                         Task { await resolveSuggestedMerge(pair, action: "different") }
                                     } label: {
                                         Text("Different People")
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
                                             .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.bordered)
@@ -2480,33 +2750,56 @@ struct CompanionActressesView: View {
                                     Button {
                                         Task { await resolveSuggestedMerge(pair, action: reviewingSkipped ? "restore" : "skip") }
                                     } label: {
-                                        Text(reviewingSkipped ? "Return to Pending" : "Not Sure")
+                                        Text(reviewingSkipped ? "Return Pending" : "Not Sure")
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
                                             .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.bordered)
                                     .disabled(reviewResolveBusy)
                                 }
-                                Button("Partly the same") {
+                                Button {
+                                    pendingPartlySame = pair
                                     showReviewSheet = false
+                                } label: {
+                                    Text("Partly the same")
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.bordered)
-                                .disabled(reviewResolveBusy)
+                                .disabled(reviewResolveBusy || splitBusy)
                             }
-                            .gesture(
-                                DragGesture(minimumDistance: 40)
-                                    .onEnded { value in
-                                        guard !reviewResolveBusy else { return }
-                                        if value.translation.width > 60 {
-                                            if pair.named_a == true && pair.named_b == true && pair.name_a != pair.name_b {
-                                                namedReview = pair
-                                            } else {
-                                                Task { await resolveSuggestedMerge(pair, action: "same_person") }
+                            if let compare = pair.compare_pairs, !compare.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Pose-matched comparisons")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(VHotpotTheme.mutedSage)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 10) {
+                                            ForEach(Array(compare.enumerated()), id: \.offset) { _, row in
+                                                HStack(spacing: 4) {
+                                                    AuthenticatedRemoteImage(
+                                                        path: row.crop_a.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                                        contentMode: .fill,
+                                                        alignment: .top
+                                                    )
+                                                    .frame(width: 52, height: 52)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                                    AuthenticatedRemoteImage(
+                                                        path: row.crop_b.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                                                        contentMode: .fill,
+                                                        alignment: .top
+                                                    )
+                                                    .frame(width: 52, height: 52)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                                }
+                                                .padding(4)
+                                                .background(VHotpotTheme.chipFill, in: RoundedRectangle(cornerRadius: 10))
                                             }
-                                        } else if value.translation.width < -60 {
-                                            Task { await resolveSuggestedMerge(pair, action: "different") }
                                         }
                                     }
-                            )
+                                }
+                            }
                             HStack {
                                 Button("Previous") {
                                     if idx == 0 { changeReviewPage(reviewPage - 1, last: true) }
@@ -2525,6 +2818,7 @@ struct CompanionActressesView: View {
                                     Task { await undoLastReview() }
                                 }
                                 .font(.caption)
+                                .disabled(reviewResolveBusy)
                             }
                             if reviewCount > 0 {
                                 Text("\(reviewCount) reviewed · \(reviewMergedCount) merged · \(reviewDifferentCount) different · \(reviewSkippedCount) skipped")
@@ -2579,7 +2873,7 @@ struct CompanionActressesView: View {
             }
         }
         .onChange(of: appState.syncStore.dataVersion) { _, _ in
-            guard appState.syncStore.isHydrated else { return }
+            guard appState.syncStore.isHydrated, appState.syncStore.catalogueProfile == appState.activeProfile else { return }
             let local = appState.syncStore.queryActresses(
                 q: searchQuery,
                 favoritesOnly: favoritesOnly,
@@ -2589,6 +2883,7 @@ struct CompanionActressesView: View {
                 pageSize: pageSize,
                 hideMaleCostars: appState.hideMaleCostarGroups
             )
+            if page > local.totalPages { page = local.totalPages }
             self.actresses = local.items
             self.totalPages = local.totalPages
             self.total = local.total
@@ -2600,6 +2895,8 @@ struct CompanionActressesView: View {
             self.actresses = []
             self.sources = []
             self.mergeSelectedIds = []
+            self.pendingMergeIds = []
+            self.lastReviewHistoryID = nil
             reviewRequest += 1
             reviewingSkipped = false
             pendingTotal = 0
@@ -2656,7 +2953,8 @@ struct CompanionActressesView: View {
                         HStack {
                             Spacer()
                             Text("\(a.video_count) \(a.video_count == 1 ? "video" : "videos")")
-                                .font(.system(size: isSmall ? 9.5 : 10.5, weight: .semibold))
+                                .font(VHotpotTheme.numericBadgeFont)
+                                .lineLimit(1)
                                 .padding(.horizontal, isSmall ? 5 : 7)
                                 .padding(.vertical, 2.5)
                                 .background(.ultraThinMaterial, in: Capsule())
@@ -2720,11 +3018,13 @@ struct CompanionActressesView: View {
                     Button {
                         toggleMergeSelection(a.id)
                     } label: {
-                        Text(isSelectedForMerge ? (isSmall ? "Selected" : "Selected for merge") : (isSmall ? "Merge" : "Select to merge"))
-                            .font(.system(size: isSmall ? 9.5 : 10.5, weight: .medium))
+                        Text(isSelectedForMerge ? "Selected" : "Merge")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, isSmall ? 6 : 8)
                             .padding(.vertical, 3)
-                            .background(isSelectedForMerge ? VHotpotTheme.accent : VHotpotTheme.outerStroke)
+                            .background(isSelectedForMerge ? VHotpotTheme.accent : VHotpotTheme.chipFill)
                             .foregroundStyle(isSelectedForMerge ? Color.white : VHotpotTheme.primaryText)
                             .clipShape(Capsule())
                     }
@@ -2790,26 +3090,34 @@ struct CompanionActressesView: View {
 
     private func toggleFavorite(_ a: ActressDTO) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["is_favorite": !a.is_favorite])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/actresses/\(a.id)", method: "PATCH", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/actresses/\(a.id)", method: "PATCH", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await load(forceSync: true)
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func renameActress(_ id: Int, name: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["name": name])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/actresses/\(id)", method: "PATCH", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/actresses/\(id)", method: "PATCH", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await load(forceSync: true)
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -2826,6 +3134,8 @@ struct CompanionActressesView: View {
     private func mergeSelected() async {
         let ids = pendingMergeIds.count == 2 ? pendingMergeIds : mergeSelectedIds
         guard !mergeBusy, ids.count == 2, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         mergeBusy = true
         defer { mergeBusy = false }
         do {
@@ -2834,14 +3144,94 @@ struct CompanionActressesView: View {
                 "absorbed_id": ids[1]
             ])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/actresses/merge", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/actresses/merge", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             mergeSelectedIds.removeAll()
             pendingMergeIds.removeAll()
             notice = "Merged selected actresses."
             await load(forceSync: true)
             await loadSuggestedMerges()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func openPartlySame(_ pair: SuggestedMergeDTO) async {
+        let actressId = pair.videos_a >= pair.videos_b ? pair.actress_a : pair.actress_b
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        splitBusy = true
+        splitActressId = actressId
+        splitPreview = nil
+        splitProfile = profile
+        splitEpoch = epoch
+        showSplitSheet = true
+        defer { splitBusy = false }
+        do {
+            let preview: SplitPreviewResponse = try await client.request(
+                path: "/api/actresses/\(actressId)/split-preview",
+                sessionToken: tok,
+                profile: profile,
+                epoch: epoch
+            )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else {
+                showSplitSheet = false
+                splitActressId = nil
+                splitPreview = nil
+                return
+            }
+            splitPreview = preview
+        } catch {
+            showSplitSheet = false
+            splitActressId = nil
+            splitPreview = nil
+            appState.handleAPIError(error)
+        }
+    }
+
+    private func confirmSplit() async {
+        guard let actressId = splitActressId, let preview = splitPreview, preview.can_split else { return }
+        guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        guard appState.activeProfile == splitProfile, appState.sessionEpoch == splitEpoch else { return }
+        splitBusy = true
+        defer { splitBusy = false }
+        do {
+            let clusters: [[String: Any]] = preview.clusters.map { cluster in
+                [
+                    "video_ids": cluster.video_ids,
+                    "video_count": cluster.video_count,
+                    "intra_similarity": cluster.intra_similarity,
+                    "sample_crops": cluster.sample_crops,
+                    "contains_locked": cluster.contains_locked,
+                    "contains_cover": cluster.contains_cover,
+                    "keep_primary": cluster.keep_primary,
+                    "label": cluster.label,
+                ]
+            }
+            let body = try JSONSerialization.data(withJSONObject: [
+                "clusters": clusters,
+                "write_exclusions": true,
+            ])
+            let _: IgnoredJSONResponse = try await client.request(
+                path: "/api/actresses/\(actressId)/split",
+                method: "POST",
+                body: body,
+                sessionToken: tok,
+                profile: splitProfile,
+                epoch: splitEpoch
+            )
+            guard appState.activeProfile == splitProfile, appState.sessionEpoch == splitEpoch else { return }
+            showSplitSheet = false
+            splitPreview = nil
+            splitActressId = nil
+            notice = "Actress split into separate groups."
+            await load(forceSync: true)
+            await loadSuggestedMerges()
+        } catch {
+            guard appState.activeProfile == splitProfile, appState.sessionEpoch == splitEpoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -2904,7 +3294,11 @@ struct CompanionActressesView: View {
     }
 
     private func undoLastReview() async {
-        guard let historyID = lastReviewHistoryID, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        guard !reviewResolveBusy, let historyID = lastReviewHistoryID, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        reviewResolveBusy = true
+        defer { reviewResolveBusy = false }
         do {
             let body = try JSONSerialization.data(withJSONObject: ["history_id": historyID])
             let _: IgnoredJSONResponse = try await client.request(
@@ -2912,14 +3306,16 @@ struct CompanionActressesView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             lastReviewHistoryID = nil
             await loadSuggestedMerges()
             await load(forceSync: true)
         } catch {
-            reviewLoadFailed = true
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            appState.handleAPIError(error)
         }
     }
 
@@ -2947,8 +3343,8 @@ struct CompanionActressesView: View {
                 profile: appState.activeProfile,
                 epoch: appState.sessionEpoch
             )
-            lastReviewHistoryID = resolved.history_id
             guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            lastReviewHistoryID = resolved.history_id
             if action != "restore" { reviewCount += 1 }
             if action == "same_person" { reviewMergedCount += 1 }
             else if action == "different" { reviewDifferentCount += 1 }
@@ -2968,9 +3364,11 @@ struct CompanionActressesView: View {
 
     private func load(forceSync: Bool = false) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
 
         // Fast path: 0ms local query from persistent delta-synced snapshot!
-        if appState.syncStore.isHydrated {
+        if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
             let local = appState.syncStore.queryActresses(
                 q: searchQuery,
                 favoritesOnly: favoritesOnly,
@@ -2980,6 +3378,7 @@ struct CompanionActressesView: View {
                 pageSize: pageSize,
                 hideMaleCostars: appState.hideMaleCostarGroups
             )
+            if page > local.totalPages { page = local.totalPages }
             self.actresses = local.items
             self.totalPages = local.totalPages
             self.total = local.total
@@ -2991,16 +3390,16 @@ struct CompanionActressesView: View {
                 client: client,
                 paths: prefPaths,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch,
+                profile: profile,
+                epoch: epoch,
                 maxPixelSize: 320
             )
             if forceSync {
-                if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                     appState.handleAPIError(authErr)
                     return
                 }
-                if appState.syncStore.isHydrated {
+                if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
                     let refreshed = appState.syncStore.queryActresses(
                         q: searchQuery,
                         favoritesOnly: favoritesOnly,
@@ -3010,6 +3409,7 @@ struct CompanionActressesView: View {
                         pageSize: pageSize,
                         hideMaleCostars: appState.hideMaleCostarGroups
                     )
+                    if page > refreshed.totalPages { page = refreshed.totalPages }
                     self.actresses = refreshed.items
                     self.totalPages = refreshed.totalPages
                     self.total = refreshed.total
@@ -3021,11 +3421,11 @@ struct CompanionActressesView: View {
                 let shouldSync = appState.syncStore.lastSyncedAt.map { Date().timeIntervalSince($0) >= 15 } ?? true
                 if shouldSync {
                     Task {
-                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+                        if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                             appState.handleAPIError(authErr)
                             return
                         }
-                        if appState.syncStore.isHydrated {
+                        if appState.syncStore.isHydrated && appState.syncStore.catalogueProfile == appState.activeProfile {
                             let refreshed = appState.syncStore.queryActresses(
                                 q: searchQuery,
                                 favoritesOnly: favoritesOnly,
@@ -3035,6 +3435,7 @@ struct CompanionActressesView: View {
                                 pageSize: pageSize,
                                 hideMaleCostars: appState.hideMaleCostarGroups
                             )
+                            if page > refreshed.totalPages { page = refreshed.totalPages }
                             self.actresses = refreshed.items
                             self.totalPages = refreshed.totalPages
                             self.total = refreshed.total
@@ -3064,11 +3465,12 @@ struct CompanionActressesView: View {
         guard let path = comps.string else { return }
         do {
             async let srcFetch: SourcesResponse? = try? client.request(
-                path: "/api/sources", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/sources", sessionToken: tok, profile: profile, epoch: epoch
             )
             let res: ActressesPageResponse = try await client.request(
-                path: path, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: path, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.actresses = res.items
             self.totalPages = res.total_pages
             self.total = res.total
@@ -3078,11 +3480,14 @@ struct CompanionActressesView: View {
                 client: client,
                 paths: prefPaths,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch,
+                profile: profile,
+                epoch: epoch,
                 maxPixelSize: 320
             )
-        } catch { appState.handleAPIError(error) }
+        } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            appState.handleAPIError(error)
+        }
     }
 
     private struct FaceJobResponse: Decodable, Sendable {
@@ -3091,15 +3496,19 @@ struct CompanionActressesView: View {
 
     private func trigger(_ path: String, bodyDict: [String: Any] = ["blocking": false]) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: bodyDict)
             let result: FaceJobResponse = try await client.request(
-                path: path, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: path, method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = result.paused == true
                 ? "Scan queued. Resume the paused queue in Job Status on the PC."
                 : "Face job queued — check Job Status."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -3137,32 +3546,52 @@ struct CompanionFoldersView: View {
                         }
                         Text("PC path: \(s.path)").font(.caption2).foregroundStyle(.secondary)
                         Text("\(s.video_count) videos").font(.caption).foregroundStyle(VHotpotTheme.mutedSage)
-                        HStack(spacing: 8) {
-                            if s.status == "offline" {
-                                Button("Reconnect") { Task { await reconnect(s.id) } }
-                                    .buttonStyle(.borderedProminent)
-                                    .buttonBorderShape(.capsule)
-                                    .tint(VHotpotTheme.accent)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                if s.status == "offline" {
+                                    Button("Reconnect") { Task { await reconnect(s.id) } }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .buttonBorderShape(.capsule)
+                                        .tint(VHotpotTheme.accent)
+                                        .font(.caption)
+                                    Button("Change Path") {
+                                        reconnectPath = s.path
+                                        reconnectTarget = s
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .font(.caption)
-                                Button("Change Path") {
-                                    reconnectPath = s.path
-                                    reconnectTarget = s
                                 }
-                                .buttonStyle(.bordered)
-                                .font(.caption)
+                                Button("Scan New") { Task { await scan("/api/scan/incremental", sourceId: s.id) } }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .font(.caption)
+                                Button("Refresh Thumbs") { Task { await refreshThumbnails(sourceId: s.id) } }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .font(.caption)
+                                Button("Rescan All") { Task { await scan("/api/scan/full", sourceId: s.id) } }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .font(.caption)
+                                Button("Delete", role: .destructive) { folderToDelete = s }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .font(.caption)
                             }
-                            Button("Scan New") { Task { await scan("/api/scan/incremental", sourceId: s.id) } }
-                                .buttonStyle(.bordered)
-                                .font(.caption)
-                            Button("Refresh Thumbnails") { Task { await refreshThumbnails(sourceId: s.id) } }
-                                .buttonStyle(.bordered)
-                                .font(.caption)
-                            Button("Rescan All") { Task { await scan("/api/scan/full", sourceId: s.id) } }
-                                .buttonStyle(.bordered)
-                                .font(.caption)
-                            Button("Delete", role: .destructive) { folderToDelete = s }
-                                .buttonStyle(.bordered)
-                                .font(.caption)
                         }
                     }
                     .padding(.vertical, 3)
@@ -3245,16 +3674,22 @@ struct CompanionFoldersView: View {
 
     private func load() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
-            let res: SourcesResponse = try await client.request(path: "/api/sources", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch)
+            let res: SourcesResponse = try await client.request(path: "/api/sources", sessionToken: tok, profile: profile, epoch: epoch)
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.sources = res.sources
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
         do {
-            let ures: UnreadableVideosResponse = try await client.request(path: "/api/videos/unreadable", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch)
+            let ures: UnreadableVideosResponse = try await client.request(path: "/api/videos/unreadable", sessionToken: tok, profile: profile, epoch: epoch)
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.unreadable = ures.items
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -3262,51 +3697,65 @@ struct CompanionFoldersView: View {
     private func addFolder() async {
         let p = newFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !p.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["path": p])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/sources", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/sources", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Added folder: \(p)"
             await load()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func reconnect(_ id: Int, newPath: String? = nil) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             var payload: [String: Any] = [:]
             if let np = newPath, !np.isEmpty { payload["new_path"] = np }
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/sources/\(id)/reconnect", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/sources/\(id)/reconnect", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Source reconnected."
             await load()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func retryUnreadable() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let empty: [String: Any] = [:]
             let body = try JSONSerialization.data(withJSONObject: empty)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/videos/unreadable/retry", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/videos/unreadable/retry", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Retried unreadable files on PC."
             await load()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func deleteFolder(_ f: SourceFolderDTO, deleteFiles: Bool) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let payload: [String: Any] = [
                 "source_id": f.id,
@@ -3317,43 +3766,53 @@ struct CompanionFoldersView: View {
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/files/delete-folder", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/files/delete-folder", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             folderToDelete = nil
-            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                 appState.handleAPIError(authErr)
                 return
             }
             await load()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func scan(_ endpoint: String, sourceId: Int? = nil) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             var dict: [String: Any] = ["blocking": false]
             if let sourceId { dict["source_id"] = sourceId }
             let body = try JSONSerialization.data(withJSONObject: dict)
             let _: IgnoredJSONResponse = try await client.request(
-                path: endpoint, method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: endpoint, method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Scan job queued — check Job Status."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func refreshThumbnails(sourceId: Int) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["source_id": sourceId, "blocking": false])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/thumbnails/refresh", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/thumbnails/refresh", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Refreshing thumbnails. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -3384,11 +3843,17 @@ struct CompanionCollectionsView: View {
                 }
             }
             .onDelete { offsets in
-                for idx in offsets {
-                    let id = collections[idx].id
-                    Task { await deleteCollection(id) }
+                let ids = offsets.map { collections[$0].id }
+                let profile = appState.activeProfile
+                let epoch = appState.sessionEpoch
+                Task {
+                    for id in ids {
+                        // IDs belong to the library the swipe happened in.
+                        guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+                        await deleteCollection(id)
+                    }
+                    await load()
                 }
-                collections.remove(atOffsets: offsets)
             }
         }
         .scrollContentBackground(.hidden)
@@ -3404,23 +3869,31 @@ struct CompanionCollectionsView: View {
 
     private func load() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let res: CollectionsResponse = try await client.request(
-                path: "/api/collections", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/collections", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.collections = res.collections
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func deleteCollection(_ id: Int) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/collections/\(id)", method: "DELETE", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/collections/\(id)", method: "DELETE", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -3467,13 +3940,21 @@ struct CompanionDuplicatesView: View {
                                         HStack {
                                             Text(v.title).font(.subheadline.weight(.medium)).lineLimit(1)
                                             if g.suggestion.suggested_video_id == v.id {
-                                                Text("Suggested").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
-                                                    .background(VHotpotTheme.accent.opacity(0.14)).foregroundStyle(VHotpotTheme.accent).clipShape(Capsule())
+                                                Text("Suggested")
+                                                    .font(VHotpotTheme.badgeFont)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(VHotpotTheme.accent.opacity(0.14))
+                                                    .foregroundStyle(VHotpotTheme.accent)
+                                                    .clipShape(Capsule())
                                             }
                                         }
                                         Text("\(v.width ?? 0)×\(v.height ?? 0) · \(ByteCountFormatter.string(fromByteCount: v.size_bytes, countStyle: .file)) · \(v.ext.uppercased())")
-                                            .font(.caption2)
+                                            .font(.caption2.monospacedDigit())
                                             .foregroundStyle(VHotpotTheme.mutedSage)
+                                            .lineLimit(1)
                                         Text(v.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                 }
@@ -3483,7 +3964,7 @@ struct CompanionDuplicatesView: View {
                             } label: {
                                 Image(systemName: "trash")
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
                         }
                     }
                 }
@@ -3518,48 +3999,60 @@ struct CompanionDuplicatesView: View {
 
     private func load() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let res: DuplicatesResponse = try await client.request(
-                path: "/api/duplicates", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/duplicates", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.groups = res.groups
             self.exactCount = res.exact_count
             self.reencodeCount = res.reencode_count
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func indexDuplicates() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["blocking": false])
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/duplicates/index", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/duplicates/index", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             notice = "Duplicate indexing started on PC."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func deleteDup(_ v: VideoDTO, deleteFile: Bool) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let payload: [String: Any] = [
                 "video_id": v.id, "delete_original_file": deleteFile, "permanent": false, "confirmed": true
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/files/delete-video", method: "POST", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/files/delete-video", method: "POST", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             deleteTarget = nil
-            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch) {
+            if let authErr = await appState.syncStore.syncDelta(client: client, token: tok, profile: profile, epoch: epoch) {
                 appState.handleAPIError(authErr)
                 return
             }
             await load()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
@@ -3584,6 +4077,9 @@ struct CompanionAISettingsView: View {
     @State private var autoCheckUpdates = true
     @State private var lastUpdateCheckAt: Double?
     @State private var updatesAvailableCount = 0
+    @State private var settingsSeq = 0
+    @State private var saveInFlight = 0
+    @State private var pendingAIPatches: [[String: Any]] = []
     @State private var checkingUpdates = false
     @State private var applyingUpdates = false
     @State private var showAdvancedPipeline = false
@@ -3618,15 +4114,44 @@ struct CompanionAISettingsView: View {
                 analysisSection(full)
                 packsSection(full)
             } else {
-                Text("Loading PC AI configuration…").font(.footnote)
-            }
-
-            if let banner = statusBanner {
-                Section { Text(banner).font(.caption).foregroundStyle(VHotpotTheme.accent) }
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Loading PC AI configuration…")
+                        .font(VHotpotTheme.helperFont)
+                        .foregroundStyle(VHotpotTheme.mutedSage)
+                }
+                .padding(.vertical, 8)
+                Button("Retry") { Task { await hydrate() } }
+                    .font(.caption)
             }
         }
+        .disabled(saveInFlight > 0)
+        .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden)
         .background(LiquidGlassAmbientBackground())
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let banner = statusBanner {
+                HStack(spacing: 8) {
+                    Text(banner)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VHotpotTheme.accent)
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    Button {
+                        statusBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(VHotpotTheme.mutedSage)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss status")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .bottom) { Divider() }
+            }
+        }
         .navigationTitle("AI Settings")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await hydrate() }
@@ -3749,19 +4274,24 @@ struct CompanionAISettingsView: View {
 
     @ViewBuilder
     private func jobsHelpSection() -> some View {
-                Section("How PC jobs use these settings") {
-                    Text("Folder Scan and Analyze does not detect faces. Incremental scan adds new or changed videos and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full Scan and Analyze then re-analyzes tags.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("Face Scanning detects faces and stores embeddings. It does not call Vision Review. When a video is scanned, Face Scan finishes with Auto Grouping. If no video needed a new scan, grouping is left to Auto-Group.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("Actress Auto Grouping clusters saved faces. Re-run it after names, pins, or review decisions. Vision Review, when enabled and ready, checks close lookalike pairs only.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("Auto Tagging uses the active tagger. CLIP ViT-B/32 is the default. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT if StashTag is not installed.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                Section {
+                    DisclosureGroup("How PC jobs use these settings") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Folder Scan and Analyze does not detect faces. Incremental scan adds new or changed videos and relinks a moved or renamed file when one surviving copy uniquely matches size and quick hash. Full Scan and Analyze then re-analyzes tags.")
+                                .font(VHotpotTheme.helperFont)
+                                .foregroundStyle(.secondary)
+                            Text("Face Scanning detects faces and stores embeddings. It does not call Vision Review. When a video is scanned, Face Scan finishes with Auto Grouping. If no video needed a new scan, grouping is left to Auto-Group.")
+                                .font(VHotpotTheme.helperFont)
+                                .foregroundStyle(.secondary)
+                            Text("Actress Auto Grouping clusters saved faces. Re-run it after names, pins, or review decisions. Vision Review, when enabled and ready, checks close lookalike pairs only.")
+                                .font(VHotpotTheme.helperFont)
+                                .foregroundStyle(.secondary)
+                            Text("Auto Tagging uses the active tagger. CLIP ViT-B/32 is the default. Adult catalogues work best with StashTag plus CLIP, or Adult-content ViT if StashTag is not installed.")
+                                .font(VHotpotTheme.helperFont)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
                 }
     }
 
@@ -3794,13 +4324,13 @@ struct CompanionAISettingsView: View {
                             selectedTagger = target
                         }
                     )) {
-                        Text("Standard CLIP").tag("general")
-                        Text("Adult Movie Models").tag("adult")
-                        Text("Vision Review").tag("review")
+                        Text("Standard").tag("general")
+                        Text("Adult").tag("adult")
+                        Text("Vision").tag("review")
                     }
                     .pickerStyle(.segmented)
 
-                    Picker("Active Tagging Model", selection: $selectedTagger) {
+                    Picker("Active Model", selection: $selectedTagger) {
                         ForEach(taggerPacks) { p in
                             let cat = (p.tagger_category == "adult") ? " [Adult]" : ((p.id == "multi-model-vision" || p.tagger_category == "review") ? " [Review]" : "")
                             Text("\(p.name)\(cat) (\(p.ready ? "Ready" : p.state))").tag(p.id)
@@ -3876,7 +4406,7 @@ struct CompanionAISettingsView: View {
                             if initialized { Task { await saveAI(["use_vision_for_faces": val]) } }
                         }
                     if selectedTagger == "multi-model-vision" || useVisionForFaces {
-                        Picker("Grouping Vision Review Mode", selection: $reviewMode) {
+                        Picker("Review Mode", selection: $reviewMode) {
                             Text("Selective review (Default)").tag("selective")
                             Text("Qwen-only (~6 GB)").tag("qwen_only")
                             Text("Full review (All 3 models)").tag("full_review")
@@ -3889,7 +4419,7 @@ struct CompanionAISettingsView: View {
                                 ? "Multi-model weights not installed yet — download the pack below to enable VLM review."
                                 : "llama-server runtime is missing on PC.")
                                 .font(.caption2)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(VHotpotTheme.warning)
                         }
                     }
 
@@ -3936,8 +4466,11 @@ struct CompanionAISettingsView: View {
     private func analysisSection(_ full: AISettingsFullResponse) -> some View {
                 Section("Tag Existing Videos") {
                     Text("Catalogue Analysis adds searchable tags to videos already on the PC. Use Folder Scan to find new or changed files. Full Scan and Analyze also runs tagging when the model is ready.")
+                        .font(VHotpotTheme.helperFont)
+                        .foregroundStyle(.secondary)
                     Text("Face Scan and Auto Grouping run separately in Actresses. Tagging is optional.")
-                        .font(.caption)
+                        .font(VHotpotTheme.helperFont)
+                        .foregroundStyle(.secondary)
                     Picker("Scope", selection: $analysisScope) {
                         Text("All Folders").tag("all")
                         Text("Specific Folder").tag("source")
@@ -3982,9 +4515,9 @@ struct CompanionAISettingsView: View {
                 Section("Local Model Packs") {
                     Picker("Filter", selection: $packFilter) {
                         Text("All").tag("all")
-                        Text("Tagging").tag("tagging")
-                        Text("Face AI").tag("face")
-                        Text("Installed").tag("installed")
+                        Text("Tags").tag("tagging")
+                        Text("Faces").tag("face")
+                        Text("Ready").tag("installed")
                     }
                     .pickerStyle(.segmented)
 
@@ -4013,79 +4546,102 @@ struct CompanionAISettingsView: View {
                         let isActiveTagger = isTaggerPack && selectedTagger == pack.id
 
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(pack.name).fontWeight(.semibold)
-                                Spacer()
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(pack.name)
+                                    .fontWeight(.semibold)
+                                    .lineLimit(2)
+                                Spacer(minLength: 4)
                                 Text(effectiveState)
-                                    .font(.caption2)
+                                    .font(VHotpotTheme.badgeFont)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(effectiveState == "Ready" ? VHotpotTheme.success : (effectiveState == "Failed" ? VHotpotTheme.danger : VHotpotTheme.mutedSage))
                             }
-                            HStack(spacing: 6) {
-                                Text((pack.is_included == true || pack.source_location == "bundled") ? (pack.source_location == "override" ? "Included (Updated)" : "Included") : "Downloadable")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                if isActiveTagger {
-                                    Text("· Active").font(.caption2).foregroundStyle(VHotpotTheme.accent)
-                                }
-                                if pack.id == "multi-model-vision" {
-                                    Text(visionRtOk ? "· llama-server ready" : "· runtime missing")
-                                        .font(.caption2)
-                                        .foregroundStyle(visionRtOk ? VHotpotTheme.success : VHotpotTheme.danger)
-                                }
-                                Text("· \(ByteCountFormatter.string(fromByteCount: pack.total_download_bytes, countStyle: .file))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(pack.purpose).font(.caption2).foregroundStyle(.secondary)
+                            let metaParts: [String] = [
+                                (pack.is_included == true || pack.source_location == "bundled") ? (pack.source_location == "override" ? "Included (Updated)" : "Included") : "Downloadable",
+                                isActiveTagger ? "Active" : nil,
+                                pack.id == "multi-model-vision" ? (visionRtOk ? "llama-server ready" : "runtime missing") : nil,
+                                ByteCountFormatter.string(fromByteCount: pack.total_download_bytes, countStyle: .file),
+                            ].compactMap { $0 }
+                            Text(metaParts.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(pack.purpose)
+                                .font(VHotpotTheme.helperFont)
+                                .foregroundStyle(.secondary)
                             if pack.update_available, let reason = pack.update_reason {
-                                Text(reason).font(.caption2).foregroundStyle(.orange)
+                                Text(reason).font(.caption2).foregroundStyle(VHotpotTheme.warning)
                             }
                             if let dl, isActiveDl {
                                 ProgressView(value: min(1.0, max(0.0, dl.percent / 100.0)))
-                                HStack {
+                                HStack(spacing: 8) {
                                     Text("\(Int(dl.percent))%\(formatSpeed(dl.speed_bps).map { " · \($0)" } ?? "")")
-                                        .font(.caption2)
+                                        .font(.caption2.monospacedDigit())
                                     Spacer()
-                                    Button("Pause") { Task { await dlAction(pack.id, "pause") } }.font(.caption)
-                                    Button("Cancel", role: .destructive) { Task { await dlAction(pack.id, "cancel") } }.font(.caption)
+                                    Button("Pause") { Task { await dlAction(pack.id, "pause") } }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .font(.caption)
+                                    Button("Cancel", role: .destructive) { Task { await dlAction(pack.id, "cancel") } }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .font(.caption)
                                 }
                             } else {
                                 if let err = dl?.error, effectiveState == "Failed" {
                                     Text(err).font(.caption2).foregroundStyle(VHotpotTheme.danger)
                                 }
-                                HStack(spacing: 8) {
-                                    if isTaggerPack && pack.ready && !isActiveTagger {
-                                        Button("Set Active") {
-                                            selectedTagger = pack.id
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        if isTaggerPack && pack.ready && !isActiveTagger {
+                                            Button("Set Active") {
+                                                selectedTagger = pack.id
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .font(.caption)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
-                                    }
 
-                                    if !pack.ready || pack.update_available || effectiveState == "Paused" || effectiveState == "Failed" {
-                                        Button(effectiveState == "Paused" ? "Resume" : (effectiveState == "Failed" ? "Retry" : (pack.update_available ? "Update" : "Download"))) {
-                                            Task { await dlAction(pack.id, "download") }
+                                        if !pack.ready || pack.update_available || effectiveState == "Paused" || effectiveState == "Failed" {
+                                            Button(effectiveState == "Paused" ? "Resume" : (effectiveState == "Failed" ? "Retry" : (pack.update_available ? "Update" : "Download"))) {
+                                                Task { await dlAction(pack.id, "download") }
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .buttonBorderShape(.capsule)
+                                            .tint(VHotpotTheme.accent)
+                                            .font(.caption)
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .buttonBorderShape(.capsule)
-                                        .tint(VHotpotTheme.accent)
-                                        .font(.caption)
-                                    }
 
-                                    if effectiveState == "Paused" {
-                                        Button("Cancel", role: .destructive) {
-                                            Task { await dlAction(pack.id, "cancel") }
+                                        if effectiveState == "Paused" {
+                                            Button("Cancel", role: .destructive) {
+                                                Task { await dlAction(pack.id, "cancel") }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .font(.caption)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
-                                    }
 
-                                    if pack.can_uninstall == true {
-                                        Button(pack.source_location == "override" ? "Revert" : "Remove", role: .destructive) {
-                                            packPendingRemoval = pack
+                                        if pack.can_uninstall == true {
+                                            Button(pack.source_location == "override" ? "Revert" : "Remove", role: .destructive) {
+                                                packPendingRemoval = pack
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .font(.caption)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
                                     }
                                 }
                             }
@@ -4107,10 +4663,15 @@ struct CompanionAISettingsView: View {
 
     private func hydrate() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let seq = settingsSeq
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        if saveInFlight > 0 { return }
         do {
             let res: AISettingsFullResponse = try await client.request(
-                path: "/api/ai/settings", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/ai/settings", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard seq == settingsSeq, saveInFlight == 0, profile == appState.activeProfile, epoch == appState.sessionEpoch else { return }
             initialized = false
             self.full = res
             self.liveDownloads = res.downloads
@@ -4143,12 +4704,28 @@ struct CompanionAISettingsView: View {
     }
 
     private func saveAI(_ patch: [String: Any]) async {
+        pendingAIPatches.append(patch)
+        if saveInFlight > 0 { return }
+        while !pendingAIPatches.isEmpty {
+            let next = pendingAIPatches.removeFirst()
+            await performSaveAI(next)
+        }
+    }
+
+    private func performSaveAI(_ patch: [String: Any]) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        settingsSeq += 1
+        let seq = settingsSeq
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
+        saveInFlight += 1
+        defer { saveInFlight = max(0, saveInFlight - 1) }
         do {
             let body = try JSONSerialization.data(withJSONObject: patch)
             let res: AISettingsFullResponse = try await client.request(
-                path: "/api/ai/settings", method: "PUT", body: body, sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/ai/settings", method: "PUT", body: body, sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard seq == settingsSeq, profile == appState.activeProfile, epoch == appState.sessionEpoch else { return }
             self.full = res
             self.liveDownloads = res.downloads
             initialized = false
@@ -4172,6 +4749,7 @@ struct CompanionAISettingsView: View {
             await Task.yield()
             initialized = true
         } catch {
+            guard seq == settingsSeq, profile == appState.activeProfile, epoch == appState.sessionEpoch else { return }
             if self.full != nil { initialized = true }
             appState.handleAPIError(error)
         }
@@ -4404,10 +4982,12 @@ struct CompanionJobsView: View {
                 Text(friendlyJobName(j.job_type))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(VHotpotTheme.primaryText)
-                    .lineLimit(1)
-                Spacer()
+                    .lineLimit(2)
+                Spacer(minLength: 4)
                 Text(j.status.uppercased())
-                    .font(.caption2.weight(.bold))
+                    .font(VHotpotTheme.badgeFont)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(statusColor(j.status).opacity(0.14))
@@ -4416,6 +4996,9 @@ struct CompanionJobsView: View {
                 if isActive {
                     Button("Cancel", role: .destructive) { Task { await cancelJob(j.id) } }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .font(.caption2)
                 } else {
                     Button {
@@ -4498,7 +5081,7 @@ struct CompanionJobsView: View {
             .font(.caption2)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(VHotpotTheme.sidebarBackground)
+            .background(VHotpotTheme.chipFill)
             .foregroundStyle(VHotpotTheme.mutedSage)
             .clipShape(RoundedRectangle(cornerRadius: 5))
     }
@@ -4544,7 +5127,7 @@ struct CompanionJobsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(LiquidGlassAmbientBackground())
-        .navigationTitle("Activity")
+        .navigationTitle("Job Status")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -4561,9 +5144,14 @@ struct CompanionJobsView: View {
             self.jobs = []
             self.statusBanner = nil
             await loadJobs()
+            var idleTicks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
-                if jobs.contains(where: { $0.status == "running" || $0.status == "queued" }) {
+                if Task.isCancelled { break }
+                // Keep checking slowly while idle so jobs started on the PC still appear.
+                idleTicks += 1
+                if idleTicks >= 5 || jobs.contains(where: { $0.status == "running" || $0.status == "queued" }) {
+                    idleTicks = 0
                     await loadJobs()
                 }
             }
@@ -4572,37 +5160,49 @@ struct CompanionJobsView: View {
 
     private func loadJobs() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let res: JobsResponse = try await client.request(
-                path: "/api/jobs", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/jobs", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.jobs = res.jobs
             appState.activeJobCount = res.jobs.filter { $0.status == "running" || $0.status == "queued" }.count
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func cancelJob(_ id: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/jobs/\(id)/cancel", method: "POST", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/jobs/\(id)/cancel", method: "POST", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadJobs()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func dismissJob(_ id: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let _: IgnoredJSONResponse = try await client.request(
-                path: "/api/jobs/\(id)", method: "DELETE", sessionToken: tok, profile: appState.activeProfile, epoch: appState.sessionEpoch
+                path: "/api/jobs/\(id)", method: "DELETE", sessionToken: tok, profile: profile, epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadJobs()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusBanner = error.localizedDescription
         }
@@ -4610,6 +5210,8 @@ struct CompanionJobsView: View {
 
     private func clearFinishedJobs() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let empty: [String: Any] = [:]
             let body = try JSONSerialization.data(withJSONObject: empty)
@@ -4618,14 +5220,16 @@ struct CompanionJobsView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusBanner = res.cleared > 0
                 ? "Cleared \(res.cleared) finished \(res.cleared == 1 ? "activity" : "activities")."
                 : "No finished activities to clear."
             await loadJobs()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
             statusBanner = error.localizedDescription
         }
@@ -4681,18 +5285,14 @@ struct CompanionSecuritySettingsView: View {
             }
 
             Section("Local Cache & Delta Sync") {
-                HStack {
-                    Text("Synced catalogue")
-                    Spacer()
+                LabeledContent("Synced catalogue") {
                     Text("\(appState.syncStore.syncedVideoCount) videos · \(appState.syncStore.syncedActressCount) actresses")
-                        .font(.caption)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                HStack {
-                    Text("Revision & cache size")
-                    Spacer()
+                LabeledContent("Revision & cache") {
                     Text("rev #\(appState.syncStore.lastRev) · \(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))")
-                        .font(.caption)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 if let err = appState.syncStore.lastSyncError {
@@ -4769,17 +5369,13 @@ struct CompanionSecuritySettingsView: View {
                         Text(supported ? c.label : "\(c.label) (No HW)").tag(c)
                     }
                 }
-                HStack {
-                    Text("AV1 Hardware Decode")
-                    Spacer()
-                    Text(appState.supportsHardwareAV1 ? "Supported (fMP4)" : "Not on this chip — using HEVC")
+                LabeledContent("AV1 Hardware Decode") {
+                    Text(appState.supportsHardwareAV1 ? "Supported (fMP4)" : "Using HEVC")
                         .font(.caption)
                         .foregroundStyle(appState.supportsHardwareAV1 ? VHotpotTheme.success : .secondary)
                 }
-                HStack {
-                    Text("HEVC Hardware Decode")
-                    Spacer()
-                    Text(appState.supportsHardwareHEVC ? "Supported (hvc1 fMP4)" : "Using H.264")
+                LabeledContent("HEVC Hardware Decode") {
+                    Text(appState.supportsHardwareHEVC ? "Supported (hvc1)" : "Using H.264")
                         .font(.caption)
                         .foregroundStyle(appState.supportsHardwareHEVC ? VHotpotTheme.success : .secondary)
                 }
@@ -4818,9 +5414,10 @@ struct CompanionSecuritySettingsView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden)
         .background(LiquidGlassAmbientBackground())
-        .navigationTitle("Connection & App Lock")
+        .navigationTitle("Security")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { appState.bonjour.start() }
         .onDisappear { appState.bonjour.stop() }

@@ -27,6 +27,17 @@ enum VHotpotTheme {
             : UIColor(white: 1.0, alpha: 0.85)
     })
     static let outerStroke = Color(uiColor: .separator).opacity(0.45)
+    static let chipFill = Color(uiColor: .tertiarySystemFill)
+
+    // Shared Dynamic Type typography tokens
+    static let heroTitleFont: Font = .largeTitle.weight(.bold)
+    static let displayTitleFont: Font = .title.weight(.semibold)
+    static let detailTitleFont: Font = .title2.weight(.semibold)
+    static let sectionTitleFont: Font = .title3.weight(.semibold)
+    static let cardTitleFont: Font = .headline
+    static let helperFont: Font = .footnote
+    static let badgeFont: Font = .caption2.weight(.semibold)
+    static let numericBadgeFont: Font = .caption2.weight(.semibold).monospacedDigit()
 
     static let accentGradient = LinearGradient(
         colors: [
@@ -116,7 +127,9 @@ struct LiquidGlassCardModifier: ViewModifier {
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
                 .overlay(
                     shape.strokeBorder(
-                        isSelected ? AnyShapeStyle(VHotpotTheme.accent) : AnyShapeStyle(VHotpotTheme.specularRim),
+                        isSelected
+                            ? AnyShapeStyle(VHotpotTheme.accent)
+                            : (colorScheme == .dark ? AnyShapeStyle(VHotpotTheme.specularRim) : AnyShapeStyle(VHotpotTheme.outerStroke)),
                         lineWidth: isSelected ? 2.5 : 0.75
                     )
                 )
@@ -140,7 +153,9 @@ struct LiquidGlassCardModifier: ViewModifier {
             .background(VHotpotTheme.cardSurface.opacity(0.35), in: shape)
             .overlay(
                 shape.strokeBorder(
-                    isSelected ? AnyShapeStyle(VHotpotTheme.accent) : AnyShapeStyle(VHotpotTheme.specularRim),
+                    isSelected
+                        ? AnyShapeStyle(VHotpotTheme.accent)
+                        : (colorScheme == .dark ? AnyShapeStyle(VHotpotTheme.specularRim) : AnyShapeStyle(VHotpotTheme.outerStroke)),
                     lineWidth: isSelected ? 2.5 : 1.0
                 )
             )
@@ -284,7 +299,7 @@ enum StreamCodecPreference: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .auto: return "Auto (Best)"
+        case .auto: return "Auto"
         case .av1: return "AV1"
         case .hevc: return "HEVC"
         case .h264: return "H.264"
@@ -513,6 +528,55 @@ struct VideoDTO: Codable, Identifiable, Hashable, Sendable {
     let faces: [VideoFaceDTO]?
     let added_at: Double?
     let updated_at: Double?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        source_id = try c.decodeIfPresent(Int.self, forKey: .source_id) ?? 0
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? filename
+        ext = try c.decodeIfPresent(String.self, forKey: .ext) ?? ""
+        size_bytes = try c.decodeIfPresent(Int64.self, forKey: .size_bytes) ?? 0
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        width = try c.decodeIfPresent(Int.self, forKey: .width)
+        height = try c.decodeIfPresent(Int.self, forKey: .height)
+        fps = try c.decodeIfPresent(Double.self, forKey: .fps)
+        bitrate = try c.decodeIfPresent(Int.self, forKey: .bitrate)
+        video_codec = try c.decodeIfPresent(String.self, forKey: .video_codec)
+        audio_codec = try c.decodeIfPresent(String.self, forKey: .audio_codec)
+        res_bucket = try c.decodeIfPresent(String.self, forKey: .res_bucket) ?? ""
+        watched = try c.decodeIfPresent(Bool.self, forKey: .watched) ?? false
+        rating = try c.decodeIfPresent(String.self, forKey: .rating)
+        primary_actress_id = try c.decodeIfPresent(Int.self, forKey: .primary_actress_id)
+        primary_actress_name = try c.decodeIfPresent(String.self, forKey: .primary_actress_name)
+        primary_actress_locked = try c.decodeIfPresent(Bool.self, forKey: .primary_actress_locked)
+        thumbnail_rel = try c.decodeIfPresent(String.self, forKey: .thumbnail_rel)
+        thumbnail_locked = try c.decodeIfPresent(Bool.self, forKey: .thumbnail_locked)
+        thumbnail_search_exhausted = try c.decodeIfPresent(Bool.self, forKey: .thumbnail_search_exhausted)
+        playback_position_sec = try c.decodeIfPresent(Double.self, forKey: .playback_position_sec)
+        playback_updated_at = try c.decodeIfPresent(Double.self, forKey: .playback_updated_at)
+        has_still = try c.decodeIfPresent(Bool.self, forKey: .has_still) ?? false
+        still_kind = try c.decodeIfPresent(String.self, forKey: .still_kind)
+        still_path = try c.decodeIfPresent(String.self, forKey: .still_path)
+        has_sheet = try c.decodeIfPresent(Bool.self, forKey: .has_sheet) ?? false
+        sheet_path = try c.decodeIfPresent(String.self, forKey: .sheet_path)
+        sheet_preview_rel = try c.decodeIfPresent(String.self, forKey: .sheet_preview_rel)
+        sheet_meta = try c.decodeIfPresent(SheetMetaDTO.self, forKey: .sheet_meta)
+        analyzed_models_used = try c.decodeIfPresent([String].self, forKey: .analyzed_models_used) ?? []
+        tags = try c.decodeIfPresent([VideoTagDTO].self, forKey: .tags) ?? []
+        thumbnail_candidates = try c.decodeIfPresent([ThumbnailCandidateDTO].self, forKey: .thumbnail_candidates)
+        cast_matches = try c.decodeIfPresent([CastMatchDTO].self, forKey: .cast_matches)
+        rejected_tags = try c.decodeIfPresent([String].self, forKey: .rejected_tags)
+        centroid_sim = try c.decodeIfPresent(Double.self, forKey: .centroid_sim)
+        is_outlier = try c.decodeIfPresent(Bool.self, forKey: .is_outlier)
+        group_rule_label = try c.decodeIfPresent(String.self, forKey: .group_rule_label)
+        matched_crop = try c.decodeIfPresent(String.self, forKey: .matched_crop)
+        match_score = try c.decodeIfPresent(Double.self, forKey: .match_score)
+        faces = try c.decodeIfPresent([VideoFaceDTO].self, forKey: .faces)
+        added_at = try c.decodeIfPresent(Double.self, forKey: .added_at)
+        updated_at = try c.decodeIfPresent(Double.self, forKey: .updated_at)
+    }
 }
 
 struct VideoFaceDTO: Codable, Hashable, Sendable {
@@ -581,6 +645,24 @@ struct ResolveSuggestedMergeResponse: Codable, Sendable {
     let status: String
     let history_id: Int?
     let label_counter_text: String?
+}
+
+struct SplitClusterPreviewDTO: Codable, Hashable, Sendable {
+    let video_ids: [Int]
+    let video_count: Int
+    let intra_similarity: Double
+    let sample_crops: [String]
+    let contains_locked: Bool
+    let contains_cover: Bool
+    let keep_primary: Bool
+    let label: String
+}
+
+struct SplitPreviewResponse: Codable, Sendable {
+    let actress_id: Int?
+    let can_split: Bool
+    let clusters: [SplitClusterPreviewDTO]
+    let reason: String?
 }
 
 struct ReviewHistoryItemDTO: Codable, Identifiable, Sendable {
@@ -669,6 +751,7 @@ struct ActressDTO: Codable, Identifiable, Hashable, Sendable {
     let aliases: [String]
     let female_prob: Double?
     let updated_at: Double?
+    let reference_asset_rel: String?
 }
 
 struct ActressDetailResponse: Codable, Sendable {
@@ -767,6 +850,8 @@ struct CompanionVideoFilters: Equatable {
     var sortDir: String = "desc"
     var groupByActress: Bool = false
     var continueWatching: Bool = false
+    var durationMin: String = ""
+    var durationMax: String = ""
 
     func toFilterDictionary() -> [String: Any] {
         var d: [String: Any] = [
@@ -780,7 +865,9 @@ struct CompanionVideoFilters: Equatable {
             "sort_by": sortBy,
             "sort_dir": sortDir,
             "group_by_actress": groupByActress,
-            "continue_watching": continueWatching || sortBy == "continue_watching"
+            "continue_watching": continueWatching || sortBy == "continue_watching",
+            "duration_min": durationMin,
+            "duration_max": durationMax
         ]
         d["source_id"] = sourceId.map { $0 as Any } ?? NSNull()
         d["actress_id"] = actressId.map { $0 as Any } ?? NSNull()
@@ -803,6 +890,8 @@ struct CompanionVideoFilters: Equatable {
         f.sortDir = raw["sort_dir"]?.stringValue ?? "desc"
         f.groupByActress = raw["group_by_actress"]?.boolValue ?? false
         f.continueWatching = raw["continue_watching"]?.boolValue ?? (f.sortBy == "continue_watching")
+        f.durationMin = raw["duration_min"]?.stringValue ?? ""
+        f.durationMax = raw["duration_max"]?.stringValue ?? ""
         return f
     }
 }

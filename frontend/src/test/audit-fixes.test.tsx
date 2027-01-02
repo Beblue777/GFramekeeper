@@ -183,6 +183,20 @@ describe('Audit regression fixes', () => {
     await waitFor(() => expect(screen.queryByTestId('batch-action-bar')).not.toBeInTheDocument());
   });
 
+  it('keeps moving focus while an arrow key is held, but fires other shortcuts once', async () => {
+    Element.prototype.scrollIntoView ??= () => {}; // jsdom does not implement it
+    const items = [11, 12, 13].map((id) => ({ ...h264, id, title: `Clip ${id}` }));
+    mockCatalogue(items);
+    render(<App />);
+    expect(await screen.findByText('Clip 13')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.getByTestId('video-card-12')).toHaveClass('is-focused'));
+    fireEvent.keyDown(window, { key: 'ArrowRight', repeat: true });
+    await waitFor(() => expect(screen.getByTestId('video-card-13')).toHaveClass('is-focused'));
+    fireEvent.keyDown(window, { key: 'Enter', repeat: true });
+    expect(screen.queryByTestId('video-quick-drawer')).not.toBeInTheDocument();
+  });
+
   it('ignores catalogue shortcuts while the quick-view drawer is open', async () => {
     const patches: any[] = [];
     mockCatalogue([h264], (url, init) => {

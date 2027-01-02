@@ -225,38 +225,43 @@ struct ShareOriginalVideoView: View {
                     .liquidGlassCard(cornerRadius: 22)
                     .padding(24)
                 } else {
-                    VStack(spacing: 16) {
-                        vHotpotBrandEmblem(size: 52, iconName: "square.and.arrow.up.fill")
-                        if progressFraction > 0 {
-                            ProgressView(value: progressFraction)
-                                .tint(VHotpotTheme.accent)
-                                .frame(maxWidth: 260)
-                        } else {
-                            ProgressView()
-                                .scaleEffect(1.2)
-                                .tint(VHotpotTheme.accent)
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            vHotpotBrandEmblem(size: 52, iconName: "square.and.arrow.up.fill")
+                            if progressFraction > 0 {
+                                ProgressView(value: progressFraction)
+                                    .tint(VHotpotTheme.accent)
+                                    .frame(maxWidth: 260)
+                            } else {
+                                ProgressView()
+                                    .scaleEffect(1.2)
+                                    .tint(VHotpotTheme.accent)
+                            }
+                            Text(statusText)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(VHotpotTheme.primaryText)
+                                .multilineTextAlignment(.center)
+                            Text("Original file: \(video.filename)")
+                                .font(.caption)
+                                .foregroundStyle(VHotpotTheme.mutedSage)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                                .truncationMode(.middle)
+                            Button("Cancel", role: .cancel) {
+                                downloadTask?.cancel()
+                                ShareTempCleaner.cleanupFile(downloadedURL)
+                                dismiss()
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .tint(VHotpotTheme.accent)
                         }
-                        Text(statusText)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(VHotpotTheme.primaryText)
-                            .multilineTextAlignment(.center)
-                        Text("Original file: \(video.filename)")
-                            .font(.caption)
-                            .foregroundStyle(VHotpotTheme.mutedSage)
-                            .multilineTextAlignment(.center)
-                        Button("Cancel", role: .cancel) {
-                            downloadTask?.cancel()
-                            ShareTempCleaner.cleanupFile(downloadedURL)
-                            dismiss()
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .tint(VHotpotTheme.accent)
+                        .padding(26)
+                        .frame(maxWidth: 380)
+                        .liquidGlassCard(cornerRadius: 24)
+                        .padding(24)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(26)
-                    .frame(maxWidth: 380)
-                    .liquidGlassCard(cornerRadius: 24)
-                    .padding(24)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -266,6 +271,12 @@ struct ShareOriginalVideoView: View {
         }
         .onAppear {
             downloadTask = Task { await fetchOriginalTempCopy() }
+        }
+        .onChange(of: appState.lockManager.isLocked) { _, isNowLocked in
+            // Once the share sheet is open, another app may be reading the file, so leave it alone.
+            guard isNowLocked, downloadedURL == nil, errorMessage == nil else { return }
+            downloadTask?.cancel()
+            errorMessage = "The download stopped because vHotpot was locked. Close this and share again."
         }
         .onDisappear {
             downloadTask?.cancel()

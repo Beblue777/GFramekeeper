@@ -77,6 +77,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
   const failedCount = allFinishedJobs.filter((j) => j.status === 'failed' || j.status === 'cancelled').length;
 
   const handleClearFinished = async () => {
+    if (busy) return;
     setBusy(true);
     setError('');
     setNotice('');
@@ -97,13 +98,31 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
     }
   };
 
+  const handleCancel = async (jobId: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await apiRequest(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+      onRefresh();
+    } catch (err: any) {
+      setError(err?.message || 'Could not cancel job');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDismiss = async (jobId: string) => {
+    if (busy) return;
+    setBusy(true);
     setError('');
     try {
       await apiRequest(`/api/jobs/${jobId}`, { method: 'DELETE' });
       onRefresh();
     } catch (err: any) {
       setError(err?.message || 'Could not dismiss activity');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -288,12 +307,8 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
                 </div>
                 <button
                   className="btn-danger"
-                  onClick={() => {
-                    setError('');
-                    apiRequest(`/api/jobs/${j.id}/cancel`, { method: 'POST' })
-                      .then(onRefresh)
-                      .catch((err: any) => setError(err?.message || 'Could not cancel job'));
-                  }}
+                  disabled={busy}
+                  onClick={() => void handleCancel(j.id)}
                 >
                   Cancel
                 </button>
@@ -350,6 +365,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
                 className="btn-quiet"
                 title="Dismiss activity"
                 aria-label="Dismiss activity"
+                disabled={busy}
                 onClick={() => handleDismiss(j.id)}
                 style={{ padding: 4 }}
               >

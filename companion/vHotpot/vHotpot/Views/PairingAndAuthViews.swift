@@ -115,23 +115,27 @@ private struct QRScannerSheetView: View {
                     }
                     .ignoresSafeArea()
 
-                    // Clean Apple-style viewfinder frame overlay
-                    VStack(spacing: 20) {
-                        Spacer()
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 2.5)
-                            .frame(width: 240, height: 240)
-                            .background(Color.clear)
-                        Text("Point the camera at the QR code under Companion Devices on your PC.")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        Spacer()
+                    // Clean Apple-style adaptive viewfinder frame overlay
+                    GeometryReader { geo in
+                        let boxSize = min(240, max(140, min(geo.size.width, geo.size.height) * 0.56))
+                        VStack(spacing: 16) {
+                            Spacer()
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.85), lineWidth: 2.5)
+                                .frame(width: boxSize, height: boxSize)
+                                .background(Color.clear)
+                            Text("Point the camera at the QR code under Companion Devices on your PC.")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, 24)
                     }
-                    .padding(.horizontal, 24)
                 } else if authStatus == .notDetermined {
                     VStack(spacing: 14) {
                         ProgressView().tint(.white)
@@ -142,7 +146,7 @@ private struct QRScannerSheetView: View {
                 } else {
                     VStack(spacing: 16) {
                         Image(systemName: "camera.fill")
-                            .font(.system(size: 42))
+                            .font(.largeTitle)
                             .foregroundStyle(.white.opacity(0.75))
                         Text("Camera Access Required")
                             .font(.title3.weight(.semibold))
@@ -273,7 +277,7 @@ struct PairingView: View {
                     VStack(spacing: 12) {
                         vHotpotBrandEmblem(size: 64)
                         Text("vHotpot")
-                            .font(.largeTitle.weight(.bold))
+                            .font(VHotpotTheme.heroTitleFont)
                             .foregroundStyle(VHotpotTheme.primaryText)
                         Text("Local Video Catalogue Companion")
                             .font(.subheadline.weight(.medium))
@@ -465,7 +469,7 @@ struct LoginView: View {
                     VStack(spacing: 10) {
                         vHotpotBrandEmblem(size: 56)
                         Text("Sign In")
-                            .font(.largeTitle.weight(.bold))
+                            .font(VHotpotTheme.heroTitleFont)
                             .foregroundStyle(VHotpotTheme.primaryText)
                         if let receipt = appState.pairingReceipt {
                             Text(receipt.bonjourName)
@@ -486,17 +490,21 @@ struct LoginView: View {
                                 }
                                 .font(.caption.weight(.semibold))
                             }
-                            HStack(spacing: 6) {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .foregroundStyle(VHotpotTheme.success)
-                                    .font(.caption)
-                                Text("https://\(receipt.host):\(receipt.port)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(VHotpotTheme.primaryText)
-                                Spacer()
-                                Text("Pinned \(receipt.certSha256.prefix(10))…")
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .foregroundStyle(VHotpotTheme.success)
+                                        .font(.caption)
+                                    Text("https://\(receipt.host):\(receipt.port)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(VHotpotTheme.primaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Text("Pinned \(receipt.certSha256.prefix(12))…")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(VHotpotTheme.mutedSage)
+                                    .padding(.leading, 20)
                             }
                             if let note = routeUpdatedNote {
                                 Label(note, systemImage: "arrow.triangle.2.circlepath")
@@ -813,7 +821,7 @@ struct SuperUserUnlockSheet: View {
 
                     VStack(spacing: 6) {
                         Text("Super User")
-                            .font(.title2.weight(.bold))
+                            .font(VHotpotTheme.detailTitleFont)
                             .foregroundStyle(VHotpotTheme.primaryText)
                         Text(
                             appState.superuserInitialized
@@ -959,7 +967,10 @@ struct SuperUserUnlockSheet: View {
                 }
                 .padding(.horizontal, 22)
                 .padding(.bottom, 24)
+                .frame(maxWidth: 440)
+                .frame(maxWidth: .infinity)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidGlassAmbientBackground())
             .navigationTitle("Unlock Super User")
             .navigationBarTitleDisplayMode(.inline)

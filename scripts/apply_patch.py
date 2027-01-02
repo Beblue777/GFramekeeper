@@ -35,6 +35,79 @@ class PatchCompatibilityError(RuntimeError):
     """Raised when target installation is incompatible or contains unsupported binaries/modules."""
 
 
+def _stop_running_desktop(target_dir: Path) -> None:
+    """Quit a running desktop EXE from this install so the patcher can replace it."""
+    exe = (target_dir / "vHotpot.exe").resolve()
+    legacy = (target_dir / "GFramekeep.exe").resolve()
+    if os.name != "nt":
+        return
+    targets = {str(exe).lower(), str(legacy).lower()}
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    psapi.EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    psapi.EnumProcesses.restype = wintypes.BOOL
+    process_ids = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    if not psapi.EnumProcesses(process_ids, ctypes.sizeof(process_ids), ctypes.byref(needed)):
+        return
+    count = int(needed.value // ctypes.sizeof(wintypes.DWORD))
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_TERMINATE = 0x0001
+    SYNCHRONIZE = 0x00100000
+    matches: list[int] = []
+    for pid in process_ids[:count]:
+        if not pid:
+            continue
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+        if not handle:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                if buf.value.lower() in targets:
+                    matches.append(int(pid))
+                    kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+    deadline = time.time() + 8.0
+    while matches and time.time() < deadline:
+        still = []
+        for pid in matches:
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+                still.append(pid)
+        matches = still
+        if matches:
+            time.sleep(0.2)
+    locked = target_dir / "vHotpot.exe"
+    if locked.is_file():
+        try:
+            with locked.open("ab"):
+                pass
+        except OSError as exc:
+            raise PatchCompatibilityError(
+                "Quit vHotpot before applying this patch so vHotpot.exe can be replaced."
+            ) from exc
+
+
 def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
     patch_zip = patch_zip.resolve()
     target_dir = target_dir.resolve()
@@ -133,6 +206,7 @@ def apply_patch_zip(patch_zip: Path, target_dir: Path) -> dict[str, Any]:
             }
 
         # 4. Atomic staging + backup + swap with complete rollback on ANY error
+        _stop_running_desktop(target_dir)
         staging_dir = Path(tempfile.mkdtemp(prefix=".fk_patch_stage_", dir=str(target_dir)))
         backup_dir = Path(tempfile.mkdtemp(prefix=".fk_patch_backup_", dir=str(target_dir)))
         swapped: list[tuple[Path, Path | None]] = []

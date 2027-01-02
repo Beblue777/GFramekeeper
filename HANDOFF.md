@@ -1,8 +1,166 @@
 # vHotpot handoff
 
-Updated 1 January 2027. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
+Updated 2 January 2027. Google Antigravity and OpenAI Codex share this workspace. See [AGENTS.md](AGENTS.md) for handoff rules.
 
 ## Start here
+
+### Late audit follow-up (v1.25), 2 January 2027
+
+**Completed** — Four read-only audits finished after round 3. Their findings were checked against the v1.24 tree and fixed in one pass. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging, live app not touched.
+
+- **Correction to v1.24:** its undo still had gaps. Undo could ignore later decisions on cards created by a split or flag, leave faces on the wrong card after a rescan, and delete matches suggested later. Bulk Same could also accept a stale revision once an earlier item in the batch had succeeded.
+- **PC Backend:**
+  - `review_ops.py`: The later-decision check uses every card in the snapshot. Faces are restored per video: rescanned faces follow their single earlier owner, undo refuses if a rescanned video held both people, and faces now on an unrelated card stay there. `after` also stores face owners and match pairs. Bulk checks every revision before applying anything. A refreshed score cannot lift a pair over the bulk Same threshold.
+  - `api.py`: Separate, batch separate, merge, move-actress, PATCH primary and bulk assign now write review history (existing kinds `flag`, `same`, `move`), so they can be undone. An older overlapping decision therefore needs these undone first.
+  - `grouping.py`: Same on two differently named cards returns 400 without `winner_id`. Current PC and iOS clients send it.
+  - `api.py` scan queue: a scan queued while the current job is stopping starts when that job ends (`start_queue_drain`).
+- **PC Frontend:** `VideoDetailView.tsx` re-reads after a save instead of during it. `App.tsx` overlays only saved rating/watched edits that the response may predate, and keys the PATCH lock by profile/epoch. `VideoPlayerModal.tsx` saves the position before Super User locks (waits at most 1 s). `AISettingsView.tsx` reverts to the last stored settings and never sends a waiting save to another profile. Gallery rename closes and shows errors. Job Cancel, Retry probe and Apply & Reconnect are disabled while busy.
+- **iOS (existing files only):** no autoplay or periodic progress saves while locked; a share download in progress stops on lock; reused images ignore late loads; rename, actress picker and keyword removal wait for the full video record; actress edits beat older reads; Job Status polls every 10 s while idle; the male co-star filter loads before the library sync and resets on sign-out.
+- **Tests:** Added `backend/tests/test_v125_round4_audit_fixes.py` and `frontend/src/test/ui-audit-round8.test.tsx`. `test_same_person_resolve_merges_groups` now expects the name choice.
+
+**Current State** — Backend **438 passed, 1 skipped** (benchmark file restored). Vitest **77/77**, build passed. Rust **10 passed**. Swift brace check: 17 files, 0 mismatches. **Swift has not been compiled** and the iOS fixes have no automated tests. Working tree is uncommitted.
+
+**Next Step** — Compile in Xcode, then on a device check: lock during video loading and during a share download, and change the actress on a video opened from Duplicates. On Windows, smoke-test merge then Undo, and locking Super User during playback. Package only when asked, as **1.0.10** / companion **1010**.
+
+**Watchouts** — Left alone on purpose: queued scans do not restart by themselves after a restart or Super User unlock (launch promises no automatic scanning; Resume in Job Status continues them); resolve requests without `expected_pair` still work for older clients; asset paths stored in the database are not re-confined, because no API lets a client write them; and the `resolve_ipc_port_for` behavior in the v1.24 Watchouts. Merges made from an actress page before this version have no history row and cannot be undone.
+
+### Round 3 PC and iOS bug fixes (v1.24), 2 January 2027
+
+**Completed** — Re-audited the uncommitted v1.22/v1.23 tree, starting with its own undo changes. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging, live app not touched.
+
+- **Correction to v1.22/v1.23:** "Undo keeps later edits" was only tested with Skip. Undo of **Same** wrongly left the surviving card with the favorite, cover and reference face it had inherited from the merged card. The v1.23 ownership check also blocked undo of Skip/Different after unrelated edits. Both are fixed here and replace the v1.23 undo notes below.
+- **PC Backend (`backend/vhotpot/review_ops.py`):**
+  - Review history now stores an `after` state inside `snapshot_json`. Undo keeps a field only when it differs from `after` (a later user edit) and otherwise restores the original. Name, cover and reference columns move as groups. Rows saved without `after` use a value-based fallback.
+  - Undo of Different / Not sure only reopens the pair and removes its exclusion. It no longer rewrites cards, videos, pins or aliases.
+  - Undo of Same / flag / move / split refuses if a video it changed was moved again later. Videos it did not change keep later moves, including faces and appearances. Later aliases, exclusions and pins are kept.
+  - Bulk Same follows the surviving card when an earlier item absorbed a shared card. If that creates a two-name conflict, the pair is left in the queue instead of failing the batch. `count` now excludes skipped pairs.
+- **PC Frontend:** `App.tsx`: holding an arrow key moves through the grid again (v1.22 regression), and a failed rating/watched save no longer shows its error after a profile switch. `ActressesView.tsx`: the bulk notice reports how many pairs were really applied.
+- **iOS (existing `.swift` files only):**
+  - `VideoPlayerView.swift`: playback position is saved only to the profile/epoch the player was opened from. Previously, closing the player through a Super User lock could write to a Default video with the same ID.
+  - `CatalogueViews.swift` / `ActressAndMediaViews.swift`: writes and list loads capture profile/epoch and ignore late results and errors. Review Undo is cleared on profile switch.
+- **Tests:** Added `backend/tests/test_v124_round3_audit_fixes.py` and a held-arrow test in `audit-fixes.test.tsx`. `test_undo_refuses_after_later_manual_separation` now uses Same, because Skip no longer needs to refuse.
+
+**Current State** — Backend **421 passed, 1 skipped** (benchmark file restored to `79f0d13920b1fda816cf822bb4751bf431da0913`). Vitest **73/73**, build passed. Rust **10 passed**. Swift brace check: 17 files, 0 mismatches. **Swift has not been compiled** and the iOS fixes have no automated tests. Working tree is uncommitted.
+
+**Next Step** — Compile in Xcode first; rounds 1-3 all changed Swift. Then play a Super User video, lock, and confirm the Default video with the same ID keeps its position. On Windows, smoke-test Same then Undo on a card with a favorite and custom cover. Package only when asked, as **1.0.10** / companion **1010**.
+
+**Watchouts** — `resolve_ipc_port_for` in `src-tauri/src/lib.rs` still attaches to a matching worker after 10 failed secret checks. This was left alone because the alternative is a second writer on the same data; the app would then show authorization errors until the old worker exits. The standing constraints in the v1.23 Watchouts still apply, except its last sentence about Same aliases.
+
+### Round 2 PC and iOS bug fixes (v1.23), 2 January 2027
+
+**Completed** — Audited the uncommitted v1.22 working tree again and fixed the remaining verified bugs. Schema stays **18**, zero new `.swift` files were added, `project.pbxproj` is untouched, and no packaging scripts were run. Live `vHotpot.exe` was not installed over.
+
+- **PC Backend (`backend/vhotpot/review_ops.py`):**
+  - Undo keeps later notes, locked portraits, and reference faces, matching the earlier rename/favorite preservation.
+  - Undo of Skip/Different keeps aliases added after the decision.
+  - Undo refuses a decision after a later manual separation moved a snapshotted video onto a new card.
+  - Bulk Same refreshes a stale `expected_revision` after an earlier item only when the live pair still matches `expected_pair`.
+- **PC Frontend (`frontend/src/`):**
+  - `App.tsx`: Cached Videos pages overlay local rating/watched only while a local mutation is still unapplied, so companion/SSE refreshes are not painted back to stale card state. Bulk catalogue actions ignore completions after a profile/epoch switch.
+  - `ActressesView.tsx`: Favorite, alias remove, reference-face upload, portrait/anchor, lookup-name, and separate completions stay tied to the actress that started them.
+  - `JobStatusView.tsx` / `DuplicatesView.tsx`: Dismiss, clear-finished, and duplicate indexing ignore overlapping clicks.
+- **iOS/iPadOS Companion (existing `.swift` files only):**
+  - `CatalogueViews.swift`: Videos filter sheet, chips, and network query now include duration min/max. Detail PATCH/tag writes capture profile/epoch, wait for the full payload, and ignore stale completions. Catalogue watched toggles do the same.
+  - `CompanionCacheStore.swift`: Local duration filters honor `0` instead of treating it as unset.
+  - `ActressAndMediaViews.swift`: Detail reloads ignore cancelled tasks; actress PATCH and watched toggles capture profile/epoch.
+- **Tests:** Extended `backend/tests/test_v122_pc_ios_audit_fixes.py` with later notes/cover/alias preservation and later-separation undo refusal.
+
+**Current State** —
+- Full backend pytest: **408 passed, 1 skipped**. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-test file was restored (`79f0d13920b1fda816cf822bb4751bf431da0913`).
+- Frontend Vitest: **16/16 test files, 72/72 passed**; `tsc && vite build` passed with the existing chunk-size warnings.
+- Rust unit tests: **10 passed**.
+- iOS Swift static checks: **0** brace/paren mismatches across 17 `.swift` files. (No `xcodebuild` on Windows.)
+- `git status --short`: zero new `.swift` files, `project.pbxproj` unchanged, zero packaging outputs. Working tree remains uncommitted.
+
+**Next Step** — On Windows, smoke-test Close Match Review undo after a rename or later Not this person, Videos rating after a companion change, and actress portrait/alias edits while switching cards. On macOS, compile `companion/vHotpot/vHotpot.xcodeproj` in Xcode and verify Videos duration filters, applying a PC collection that already has duration, and video-detail rating/tag writes. Only package when explicitly asked. Next package must bump to **1.0.10** / companion **1010** and keep schema **18**.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 18`, `project.pbxproj` unchanged, zero new `.swift` files, and `vHotpot` in UI copy. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. Do not open the encrypted Super User library. No auto-packaging. Older clients can still omit `expected_revision`. Keep legacy pairing/header/env/`.fkenc` compatibility. Undo of an older Same still restores snapshot aliases for the merged cards.
+
+### PC and iOS bug audit & fixes (v1.22), 1 January 2027
+
+**Completed** — Audited the uncommitted v1.21/layout working tree plus remaining PC and iOS bugs, then fixed the verified issues. Schema stays **18**, zero new `.swift` files were added, `project.pbxproj` is untouched, and no packaging scripts were run. Live `vHotpot.exe` was not installed over.
+
+- **PC Backend (`backend/vhotpot/`):**
+  - `review_ops.py`: Undo keeps a later rename/favorite. History reverse refuses an older overlapping decision. Bulk Same continues after overlapping merges and requires `winner_id` for two differently named cards. Undo remaps Face Scan observation IDs and only uses a video-wide fallback when a single involved observation remains, so co-star faces are not stolen. `rank_move_targets` scores every card instead of the first 400. Pin restore skips missing observation FKs.
+  - `api.py`: Actress list payloads include `reference_asset_rel`. Undo `IntegrityError` returns 409.
+- **PC Frontend (`frontend/src/`):**
+  - `App.tsx`: Video PATCH lock, mutation-aware catalogue paint, key-repeat guard, sidebar/collection nav stack reset, drawer close after delete, sheet-open profile/epoch guard, and profile-switch clearing of the per-video PATCH lock.
+  - `ActressesView.tsx`: Split/flag/move identity guards, Back disabled during split/flag, bulk Same skips named pairs that need a survivor choice, pending Partly-the-same request cleared on Back, undo busy/session guard, rename/notes/alias identity guards, and face move-target responses tied to the selected observation.
+  - `AISettingsView.tsx`: Hydrate no longer shares the save sequence and is skipped while a save is in flight. Saves are serialized so overlapping toggles cannot apply a stale full snapshot.
+  - `VideoDetailView.tsx` / `CompanionView.tsx`: Meta/move sequence guards; companion settings sequence/busy; Apply network settings disabled while a settings PUT is in flight.
+- **Tauri / patcher:**
+  - `src-tauri/src/lib.rs`: Relative `VHOTPOT_DATA_DIR` is absolutized and passed as `--data-dir`. Secret mismatch retries attach instead of spawning a second writer. Windows startup mutex `Local\vHotpotDesktopStartup` covers resolve/spawn only.
+  - `scripts/apply_patch.py`: Stops a running `vHotpot.exe`/`GFramekeep.exe` from the target install before swapping files, with 64-bit ctypes signatures, and fails closed if the EXE stays locked.
+- **iOS/iPadOS Companion (existing `.swift` files only):**
+  - `Models.swift`: Lenient `VideoDTO` decoder for sparse `/api/duplicates` rows; `ActressDTO.reference_asset_rel`; split preview DTOs; collection duration filters.
+  - `CompanionCacheStore.swift`: `catalogueProfile` guards, sign-out clears in-memory catalogue, hide-male keeps reference portraits, hydrate generation guard, and a one-time full resync for pre-`reference_asset_rel` disk caches.
+  - `CatalogueViews.swift`: Hydrated queries require `catalogueProfile == activeProfile`. Partly the same opens split preview/confirm after the review sheet dismisses, with captured profile/epoch. Collection delete waits then reloads. AI settings saves are queued. Videos/Actresses clamp a stale page index. Video detail waits for the full payload before watch/rating writes.
+  - `ActressAndMediaViews.swift`: Outliers-only prunes hidden selections. Also-likely-wrong enters select mode. Detail reloads ignore stale profile/epoch responses.
+- **Tests:** Added `backend/tests/test_v122_pc_ios_audit_fixes.py` and kept the v1.21 frontend/backend regressions. Updated the AI Settings race test for serialized saves.
+
+**Current State** —
+- Full backend pytest: **406 passed, 1 skipped**. Pytest rewrote `docs/BENCHMARK_RESULTS.json`; the pre-test file was restored (`79f0d13920b1fda816cf822bb4751bf431da0913`).
+- Frontend Vitest: **16/16 test files, 72/72 passed**; `tsc && vite build` passed with the existing chunk-size warnings.
+- Rust unit tests: **10 passed**.
+- iOS Swift static checks: **0** brace/paren mismatches across 17 `.swift` files. (No `xcodebuild` on Windows.)
+- `git status --short`: zero new `.swift` files, `project.pbxproj` unchanged, zero packaging outputs. Working tree remains uncommitted.
+
+**Next Step** — On Windows, smoke-test Close Match Review undo/bulk Same, Videos rating persistence, and AI Settings rapid toggles. On macOS, compile `companion/vHotpot/vHotpot.xcodeproj` in Xcode and verify Partly the same, Duplicates → video detail, collection apply with duration, and Default → Super User switching. Only package when explicitly asked. Next package must bump to **1.0.10** / companion **1010** and keep schema **18**.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 18`, `project.pbxproj` unchanged, zero new `.swift` files, and `vHotpot` in UI copy. Super User HKDF labels and vault AAD stay `framekeep-superuser-*`. Do not rename `F:\Offline AI LLM Models\Framekeep-weights`. Do not open the encrypted Super User library. No auto-packaging. Older clients can still omit `expected_revision`. Keep legacy pairing/header/env/`.fkenc` compatibility.
+
+### Full-stack bug audit & fixes (v1.21), 1 January 2027
+
+**Completed** — Ran three parallel adversarial bug audits across PC Backend/Tauri, PC Frontend, and iOS/iPadOS Companion, and fixed all 20 verified concrete bugs. Schema stays **18**, zero new `.swift` files were added, `project.pbxproj` is untouched, and no packaging scripts were run.
+
+- **PC Backend (`backend/vhotpot/`):**
+  - `review_ops.py`: Fixed ML training poisoning in `_move_videos_to_actress` and `_make_named_actress_from_videos` by choosing `rep_vid` via `_find_representative_video_for_actress(conn, actress_id, set(moved|owned))` instead of `(moved[0], moved[-1])`. Fixed `different_evidence_changed` to return `False` when `decision_score is None or decision_evidence is None`. Fixed `flag_actress_videos` propagation (`also_likely_wrong` was always `[]`) by capturing `src_obs_id` before moving/separating observations and passing `flagged_observation_id=src_obs_id`. Validated `action` and move target (`!= actress_id`, exists → 404 vs FK 500) in `flag_face_observation` and included `target_actress_id` in its undo snapshot. Updated `restore_identity_state` to delete remapped phantom `borderline_suggestions` touching involved IDs before re-insert and unconditionally restore `decision_score`/`decision_evidence` (including `None`).
+  - `grouping.py`: Guarded `persist_borderline_suggestions` against reopening `manual_separation` rows or pairs with non-review hard exclusions (e.g. `same_frame`, `vision_veto`, video-level `manual_separation`), and chunked the `WHERE fo.crop_asset_rel IN (...)` query in `list_borderline_suggestions` by 400 to avoid SQLite's 999 variable limit.
+- **PC Frontend (`frontend/src/`):**
+  - `ActressesView.tsx`: Reset `movePanelOpen`, `moveTargets`, `selectedFace`, `alsoLikelyWrong`, `focusedVideoId`, and `newActressName` on actress change, plus review/history/help state on profile/epoch change. Guarded `applyFlag` and `x`/`n` shortcuts when nothing is selected, set `focusedVideoId` on `m` fallback, disabled non-owned co-star face chips and fetched `/move-targets` on owned face click. Added `bulkConfirm`, `movePanelOpen`, and `selectedFace` to the capture-phase `Escape` handler (clearing `bulkConfirm` when closing `reviewOpen`). Mirrored concurrency/session guards and `refreshGallery()` on `same_person` in `bulkResolveClearPairs`. Moved `openPartlySame` `/split-preview` fetch into an effect gated on `selectedActressId === pendingSplitActressRef.current`.
+  - `App.tsx`: Cleared `selectedActressId` when clicking the sidebar `.job-footer-pod` so `Escape` on Job Status never jumps back to Actresses.
+  - `AISettingsView.tsx`: Added `settingsSeqRef` monotonic sequence guard across `hydrate` and `saveSettings` so out-of-order responses never revert a newer toggle.
+- **iOS/iPadOS Companion (`companion/vHotpot/vHotpot/` — existing `.swift` files only):**
+  - `Views/CatalogueViews.swift`: Moved `extraA`/`extraB` horizontal crop strips outside the Close Match Review Sheet's `.simultaneousGesture(DragGesture(...))` subtree so scrolling crops never triggers accidental Same/Different merges. Added `reviewResolveBusy` guard, disabled state, and `appState.handleAPIError(error)` handling to `undoLastReview()`.
+  - `Views/ActressAndMediaViews.swift`: Matched list mode's selection overlay/hit-testing to grid mode (fixing unconditional `.onTapGesture` interfering with `NavigationLink` and co-star buttons during select mode). Disabled non-owned co-star face chips (`face.actress_id != actressId`). Added dedicated `pendingMoveVideoIds` so context-menu `"Move to…"` / `"Make new actress"` never leak `selectedVideoIds` or present an empty dialog.
+  - `App/AppState.swift`: Hydrated `syncStore` for `targetProfile` *before* publishing `activeProfile` / `sessionEpoch` in `switchProfile` (eliminating Default video flashes and 404 prefetches on `.default` → `.superuser`). Guarded `self.sessionToken == tok` after awaits and in `catch` blocks inside `resumeSessionOnForeground()`.
+- **Tests:** Added `backend/tests/test_v121_full_audit_fixes.py` (6 tests) and `frontend/src/test/ui-audit-round7.test.tsx` (2 tests).
+
+**Current State** —
+- Targeted backend pytest (`test_v121_full_audit_fixes.py`, `test_review_upgrade.py`, `test_review_feedback.py`, `test_v120_actress_batch_remove_and_review.py`): **46/46 passed** (45 passed in initial batch + 6/6 on `test_v121_full_audit_fixes.py` after fixing the `limit` assertion).
+- Frontend Vitest: **16/16 test files, 72/72 passed**; `tsc && vite build` passed with **0 errors** (3.95s).
+- iOS Swift static checks: **0** brace/paren mismatches across all `.swift` files. (No `xcodebuild` on Windows.)
+- `git status --short`: zero new `.swift` files, `project.pbxproj` unchanged, zero packaging outputs.
+
+**Next Step** — On Windows, smoke-test Actress Detail multi-select Move/New/Flag/Undo and Close Match Review bulk accept. On macOS, compile `companion/vHotpot/vHotpot.xcodeproj` in Xcode and verify review crop scrolling, actress list taps, and Default → Super User switching. Only package when explicitly asked.
+
+**Watchouts** — Keep `SCHEMA_VERSION = 18`, `project.pbxproj` unchanged, zero new `.swift` files, and `vHotpot` in UI copy. No auto-packaging.
+
+### AI Settings scrolling fix & iOS Companion font/UI layout audit, 1 January 2027
+
+**Completed** — Fixed desktop & iOS AI Settings scrolling bugs and audited/optimized typography (Dynamic Type) and responsive layout fit across all iOS/iPadOS companion SwiftUI views. Schema stays **18**, zero new `.swift` files were added, `project.pbxproj` is untouched, and no installer, patch, or Xcode package was built.
+
+- **Desktop PC (`frontend/src/`):**
+  - `styles/theme.css`: Fixed `.main-pane-stage` (added `flex: 1 1 0%; display: flex; flex-direction: column; min-height: 0; height: 100%; overflow: hidden`) so views inside `<PaneStage>` (including AI Settings) receive bounded height for internal vertical scrolling; hardened `.content-scroll` with `min-height: 0; overscroll-behavior: contain`; added `.ai-settings-shell` and `.ai-toast-region` floating toast styles.
+  - `components/AISettingsView.tsx`: Wrapped content in `.ai-settings-shell`, moved `{notice}`/`{error}` into a dismissible floating `.ai-toast-region` outside `.content-scroll` (preventing layout jumps on toggles), auto-dismissed transient notices after 4.5s, and reset `scrollContainerRef` scroll offset to `0` on sub-tab changes.
+  - `test/ai-settings-scroll.test.tsx`: Added regression test verifying `.ai-toast-region` renders outside `.content-scroll`, dismiss works, and sub-tab switches call `scrollTo({ top: 0 })`.
+- **iOS/iPadOS Companion (`companion/vHotpot/vHotpot/` — existing `.swift` files only):**
+  - `Models/Models.swift`: Added `VHotpotTheme.chipFill` and shared Dynamic Type typography tokens (`heroTitleFont`, `displayTitleFont`, `detailTitleFont`, `sectionTitleFont`, `cardTitleFont`, `helperFont`, `badgeFont`, `numericBadgeFont`). Improved Light Mode card border contrast in `LiquidGlassCardModifier`. Shortened `StreamCodecPreference.auto` label to `"Auto"`.
+  - `App/PrivacyOverlay.swift`: Replaced hardcoded font sizes with theme tokens, added outer padding on `PrivacyOverlayView`, and wrapped `AppLockOverlayView` in a keyboard-dismissing `ScrollView` with full-width stacked `Unlock` / biometric buttons.
+  - `Views/AdaptiveRootView.swift`: Compacted Vault profile chip label on narrow toolbars, switched title font to `sectionTitleFont`, and prevented narrow sidebar button wrapping.
+  - `Views/PairingAndAuthViews.swift`: Made QR viewfinder adaptive with `GeometryReader` and rounded-rect instructions, stacked pinned fingerprint below the PC URL in `LoginView`, constrained `SuperUserUnlockSheet` width on iPad with `.scrollDismissesKeyboard(.interactively)`, and replaced fixed fonts with Dynamic Type.
+  - `Playback/VideoPlayerView.swift` & `Playback/ShareVideoSheet.swift`: Made stream control bar collapsible via toolbar toggle (auto-collapsing in compact-height landscape), removed `" (N/A)"` suffix from quality segments, put handoff badges/buttons in a uniform horizontal `ScrollView`, shortened error buttons, added centered `ScrollView` + middle-truncation in `ShareVideoSheet`.
+  - `Views/ActressAndMediaViews.swift`: Moved header action buttons below portrait in a horizontal `ScrollView`, split Primary Videos toolbar into 2 rows, redesigned bottom multi-select bar into a 2-row `VStack` with top `Divider()`, fixed co-star face strip taps (horizontal `ScrollView` + `NavigationLink` scoped to row header instead of full-row overlay), removed dead `.swipeActions` outside `List` and moved `Move to…` / `Make new actress` into `.contextMenu`.
+  - `Views/CatalogueViews.swift`: Fixed **CRITICAL** multi-button `Form` row bug in `CompanionAISettingsView` (`Pause`/`Cancel` now have explicit `.buttonStyle(.bordered).controlSize(.small)`), moved `statusBanner` to a dismissible `.safeAreaInset(edge: .top)`, collapsed `jobsHelpSection()`, shortened segmented picker labels (`Standard`/`Adult`/`Vision`, `All`/`Tags`/`Faces`/`Ready`), unified model-pack metadata & scrollable pack action buttons, standardized helper fonts & loading spinner/Retry. Replaced all remaining hardcoded `.font(.system(size:` calls, added `.monospacedDigit()` on counters/durations/scores, replaced `outerStroke` pill fills with `chipFill`, refined grid stage aspect ratios and 375pt `small` actress columns (`2` cols < 390pt), added `CompanionVideosView` landscape header compaction / list empty state / `.scrollDismissesKeyboard(.interactively)`, switched `CompanionVideoDetailView` 2-column split to `detailGeo.size.width >= 720`, fixed Close Match Review Sheet crop-strip overflow (horizontal `ScrollView`, responsive square portraits, horizontal `compare_pairs` strip below actions, horizontal-dominance swipe gesture on comparison card), wrapped `CompanionFoldersView` actions in horizontal `ScrollView`, tightened `CompanionDuplicatesView` / `CompanionJobsView` (renamed nav title `"Activity"` → `"Job Status"`) / `CompanionSecuritySettingsView` (`LabeledContent`, nav title `"Security"`).
+
+**Current State** —
+- Frontend Vitest: **15/15 test files, 70/70 passed**; `tsc && vite build` passed with **0 errors** (3.04s).
+- iOS Swift static checks: **0** hardcoded `.font(.system(size:` calls outside `Models.swift`'s proportional emblem icon (`size * 0.44`), **0** dead `.swipeActions` in `ActressAndMediaViews.swift`, balanced braces/parens across all `.swift` files. (No `xcodebuild` on Windows.)
+- `git status --short`: zero new `.swift` files, `project.pbxproj` unchanged, zero packaging outputs.
+
+**Next Step** — On Windows, smoke-test scrolling and floating toasts across all 3 AI Settings sub-tabs. On macOS, compile `companion/vHotpot/vHotpot.xcodeproj` in Xcode and verify Dynamic Type, compact 375pt portrait, iPhone landscape (including video player & App Lock), and Close Match Review Sheet layouts. Only package when explicitly asked.
+
+**Watchouts** — No backend or schema changes (schema remains **18**). Keep `project.pbxproj` unchanged and do not add new `.swift` files. Keep `vHotpot` in UI copy. No auto-packaging.
 
 ### Rebase onto origin/main and push, 31 December 2026
 

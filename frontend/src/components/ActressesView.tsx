@@ -175,6 +175,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const detailAbortRef = useRef<AbortController | null>(null);
   const selectedActressIdRef = useRef(selectedActressId);
   selectedActressIdRef.current = selectedActressId;
+  const sessionKeyRef = useRef(`${profile}:${epoch}`);
+  sessionKeyRef.current = `${profile}:${epoch}`;
+  const pendingSplitActressRef = useRef<number | null>(null);
+  const selectedFaceRef = useRef<{ videoId: number; observationId: number } | null>(null);
   const batchSeparateBusyRef = useRef(false);
 
   // Drill-down detail state
@@ -204,6 +208,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   const [alsoLikelyWrong, setAlsoLikelyWrong] = useState<Array<{ video_id: number; title: string; score: number; crop_asset_rel?: string | null }>>([]);
   const [focusedVideoId, setFocusedVideoId] = useState<number | null>(null);
   const [selectedFace, setSelectedFace] = useState<{ videoId: number; observationId: number } | null>(null);
+  selectedFaceRef.current = selectedFace;
   const [editingNotes, setEditingNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
 
@@ -303,6 +308,15 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     savingDecision.current = false;
     setReviewOpen(false);
     setReviewIndex(0);
+    setBulkConfirm(null);
+    setHistoryOpen(false);
+    setReviewHistory([]);
+    setLearningStats(null);
+    setHelpOpen(false);
+    setTeachPairs([]);
+    setTeachIndex(0);
+    setTeachNotice('');
+    setAdapterNote('');
     setLookupConfirm(null);
     setLookupResult(null);
     setScanFolderId('');
@@ -312,6 +326,12 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   useEffect(() => {
     setSplitOpen(false);
     setSplitPreview(null);
+    setMovePanelOpen(false);
+    setMoveTargets([]);
+    setSelectedFace(null);
+    setAlsoLikelyWrong([]);
+    setFocusedVideoId(null);
+    setNewActressName('');
     setRenamingId(null);
     setRenameDraft('');
     setAliasDraft('');
@@ -464,38 +484,66 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   };
 
   const undoReview = async (historyId?: number) => {
+    if (savingDecision.current || reviewLoading) return;
+    savingDecision.current = true;
+    const session = reviewSession.current;
     try {
       await apiRequest('/api/grouping/review/undo', {
         method: 'POST',
         body: JSON.stringify({ history_id: historyId ?? null }),
       });
+      if (session !== reviewSession.current) return;
       invalidateProfileCache(profile);
       setNotice({ kind: 'success', text: 'Reversed the last grouping decision.' });
       setReviewRefresh((n) => n + 1);
       refreshGallery();
       if (selectedActressId) await loadDetail(selectedActressId);
+      if (session !== reviewSession.current) return;
       void loadReviewMeta();
     } catch (err: any) {
+      if (session !== reviewSession.current) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not undo that decision.' });
+    } finally {
+      if (session === reviewSession.current) savingDecision.current = false;
     }
   };
 
-  const openPartlySame = async (pair: SuggestedMerge) => {
+  const openPartlySame = (pair: SuggestedMerge) => {
     const actressId = pair.videos_a >= pair.videos_b ? pair.actress_a : pair.actress_b;
+    pendingSplitActressRef.current = actressId;
     onSelectActress(actressId);
-    try {
-      const preview = await apiRequest<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null }>(
-        `/api/actresses/${actressId}/split-preview`,
-      );
-      setSplitPreview(preview);
-      setSplitOpen(true);
-    } catch (err: any) {
-      setNotice({ kind: 'error', text: err?.message || 'Could not open Split actress for this pair.' });
-    }
   };
+
+  useEffect(() => {
+    const target = pendingSplitActressRef.current;
+    if (target === null) return;
+    if (selectedActressId !== target) {
+      pendingSplitActressRef.current = null;
+      return;
+    }
+    pendingSplitActressRef.current = null;
+    apiRequest<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null }>(
+      `/api/actresses/${target}/split-preview`,
+    )
+      .then((preview) => {
+        if (selectedActressIdRef.current !== target) return;
+        setSplitPreview(preview);
+        setSplitOpen(true);
+      })
+      .catch((err: any) => {
+        if (selectedActressIdRef.current !== target) return;
+        setNotice({ kind: 'error', text: err?.message || 'Could not open Split actress for this pair.' });
+      });
+  }, [selectedActressId]);
 
   const applyFlag = async (action: 'not_this_person' | 'move' | 'new_actress', targetId?: number) => {
-    if (!detail) return;
+    if (!detail || flagBusy) return;
+    const actressId = detail.actress.id;
+    const ids = selectedVideoIds.length ? selectedVideoIds : (focusedVideoId ? [focusedVideoId] : []);
+    if (!selectedFace && ids.length === 0) {
+      setNotice({ kind: 'info', text: 'Select a video or face first.' });
+      return;
+    }
     setFlagBusy(true);
     try {
       let res: { also_likely_wrong?: Array<{ video_id: number; title: string; score: number }>; history_id?: number; label_counter_text?: string };
@@ -505,7 +553,6 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
           body: JSON.stringify({ action, target_actress_id: targetId, new_name: newActressName || undefined }),
         });
       } else {
-        const ids = selectedVideoIds.length ? selectedVideoIds : (focusedVideoId ? [focusedVideoId] : []);
         res = await apiRequest(`/api/actresses/${detail.actress.id}/videos/flag`, {
           method: 'POST',
           body: JSON.stringify({
@@ -517,11 +564,13 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         });
       }
       invalidateProfileCache(profile);
+      if (selectedActressIdRef.current !== actressId) return;
       setAlsoLikelyWrong(res.also_likely_wrong || []);
       setSelectedVideoIds([]);
       setSelectedFace(null);
       setMovePanelOpen(false);
-      await loadDetail(detail.actress.id);
+      await loadDetail(actressId);
+      if (selectedActressIdRef.current !== actressId) return;
       setNotice({
         kind: 'success',
         undoHistoryId: res.history_id,
@@ -529,6 +578,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       });
       void loadReviewMeta();
     } catch (err: any) {
+      if (selectedActressIdRef.current !== actressId) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not flag the selected videos.' });
     } finally {
       setFlagBusy(false);
@@ -536,21 +586,37 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
   };
 
   const bulkResolveClearPairs = async (action: 'same_person' | 'different') => {
+    if (savingDecision.current || reviewLoading || reviewError) return;
     const clear = suggested.filter((pair) => (
       action === 'same_person' ? pair.score >= 0.60 : pair.score <= 0.47
     ));
-    if (!clear.length) {
-      setNotice({ kind: 'info', text: action === 'same_person' ? 'No clearly same pairs on this page.' : 'No clearly different pairs on this page.' });
+    const needsNameChoice = (pair: SuggestedMerge) => (
+      action === 'same_person'
+      && pair.named_a === true
+      && pair.named_b === true
+      && pair.name_a !== pair.name_b
+    );
+    const autoClear = clear.filter((pair) => !needsNameChoice(pair));
+    if (!autoClear.length) {
+      setNotice({
+        kind: 'info',
+        text: clear.length
+          ? 'Named pairs with different names need a survivor choice. Resolve those one at a time.'
+          : (action === 'same_person' ? 'No clearly same pairs on this page.' : 'No clearly different pairs on this page.'),
+      });
       setBulkConfirm(null);
       return;
     }
+    savingDecision.current = true;
+    const session = reviewSession.current;
+    queueRequest.current++;
     setResolveBusy(true);
     try {
-      await apiRequest('/api/actresses/suggested-merges/bulk-resolve', {
+      const outcome = await apiRequest<{ count?: number }>('/api/actresses/suggested-merges/bulk-resolve', {
         method: 'POST',
         body: JSON.stringify({
           confirm: true,
-          items: clear.map((pair) => ({
+          items: autoClear.map((pair) => ({
             id: pair.id,
             action,
             expected_pair: [pair.actress_a, pair.actress_b],
@@ -560,14 +626,25 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         }),
       });
       invalidateProfileCache(profile);
-      setNotice({ kind: 'success', text: `Applied ${clear.length} clear ${action === 'same_person' ? 'same' : 'different'} decisions.` });
+      if (session !== reviewSession.current) return;
+      const applied = outcome?.count ?? autoClear.length;
+      const left = autoClear.length - applied;
+      setNotice({
+        kind: 'success',
+        text: `Applied ${applied} clear ${action === 'same_person' ? 'same' : 'different'} decisions.${left > 0 ? ` ${left} overlapped an earlier merge. Check the refreshed queue.` : ''}`,
+      });
       setBulkConfirm(null);
+      if (action === 'same_person') refreshGallery();
       setReviewRefresh((n) => n + 1);
       void loadReviewMeta();
     } catch (err: any) {
+      if (session !== reviewSession.current) return;
       setNotice({ kind: 'error', text: err?.message || 'Bulk review was rejected. Reload and try again.' });
     } finally {
-      setResolveBusy(false);
+      if (session === reviewSession.current) {
+        savingDecision.current = false;
+        setResolveBusy(false);
+      }
     }
   };
 
@@ -617,7 +694,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
 
   // Capture-phase Escape handler for modals & inline edit states (prevents parent navigation Back)
   useEffect(() => {
-    if (!lookupConfirm && !lookupResult && !mergeConfirmOpen && renamingId === null && !splitOpen && !helpOpen && !reviewOpen) {
+    if (!lookupConfirm && !lookupResult && !mergeConfirmOpen && renamingId === null && !splitOpen && !movePanelOpen && !selectedFace && !bulkConfirm && !helpOpen && !reviewOpen) {
       return;
     }
     const onKeyCapture = (e: KeyboardEvent) => {
@@ -635,18 +712,24 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         setRenamingId(null);
       } else if (splitOpen) {
         setSplitOpen(false);
+      } else if (movePanelOpen || selectedFace) {
+        setMovePanelOpen(false);
+        setSelectedFace(null);
       } else if (helpOpen) {
         setHelpOpen(false);
+      } else if (bulkConfirm) {
+        setBulkConfirm(null);
       } else if (nameChoice) {
         setNameChoice(null);
         reviewCardRef.current?.focus();
       } else if (reviewOpen) {
+        setBulkConfirm(null);
         setReviewOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [lookupConfirm, lookupResult, lookupBusy, mergeConfirmOpen, mergeBusy, renamingId, splitOpen, helpOpen, reviewOpen, nameChoice]);
+  }, [lookupConfirm, lookupResult, lookupBusy, mergeConfirmOpen, mergeBusy, renamingId, splitOpen, movePanelOpen, selectedFace, bulkConfirm, helpOpen, reviewOpen, nameChoice]);
 
   const buildGalleryPath = (targetPage: number) => {
     const params = new URLSearchParams({
@@ -785,9 +868,10 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         body: JSON.stringify({ is_favorite: !act.is_favorite }),
       });
       invalidateProfileCache(profile);
-      if (selectedActressId === act.id) await loadDetail(act.id);
+      if (selectedActressIdRef.current === act.id) await loadDetail(act.id);
       else refreshGallery();
     } catch (err: any) {
+      if (selectedActressIdRef.current != null && selectedActressIdRef.current !== act.id) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not update favorite status' });
     }
   };
@@ -799,10 +883,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         body: JSON.stringify({ name: renameDraft }),
       });
       invalidateProfileCache(profile);
-      setRenamingId(null);
-      if (selectedActressId === id) await loadDetail(id);
-      else refreshGallery();
+      setRenamingId((cur) => (cur === id ? null : cur));
+      if (selectedActressIdRef.current !== id) {
+        refreshGallery();
+        return;
+      }
+      await loadDetail(id);
     } catch (err: any) {
+      if (selectedActressIdRef.current != null && selectedActressIdRef.current !== id) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not rename actress' });
     }
   };
@@ -814,10 +902,13 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
         body: JSON.stringify({ notes: notesDraft }),
       });
       invalidateProfileCache(profile);
+      if (selectedActressIdRef.current !== id) return;
       setEditingNotes(false);
       await loadDetail(id);
+      if (selectedActressIdRef.current !== id) return;
       setNotice({ kind: 'success', text: 'Notes saved.' });
     } catch (err: any) {
+      if (selectedActressIdRef.current !== id) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not save notes' });
     }
   };
@@ -827,9 +918,11 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     try {
       await apiRequest(`/api/actresses/${id}`, { method: 'PATCH', body: JSON.stringify({ add_alias: aliasDraft.trim() }) });
       invalidateProfileCache(profile);
+      if (selectedActressIdRef.current !== id) return;
       setAliasDraft('');
       await loadDetail(id);
     } catch (err: any) {
+      if (selectedActressIdRef.current !== id) return;
       setNotice({ kind: 'error', text: err?.message || 'Could not add alias' });
     }
   };
@@ -1018,7 +1111,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                           invalidateProfileCache(profile);
                           const targetId = lookupResult.actress_id;
                           setLookupResult(null);
-                          if (selectedActressId === targetId) await loadDetail(targetId);
+                          if (selectedActressIdRef.current === targetId) await loadDetail(targetId);
                           else refreshGallery();
                         } catch (err: any) {
                           setNotice({ kind: 'error', text: err?.message || 'Failed to apply performer name' });
@@ -1062,30 +1155,48 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
       const key = e.key.toLowerCase();
       if (key !== 'x' && key !== 'm' && key !== 'n') return;
       e.preventDefault();
-      if (key === 'x') void applyFlag('not_this_person');
-      else if (key === 'm') {
+      if (flagBusy) return;
+      if (key === 'x') {
+        if (!selectedFace && selectedVideoIds.length === 0 && !focusedVideoId) {
+          setNotice({ kind: 'info', text: 'Select a video or face first.' });
+          return;
+        }
+        void applyFlag('not_this_person');
+      } else if (key === 'm') {
         const first = selectedVideoIds[0] || focusedVideoId || detail.videos[0]?.id;
         if (!first) return;
+        if (!selectedVideoIds.length && !focusedVideoId) {
+          setFocusedVideoId(first);
+        }
+        const aid = detail.actress.id;
         void apiRequest<{ items: Array<{ actress_id: number; name: string; score: number }> }>(
-          `/api/actresses/${detail.actress.id}/videos/${first}/move-targets`,
+          `/api/actresses/${aid}/videos/${first}/move-targets`,
         ).then((res) => {
+          if (selectedActressIdRef.current !== aid) return;
           setMoveTargets(res.items || []);
           setMovePanelOpen(true);
-        }).catch((err: any) => setNotice({ kind: 'error', text: err?.message || 'Could not rank move targets' }));
+        }).catch((err: any) => {
+          if (selectedActressIdRef.current !== aid) return;
+          setNotice({ kind: 'error', text: err?.message || 'Could not rank move targets' });
+        });
       } else if (key === 'n') {
+        if (!selectedFace && selectedVideoIds.length === 0 && !focusedVideoId) {
+          setNotice({ kind: 'info', text: 'Select a video or face first.' });
+          return;
+        }
         setMovePanelOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedActressId, detail, reviewOpen, splitOpen, helpOpen, movePanelOpen, selectedVideoIds, focusedVideoId, selectedFace, newActressName]);
+  }, [selectedActressId, detail, reviewOpen, splitOpen, helpOpen, movePanelOpen, selectedVideoIds, focusedVideoId, selectedFace, newActressName, flagBusy]);
 
   // ---- Actress Drill-Down View ----
   if (selectedActressId !== null && !detail) {
     return (
       <div className="content-scroll" ref={setScrollNode}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null}>
+          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null || splitBusy || flagBusy}>
             <ArrowLeft size={14} /> Back to Actresses
           </button>
         </div>
@@ -1117,7 +1228,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
     return (
       <div className="content-scroll" ref={setScrollNode}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
-          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null}>
+          <button onClick={() => onSelectActress(null)} data-testid="actress-back-btn" disabled={batchSeparateBusy || separatingVideoId !== null || splitBusy || flagBusy}>
             <ArrowLeft size={14} /> Back to Actresses
           </button>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1213,11 +1324,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     style={{ padding: 0, marginLeft: 4 }}
                     aria-label={`Remove alias ${al}`}
                     onClick={async () => {
+                      const actressId = a.id;
                       try {
-                        await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ remove_alias: al }) });
+                        await apiRequest(`/api/actresses/${actressId}`, { method: 'PATCH', body: JSON.stringify({ remove_alias: al }) });
                         invalidateProfileCache(profile);
-                        await loadDetail(a.id);
+                        if (selectedActressIdRef.current !== actressId) return;
+                        await loadDetail(actressId);
                       } catch (err: any) {
+                        if (selectedActressIdRef.current !== actressId) return;
                         setNotice({ kind: 'error', text: err?.message || 'Could not remove alias' });
                       }
                     }}
@@ -1292,14 +1406,17 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     const file = e.target.files?.[0];
                     e.target.value = '';
                     if (!file) return;
+                    const actressId = a.id;
                     try {
                       const fd = new FormData();
                       fd.append('file', file);
-                      await apiRequest(`/api/actresses/${a.id}/reference-face`, { method: 'POST', body: fd });
+                      await apiRequest(`/api/actresses/${actressId}/reference-face`, { method: 'POST', body: fd });
                       invalidateProfileCache(profile);
+                      if (selectedActressIdRef.current !== actressId) return;
                       setNotice({ kind: 'success', text: 'Reference face uploaded and saved.' });
-                      await loadDetail(a.id);
+                      await loadDetail(actressId);
                     } catch (err: any) {
+                      if (selectedActressIdRef.current !== actressId) return;
                       setNotice({ kind: 'error', text: err?.message || 'Failed to upload reference face' });
                     }
                   }}
@@ -1309,11 +1426,13 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               <button
                 data-testid="split-actress"
                 onClick={async () => {
+                  const actressId = a.id;
                   setSplitBusy(true);
                   try {
                     const preview = await apiRequest<{ can_split: boolean; clusters: SplitClusterPreview[]; reason?: string | null }>(
-                      `/api/actresses/${a.id}/split-preview`,
+                      `/api/actresses/${actressId}/split-preview`,
                     );
+                    if (selectedActressIdRef.current !== actressId) return;
                     setSplitPreview(preview);
                     setSplitOpen(true);
                     window.setTimeout(() => {
@@ -1323,6 +1442,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       }
                     }, 0);
                   } catch (err: any) {
+                    if (selectedActressIdRef.current !== actressId) return;
                     setNotice({ kind: 'error', text: err?.message || 'Could not preview actress split' });
                   } finally {
                     setSplitBusy(false);
@@ -1389,12 +1509,15 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                       disabled={anchorBusy}
                       style={{ padding: '2px 6px', fontSize: 10.5 }}
                       onClick={async () => {
+                        const actressId = a.id;
                         setAnchorBusy(true);
                         try {
-                          await apiRequest(`/api/actresses/${a.id}/anchors/${af.id}`, { method: 'DELETE' });
+                          await apiRequest(`/api/actresses/${actressId}/anchors/${af.id}`, { method: 'DELETE' });
                           invalidateProfileCache(profile);
-                          await loadDetail(a.id);
+                          if (selectedActressIdRef.current !== actressId) return;
+                          await loadDetail(actressId);
                         } catch (err: any) {
+                          if (selectedActressIdRef.current !== actressId) return;
                           setNotice({ kind: 'error', text: err?.message || 'Could not remove pinned anchor' });
                         } finally {
                           setAnchorBusy(false);
@@ -1422,11 +1545,14 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               )}
               {a.cover_locked && (
                 <button onClick={async () => {
+                  const actressId = a.id;
                   try {
-                    await apiRequest(`/api/actresses/${a.id}`, { method: 'PATCH', body: JSON.stringify({ reset_cover: true }) });
+                    await apiRequest(`/api/actresses/${actressId}`, { method: 'PATCH', body: JSON.stringify({ reset_cover: true }) });
                     invalidateProfileCache(profile);
-                    await loadDetail(a.id);
+                    if (selectedActressIdRef.current !== actressId) return;
+                    await loadDetail(actressId);
                   } catch (err: any) {
+                    if (selectedActressIdRef.current !== actressId) return;
                     setNotice({ kind: 'error', text: err?.message || 'Could not reset portrait' });
                   }
                 }}>Reset to automatic portrait</button>
@@ -1445,14 +1571,17 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   <div key={pc.asset_rel} style={{ flex: '0 0 98px', display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <button
                       onClick={async () => {
+                        const actressId = a.id;
                         try {
-                          await apiRequest(`/api/actresses/${a.id}`, {
+                          await apiRequest(`/api/actresses/${actressId}`, {
                             method: 'PATCH',
                             body: JSON.stringify({ cover_asset_rel: pc.asset_rel, cover_source: pc.source }),
                           });
                           invalidateProfileCache(profile);
-                          await loadDetail(a.id);
+                          if (selectedActressIdRef.current !== actressId) return;
+                          await loadDetail(actressId);
                         } catch (err: any) {
+                          if (selectedActressIdRef.current !== actressId) return;
                           setNotice({ kind: 'error', text: err?.message || 'Could not set portrait' });
                         }
                       }}
@@ -1485,19 +1614,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                         data-testid={`pin-anchor-${pc.observation_id}`}
                         disabled={anchorBusy}
                         onClick={async () => {
+                          const actressId = a.id;
                           setAnchorBusy(true);
                           try {
                             if (pc.pinned && pc.anchor_id) {
-                              await apiRequest(`/api/actresses/${a.id}/anchors/${pc.anchor_id}`, { method: 'DELETE' });
+                              await apiRequest(`/api/actresses/${actressId}/anchors/${pc.anchor_id}`, { method: 'DELETE' });
                             } else {
-                              await apiRequest(`/api/actresses/${a.id}/anchors`, {
+                              await apiRequest(`/api/actresses/${actressId}/anchors`, {
                                 method: 'POST',
                                 body: JSON.stringify({ observation_id: pc.observation_id }),
                               });
                             }
                             invalidateProfileCache(profile);
-                            await loadDetail(a.id);
+                            if (selectedActressIdRef.current !== actressId) return;
+                            await loadDetail(actressId);
                           } catch (err: any) {
+                            if (selectedActressIdRef.current !== actressId) return;
                             setNotice({ kind: 'error', text: err?.message || 'Could not update pinned anchor' });
                           } finally {
                             setAnchorBusy(false);
@@ -1672,14 +1804,17 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     className="video-card-still-btn"
                     onClick={() => {
                       if (v.has_sheet) {
+                        const sheetSession = `${profile}:${epoch}`;
                         openSheetViewerNative(v.id, v.title, profile, epoch)
                           .then((opened) => {
+                            if (sessionKeyRef.current !== sheetSession) return;
                             if (!opened) {
                               if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
                               else onOpenVideo(v.id);
                             }
                           })
                           .catch(() => {
+                            if (sessionKeyRef.current !== sheetSession) return;
                             if (onOpenSheetInline) onOpenSheetInline(v.id, v.title);
                             else onOpenVideo(v.id);
                           });
@@ -1735,22 +1870,39 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                   )}
                   {(v.faces || []).length > 0 && (
                     <div className="video-face-row" data-testid={`video-faces-${v.id}`}>
-                      {(v.faces || []).map((face) => (
-                        <button
-                          type="button"
-                          key={face.observation_id}
-                          className={`review-crop-btn${selectedFace?.observationId === face.observation_id ? ' is-active' : ''}`}
-                          data-testid={`face-crop-${face.observation_id}`}
-                          title="Flag this face"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedFace({ videoId: v.id, observationId: face.observation_id });
-                            setFocusedVideoId(v.id);
-                          }}
-                        >
-                          <img src={assetUrl(profile, face.crop_asset_rel)} alt="" />
-                        </button>
-                      ))}
+                      {(v.faces || []).map((face) => {
+                        const ownedByThis = face.actress_id == null || face.actress_id === a.id;
+                        return (
+                          <button
+                            type="button"
+                            key={face.observation_id}
+                            className={`review-crop-btn${selectedFace?.observationId === face.observation_id ? ' is-active' : ''}`}
+                            data-testid={`face-crop-${face.observation_id}`}
+                            title={ownedByThis ? 'Flag this face' : 'Assigned to another actress'}
+                            disabled={!ownedByThis}
+                            style={ownedByThis ? undefined : { opacity: 0.45, cursor: 'default' }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!ownedByThis) return;
+                              setSelectedFace({ videoId: v.id, observationId: face.observation_id });
+                              setFocusedVideoId(v.id);
+                              setMoveTargets([]);
+                              setMovePanelOpen(true);
+                              const aid = a.id;
+                              const observationId = face.observation_id;
+                              void apiRequest<{ items: Array<{ actress_id: number; name: string; score: number }> }>(
+                                `/api/actresses/${aid}/videos/${v.id}/move-targets`,
+                              ).then((res) => {
+                                if (selectedActressIdRef.current !== aid) return;
+                                if (selectedFaceRef.current?.observationId !== observationId) return;
+                                setMoveTargets(res.items || []);
+                              }).catch(() => {});
+                            }}
+                          >
+                            <img src={assetUrl(profile, face.crop_asset_rel)} alt="" />
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   <button
@@ -1760,19 +1912,22 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     disabled={separatingVideoId !== null || batchSeparateBusy}
                     onClick={async (e) => {
                       e.stopPropagation();
+                      const actressId = a.id;
                       setSeparatingVideoId(v.id);
                       try {
-                        await apiRequest(`/api/actresses/${a.id}/videos/${v.id}/separate`, { method: 'POST' });
+                        await apiRequest(`/api/actresses/${actressId}/videos/${v.id}/separate`, { method: 'POST' });
                         invalidateProfileCache(profile);
+                        if (selectedActressIdRef.current !== actressId) return;
                         setSelectedVideoIds((prev) => prev.filter((id) => id !== v.id));
-                        await loadDetail(a.id);
-                        if (selectedActressIdRef.current !== a.id) return;
+                        await loadDetail(actressId);
+                        if (selectedActressIdRef.current !== actressId) return;
                         setLearningNotice({
                           count: 1,
                           message: 'Removed 1 video from this actress. The separation is saved. Run Auto Grouping to check for a better match.',
                         });
                         setNotice({ kind: 'success', text: 'Video removed from this actress and saved for Auto Grouping learning.' });
                       } catch (err: any) {
+                        if (selectedActressIdRef.current !== actressId) return;
                         setNotice({ kind: 'error', text: err?.message || 'Could not separate video' });
                       } finally {
                         setSeparatingVideoId(null);
@@ -1799,17 +1954,19 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                 batchSeparateBusyRef.current = true;
                 setBatchSeparateBusy(true);
                 const toRemove = [...selectedVideoIds];
+                const actressId = a.id;
                 try {
-                  const res = await apiRequest<{ removed_count?: number }>(`/api/actresses/${a.id}/videos/separate-batch`, {
+                  const res = await apiRequest<{ removed_count?: number }>(`/api/actresses/${actressId}/videos/separate-batch`, {
                     method: 'POST',
                     body: JSON.stringify({ video_ids: toRemove }),
                   });
                   const count = Number(res?.removed_count ?? toRemove.length);
                   invalidateProfileCache(profile);
+                  if (selectedActressIdRef.current !== actressId) return;
                   setSelectedVideoIds([]);
                   setLastSelectedVideoId(null);
-                  await loadDetail(a.id);
-                  if (selectedActressIdRef.current !== a.id) return;
+                  await loadDetail(actressId);
+                  if (selectedActressIdRef.current !== actressId) return;
                   setLearningNotice({
                     count,
                     message: `Removed ${count} ${count === 1 ? 'video' : 'videos'} from this actress. The separations are saved. Run Auto Grouping to check for better matches.`,
@@ -1819,6 +1976,7 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     text: `Removed ${count} ${count === 1 ? 'video' : 'videos'} from this actress and saved feedback for learning.`,
                   });
                 } catch (err: any) {
+                  if (selectedActressIdRef.current !== actressId) return;
                   setNotice({ kind: 'error', text: err?.message || 'Could not remove selected videos' });
                 } finally {
                   batchSeparateBusyRef.current = false;
@@ -1834,13 +1992,16 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
               onClick={async () => {
                 const first = selectedVideoIds[0];
                 if (!first) return;
+                const actressId = a.id;
                 try {
                   const res = await apiRequest<{ items: Array<{ actress_id: number; name: string; score: number }> }>(
-                    `/api/actresses/${a.id}/videos/${first}/move-targets`,
+                    `/api/actresses/${actressId}/videos/${first}/move-targets`,
                   );
+                  if (selectedActressIdRef.current !== actressId) return;
                   setMoveTargets(res.items || []);
                   setMovePanelOpen(true);
                 } catch (err: any) {
+                  if (selectedActressIdRef.current !== actressId) return;
                   setNotice({ kind: 'error', text: err?.message || 'Could not rank move targets' });
                 }
               }}
@@ -1960,13 +2121,16 @@ export const ActressesView: React.FC<ActressesViewProps> = ({
                     onClick={async () => {
                       setSplitBusy(true);
                       try {
-                        await apiRequest(`/api/actresses/${a.id}/split`, {
+                        const actressId = a.id;
+                        await apiRequest(`/api/actresses/${actressId}/split`, {
                           method: 'POST',
                           body: JSON.stringify({ clusters: splitPreview.clusters, write_exclusions: true }),
                         });
                         invalidateProfileCache(profile);
+                        if (selectedActressIdRef.current !== actressId) return;
                         setSplitOpen(false);
-                        await loadDetail(a.id);
+                        await loadDetail(actressId);
+                        if (selectedActressIdRef.current !== actressId) return;
                         setNotice({ kind: 'success', text: 'Actress split into separate groups.' });
                       } catch (err: any) {
                         setNotice({ kind: 'error', text: err?.message || 'Could not split actress' });

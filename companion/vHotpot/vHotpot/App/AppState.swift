@@ -132,6 +132,7 @@ final class AppState: ObservableObject {
         self.activeProfile = .default
         self.sessionEpoch = 1
         self.activeJobCount = 0
+        self.hideMaleCostarGroups = false
         self.isShowingSuperUserPrompt = false
         self.bannerError = nil
         self.loginInfoNotice = receipt.username.map { "Paired cleanly. Enter password for \($0) to sign in." }
@@ -203,6 +204,15 @@ final class AppState: ObservableObject {
         return healed
     }
 
+    /// Loads before the library sync so the actress list does not first appear with the wrong filter.
+    private func loadCostarPreference(client: vHotpotAPIClient, token: String, profile: CompanionProfile, epoch: Int) async {
+        guard let aiRes: AISettingsFullResponse = try? await client.request(
+            path: "/api/ai/settings", sessionToken: token, profile: profile, epoch: epoch
+        ) else { return }
+        guard !Task.isCancelled, sessionToken == token, activeProfile == profile, sessionEpoch == epoch else { return }
+        hideMaleCostarGroups = aiRes.settings.hide_male_costar_groups ?? false
+    }
+
     func restorePersistedSessionOnLaunch() async {
         guard !didAttemptLaunchRestore else { return }
         didAttemptLaunchRestore = true
@@ -222,15 +232,11 @@ final class AppState: ObservableObject {
             self.pcReachability = .online
             let targetProfile = self.activeProfile
             let targetEpoch = self.sessionEpoch
+            await self.loadCostarPreference(client: activeClient, token: tok, profile: targetProfile, epoch: targetEpoch)
             await self.syncStore.hydrateFromDisk(serverKey: activeClient.serverCacheKey, profile: targetProfile)
             if let authErr = await self.syncStore.syncDelta(client: activeClient, token: tok, profile: targetProfile, epoch: targetEpoch) {
                 self.handleAPIError(authErr)
                 return
-            }
-            if let aiRes: AISettingsFullResponse = try? await activeClient.request(
-                path: "/api/ai/settings", sessionToken: tok, profile: targetProfile, epoch: targetEpoch
-            ) {
-                self.hideMaleCostarGroups = aiRes.settings.hide_male_costar_groups ?? false
             }
         }
 
@@ -336,19 +342,13 @@ final class AppState: ObservableObject {
         postAuthSyncTask?.cancel()
         postAuthSyncTask = Task { [weak self] in
             guard let self else { return }
+            await self.loadCostarPreference(client: activeClient, token: tok, profile: targetProfile, epoch: targetEpoch)
             await self.syncStore.hydrateFromDisk(serverKey: activeClient.serverCacheKey, profile: targetProfile)
             guard !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile, self.sessionEpoch == targetEpoch else { return }
             if let authErr = await self.syncStore.syncDelta(client: activeClient, token: tok, profile: targetProfile, epoch: targetEpoch) {
                 guard !Task.isCancelled, self.sessionToken == tok else { return }
                 self.handleAPIError(authErr)
                 return
-            }
-            guard !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile, self.sessionEpoch == targetEpoch else { return }
-            if let aiRes: AISettingsFullResponse = try? await activeClient.request(
-                path: "/api/ai/settings", sessionToken: tok, profile: targetProfile, epoch: targetEpoch
-            ) {
-                guard !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile else { return }
-                self.hideMaleCostarGroups = aiRes.settings.hide_male_costar_groups ?? false
             }
         }
     }
@@ -394,6 +394,7 @@ final class AppState: ObservableObject {
         self.superuserUnlocked = false
         self.sessionEpoch = 1
         self.activeJobCount = 0
+        self.hideMaleCostarGroups = false
         self.isShowingSuperUserPrompt = false
         self.bannerError = nil
         self.videoFilters = CompanionVideoFilters()
@@ -426,6 +427,7 @@ final class AppState: ObservableObject {
         self.superuserUnlocked = false
         self.sessionEpoch = 1
         self.activeJobCount = 0
+        self.hideMaleCostarGroups = false
         self.isShowingSuperUserPrompt = false
         self.bannerError = nil
         self.videoFilters = CompanionVideoFilters()
@@ -443,6 +445,7 @@ final class AppState: ObservableObject {
                 profile: nil,
                 epoch: nil
             )
+            guard self.sessionToken == tok else { return }
             let prevProfile = self.activeProfile
             self.activeProfile = CompanionProfile(rawValue: status.profile) ?? .default
             self.sessionEpoch = status.epoch
@@ -454,15 +457,20 @@ final class AppState: ObservableObject {
             self.bannerError = nil
             self.pcReachability = .online
             if let authErr = await self.syncStore.syncDelta(client: client, token: tok, profile: self.activeProfile, epoch: self.sessionEpoch) {
+                guard self.sessionToken == tok else { return }
                 handleAPIError(authErr)
             }
         } catch CompanionAPIError.deviceRevoked {
+            guard self.sessionToken == tok else { return }
             handleAPIError(CompanionAPIError.deviceRevoked)
         } catch CompanionAPIError.sessionExpired {
+            guard self.sessionToken == tok else { return }
             handleAPIError(CompanionAPIError.sessionExpired)
         } catch {
+            guard self.sessionToken == tok else { return }
             // Attempt automatic Bonjour rediscovery in case the PC's DHCP IP changed on the LAN
             guard await discoverAndHealViaBonjour(timeoutMs: 2500),
+                  self.sessionToken == tok,
                   let newClient = apiClient else { return }
             do {
                 let status: SessionStatusResponse = try await newClient.request(
@@ -472,6 +480,7 @@ final class AppState: ObservableObject {
                     profile: nil,
                     epoch: nil
                 )
+                guard self.sessionToken == tok else { return }
                 let prevProfile = self.activeProfile
                 self.activeProfile = CompanionProfile(rawValue: status.profile) ?? .default
                 self.sessionEpoch = status.epoch
@@ -483,11 +492,14 @@ final class AppState: ObservableObject {
                 self.bannerError = nil
                 self.pcReachability = .online
                 if let authErr = await self.syncStore.syncDelta(client: newClient, token: tok, profile: self.activeProfile, epoch: self.sessionEpoch) {
+                    guard self.sessionToken == tok else { return }
                     handleAPIError(authErr)
                 }
             } catch CompanionAPIError.deviceRevoked {
+                guard self.sessionToken == tok else { return }
                 handleAPIError(CompanionAPIError.deviceRevoked)
             } catch CompanionAPIError.sessionExpired {
+                guard self.sessionToken == tok else { return }
                 handleAPIError(CompanionAPIError.sessionExpired)
             } catch {
                 // Keep existing session state until Wi-Fi route returns
@@ -519,8 +531,16 @@ final class AppState: ObservableObject {
             epoch: nil
         )
         let prevProfile = self.activeProfile
-        self.activeProfile = CompanionProfile(rawValue: res.profile) ?? .default
-        self.sessionEpoch = res.epoch
+        let targetProfile = CompanionProfile(rawValue: res.profile) ?? .default
+        let targetEpoch = res.epoch
+        if prevProfile == .superuser && targetProfile == .default {
+            syncStore.clearInMemorySuperUserState()
+        }
+        // Hydrate target profile BEFORE publishing activeProfile so Default videos never flash under Super User.
+        await self.syncStore.hydrateFromDisk(serverKey: client.serverCacheKey, profile: targetProfile)
+        guard self.sessionToken == tok else { return }
+        self.activeProfile = targetProfile
+        self.sessionEpoch = targetEpoch
         self.superuserInitialized = res.superuser_initialized
         self.superuserUnlocked = res.superuser_unlocked
         self.bannerError = nil
@@ -529,26 +549,14 @@ final class AppState: ObservableObject {
             try? KeychainStore.shared.saveSuperUserQuickPassword(password)
             self.hasSuperUserQuickUnlockSaved = true
         }
-        if prevProfile == .superuser && self.activeProfile == .default {
-            syncStore.clearInMemorySuperUserState()
-        }
-        let targetProfile = self.activeProfile
-        let targetEpoch = self.sessionEpoch
-        await self.syncStore.hydrateFromDisk(serverKey: client.serverCacheKey, profile: targetProfile)
         postAuthSyncTask?.cancel()
         postAuthSyncTask = Task { [weak self] in
             guard let self, !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile, self.sessionEpoch == targetEpoch else { return }
+            await self.loadCostarPreference(client: client, token: tok, profile: targetProfile, epoch: targetEpoch)
             if let authErr = await self.syncStore.syncDelta(client: client, token: tok, profile: targetProfile, epoch: targetEpoch) {
                 guard !Task.isCancelled, self.sessionToken == tok else { return }
                 self.handleAPIError(authErr)
                 return
-            }
-            guard !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile, self.sessionEpoch == targetEpoch else { return }
-            if let aiRes: AISettingsFullResponse = try? await client.request(
-                path: "/api/ai/settings", sessionToken: tok, profile: targetProfile, epoch: targetEpoch
-            ) {
-                guard !Task.isCancelled, self.sessionToken == tok, self.activeProfile == targetProfile else { return }
-                self.hideMaleCostarGroups = aiRes.settings.hide_male_costar_groups ?? false
             }
         }
     }
@@ -587,6 +595,7 @@ final class AppState: ObservableObject {
                 superuserUnlocked = false
                 sessionEpoch = 1
                 activeJobCount = 0
+                hideMaleCostarGroups = false
                 isShowingSuperUserPrompt = false
                 videoFilters = CompanionVideoFilters()
                 bannerError = apiErr.localizedDescription

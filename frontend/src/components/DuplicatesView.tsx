@@ -43,6 +43,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   }, [profile, epoch, refreshToken]);
 
   const handleScanDuplicates = async () => {
+    if (busy) return;
     setBusy(true);
     setError('');
     setNotice('');

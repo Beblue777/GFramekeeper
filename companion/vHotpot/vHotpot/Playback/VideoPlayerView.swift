@@ -19,8 +19,10 @@ struct VideoPlayerSheetView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     let video: VideoDTO
+    @State private var showStreamControls = true
     @State private var quality: StreamQuality = .auto
     @State private var codecPref: StreamCodecPreference = .auto
     @State private var initializedPrefs = false
@@ -37,6 +39,9 @@ struct VideoPlayerSheetView: View {
     @State private var copiedFeedback = false
     @State private var loadTask: Task<Void, Never>?
     @State private var savedResumeSec: Double = 0
+    // The library this video was opened from. Video IDs repeat across profiles.
+    @State private var playbackProfile: CompanionProfile?
+    @State private var playbackEpoch = 0
     @State private var resumeApplied = false
     @State private var didSeekResume = false
     @State private var playbackGeneration = 0
@@ -87,18 +92,24 @@ struct VideoPlayerSheetView: View {
                             Text(err)
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Button("Retry") { scheduleLoad(preservePosition: false) }
                                     .buttonStyle(.borderedProminent)
                                     .buttonBorderShape(.capsule)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
                                 if let info = streamInfo {
-                                    Button("Open in VLC") { openExternal(info.handoff.vlc_url) }
+                                    Button("VLC") { openExternal(info.handoff.vlc_url) }
                                         .buttonStyle(.bordered)
                                         .buttonBorderShape(.capsule)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
                                         .tint(.white)
-                                    Button("Open in Infuse") { openExternal(info.handoff.infuse_url) }
+                                    Button("Infuse") { openExternal(info.handoff.infuse_url) }
                                         .buttonStyle(.bordered)
                                         .buttonBorderShape(.capsule)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
                                         .tint(.white)
                                 }
                             }
@@ -107,109 +118,119 @@ struct VideoPlayerSheetView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
 
-                    // Quality, Codec & External Player Handoff Bar
-                    VStack(spacing: 10) {
-                        HStack {
-                            Text("Quality:")
-                                .foregroundStyle(.white.opacity(0.8))
-                                .font(.footnote)
-                            Picker("Quality", selection: $quality) {
-                                ForEach(StreamQuality.allCases) { q in
-                                    let avail = streamInfo?.available_qualities?.map(\.id) ?? StreamQuality.allCases.map(\.rawValue)
-                                    let allowed = q == .auto || q == .native || avail.contains(q.rawValue)
-                                    Text(allowed ? q.label : "\(q.label) (N/A)").tag(q)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .onChange(of: quality) { _, newQ in
-                                guard initializedPrefs else { return }
-                                appState.selectedQuality = newQ
-                                scheduleLoad(preservePosition: true)
-                            }
-                        }
-
-                        if availableCodecChoices.count > 1 {
-                            HStack {
-                                Text("Codec:")
+                    // Quality, Codec & External Player Handoff Bar (collapsible in landscape)
+                    if showStreamControls {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 8) {
+                                Text("Quality")
                                     .foregroundStyle(.white.opacity(0.8))
                                     .font(.footnote)
-                                Picker("Codec", selection: $codecPref) {
-                                    ForEach(availableCodecChoices) { c in
-                                        Text(c.label).tag(c)
+                                Picker("Quality", selection: $quality) {
+                                    ForEach(StreamQuality.allCases) { q in
+                                        Text(q.label).tag(q)
                                     }
                                 }
                                 .pickerStyle(.segmented)
-                                .onChange(of: codecPref) { _, newC in
+                                .onChange(of: quality) { _, newQ in
                                     guard initializedPrefs else { return }
-                                    appState.selectedCodec = newC
+                                    appState.selectedQuality = newQ
                                     scheduleLoad(preservePosition: true)
                                 }
                             }
-                        }
 
-                        if let info = streamInfo {
-                            VStack(spacing: 6) {
-                                HStack(spacing: 10) {
-                                    Text(streamBadgeLabel)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(.white.opacity(0.15))
-                                        .clipShape(Capsule())
-                                        .foregroundStyle(.white)
-
-                                    Spacer()
-
-                                    Button("VLC") {
-                                        openExternal(info.handoff.vlc_url)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(.white)
-                                    .font(.caption)
-
-                                    Button("Infuse") {
-                                        openExternal(info.handoff.infuse_url)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(.white)
-                                    .font(.caption)
-
-                                    Button(copiedFeedback ? "Copied ✓" : "Copy URL") {
-                                        UIPasteboard.general.string = info.handoff.external_url
-                                        copiedFeedback = true
-                                        Task { @MainActor in
-                                            try? await Task.sleep(for: .seconds(2))
-                                            copiedFeedback = false
+                            if availableCodecChoices.count > 1 {
+                                HStack(spacing: 8) {
+                                    Text("Codec")
+                                        .foregroundStyle(.white.opacity(0.8))
+                                        .font(.footnote)
+                                    Picker("Codec", selection: $codecPref) {
+                                        ForEach(availableCodecChoices) { c in
+                                            Text(c.label).tag(c)
                                         }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .buttonBorderShape(.capsule)
-                                    .tint(.white)
-                                    .font(.caption)
+                                    .pickerStyle(.segmented)
+                                    .onChange(of: codecPref) { _, newC in
+                                        guard initializedPrefs else { return }
+                                        appState.selectedCodec = newC
+                                        scheduleLoad(preservePosition: true)
+                                    }
                                 }
-                                if info.encrypted {
-                                    Text("Tip: VLC / Infuse cannot use vHotpot's pinned TLS cert. If they refuse self-signed HTTPS, enable HTTP stream compatibility in PC Companion settings.")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            if let info = streamInfo {
+                                VStack(spacing: 6) {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            Text(streamBadgeLabel)
+                                                .font(VHotpotTheme.badgeFont)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.85)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(.white.opacity(0.15))
+                                                .clipShape(Capsule())
+                                                .foregroundStyle(.white)
+
+                                            Button("VLC") {
+                                                openExternal(info.handoff.vlc_url)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .buttonBorderShape(.capsule)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .tint(.white)
+                                            .font(.caption)
+
+                                            Button("Infuse") {
+                                                openExternal(info.handoff.infuse_url)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .buttonBorderShape(.capsule)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .tint(.white)
+                                            .font(.caption)
+
+                                            Button(copiedFeedback ? "Copied ✓" : "Copy URL") {
+                                                UIPasteboard.general.string = info.handoff.external_url
+                                                copiedFeedback = true
+                                                Task { @MainActor in
+                                                    try? await Task.sleep(for: .seconds(2))
+                                                    copiedFeedback = false
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .buttonBorderShape(.capsule)
+                                            .controlSize(.small)
+                                            .lineLimit(1)
+                                            .tint(.white)
+                                            .font(.caption)
+                                        }
+                                    }
+                                    if info.encrypted {
+                                        Text("Tip: VLC / Infuse cannot use vHotpot's pinned TLS cert. If they refuse self-signed HTTPS, enable HTTP stream compatibility in PC Companion settings.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white.opacity(0.55))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
                             }
                         }
-                    }
-                    .padding(14)
-                    .background(.ultraThinMaterial)
-                    .overlay(alignment: .top) {
-                        Rectangle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [.white.opacity(0.28), .white.opacity(0.08)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
+                        .padding(14)
+                        .background(.ultraThinMaterial)
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.28), .white.opacity(0.08)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
                                 )
-                            )
-                            .frame(height: 0.75)
+                                .frame(height: 0.75)
+                        }
+                        .environment(\.colorScheme, .dark)
                     }
-                    .environment(\.colorScheme, .dark)
                 }
 
                 // Obscure video player immediately in app switcher even if App Lock is disabled
@@ -230,6 +251,25 @@ struct VideoPlayerSheetView: View {
                         dismiss()
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showStreamControls.toggle()
+                        }
+                    } label: {
+                        Label(showStreamControls ? "Hide Controls" : "Stream Controls", systemImage: "slider.horizontal.3")
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if verticalSizeClass == .compact {
+                showStreamControls = false
+            }
+        }
+        .onChange(of: verticalSizeClass) { _, next in
+            if next == .compact {
+                showStreamControls = false
             }
         }
         .task {
@@ -468,7 +508,10 @@ struct VideoPlayerSheetView: View {
                 }
 
             self.player = avPlayer
-            avPlayer.play()
+            // Loading can finish after the app was locked or left; stay paused in that case.
+            if UIApplication.shared.applicationState == .active && !appState.lockManager.isLocked {
+                avPlayer.play()
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -518,6 +561,8 @@ struct VideoPlayerSheetView: View {
 
     private func loadSavedPlaybackPosition() async {
         savedResumeSec = video.playback_position_sec ?? 0
+        playbackProfile = appState.activeProfile
+        playbackEpoch = appState.sessionEpoch
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
         do {
             struct DetailWrap: Decodable, Sendable { let video: VideoDTO }
@@ -539,6 +584,7 @@ struct VideoPlayerSheetView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 if Task.isCancelled { break }
+                if appState.lockManager.isLocked { continue }
                 await savePlaybackProgress(position: nil)
             }
         }
@@ -546,6 +592,9 @@ struct VideoPlayerSheetView: View {
 
     private func savePlaybackProgress(position: Double?) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        // Closing the player after a Super User lock must not write to the other library.
+        guard let profile = playbackProfile, appState.activeProfile == profile, appState.sessionEpoch == playbackEpoch else { return }
+        let epoch = playbackEpoch
         if position == nil && player?.currentItem?.status != .readyToPlay {
             return
         }
@@ -566,8 +615,8 @@ struct VideoPlayerSheetView: View {
                 method: "PUT",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
             savedResumeSec = current < 5.0 ? 0 : current
         } catch {

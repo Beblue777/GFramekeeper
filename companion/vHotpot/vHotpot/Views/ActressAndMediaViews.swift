@@ -245,10 +245,12 @@ struct CompanionActressDetailView: View {
     @State private var outlierFirst = false
     @State private var alsoLikelyWrong: [LikelyWrongVideoDTO] = []
     @State private var moveTargets: [MoveTargetDTO] = []
+    @State private var pendingMoveVideoIds: [Int] = []
     @State private var showMovePicker = false
     @State private var isSelectingVideos = false
     @State private var selectedVideoIds: Set<Int> = []
     @State private var batchRemoveBusy = false
+    @State private var detailSeq = 0
     @State private var selectedSheetVideo: VideoDTO?
     @State private var selectedStillVideo: VideoDTO?
     @State private var selectedPlayVideo: VideoDTO?
@@ -259,33 +261,44 @@ struct CompanionActressDetailView: View {
             if let detail {
                 let act = detail.actress
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 14) {
-                        AuthenticatedRemoteImage(
-                            path: act.cover_asset_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" }
-                        )
-                        .frame(width: 96, height: 96)
-                        .background(VHotpotTheme.cinemaWell)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(VHotpotTheme.specularRim, lineWidth: 1)
-                        )
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 14) {
+                            AuthenticatedRemoteImage(
+                                path: act.cover_asset_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" }
+                            )
+                            .frame(width: 88, height: 88)
+                            .background(VHotpotTheme.cinemaWell)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(VHotpotTheme.specularRim, lineWidth: 1)
+                            )
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(act.display_name)
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(VHotpotTheme.primaryText)
-                            Text("\(act.video_count) primary \(act.video_count == 1 ? "video" : "videos")")
-                                .font(.caption)
-                                .foregroundStyle(VHotpotTheme.mutedSage)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(act.display_name)
+                                    .font(VHotpotTheme.detailTitleFont)
+                                    .foregroundStyle(VHotpotTheme.primaryText)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.85)
+                                Text("\(act.video_count) primary \(act.video_count == 1 ? "video" : "videos")")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(VHotpotTheme.mutedSage)
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 Button {
                                     renameDraft = act.name ?? ""
                                     showRenameAlert = true
                                 } label: {
                                     Label("Rename", systemImage: "pencil")
+                                        .lineLimit(1)
                                 }
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .tint(VHotpotTheme.accent)
                                 .font(.caption)
 
@@ -293,8 +306,11 @@ struct CompanionActressDetailView: View {
                                     Task { await refreshThumbnails() }
                                 } label: {
                                     Label("Refresh Thumbnails", systemImage: "arrow.triangle.2.circlepath")
+                                        .lineLimit(1)
                                 }
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .tint(VHotpotTheme.accent)
                                 .font(.caption)
 
@@ -305,8 +321,11 @@ struct CompanionActressDetailView: View {
                                         act.is_favorite ? "Favorited" : "Favorite",
                                         systemImage: act.is_favorite ? "heart.fill" : "heart"
                                     )
+                                    .lineLimit(1)
                                 }
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .tint(act.is_favorite ? VHotpotTheme.favoriteRose : VHotpotTheme.accent)
                                 .font(.caption)
                             }
@@ -469,63 +488,100 @@ struct CompanionActressDetailView: View {
                             .font(.caption)
                         }
 
-                        HStack(spacing: 8) {
-                            if outlierCount > 0 {
-                                Button {
-                                    outliersOnly.toggle()
-                                } label: {
-                                    Label("Outliers only (\(outlierCount))", systemImage: "exclamationmark.triangle")
+                        Picker("Videos Layout", selection: $videoViewMode) {
+                            Text("Small").tag("small")
+                            Text("Medium").tag("medium")
+                            Text("Large").tag("large")
+                            Text("List").tag("list")
+                        }
+                        .pickerStyle(.segmented)
+                        .tint(VHotpotTheme.accent)
+                        .onAppear {
+                            if videoViewMode == "grid" { videoViewMode = "medium" }
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                if outlierCount > 0 {
+                                    Button {
+                                        outliersOnly.toggle()
+                                        pruneHiddenSelections()
+                                    } label: {
+                                        Label("Outliers only (\(outlierCount))", systemImage: "exclamationmark.triangle")
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .tint(outliersOnly ? VHotpotTheme.accent : VHotpotTheme.mutedSage)
+                                    .font(.caption)
+                                }
+                                Button(outlierFirst ? "Least similar first" : "Sort least similar first") {
+                                    outlierFirst.toggle()
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(outliersOnly ? VHotpotTheme.accent : VHotpotTheme.mutedSage)
+                                .controlSize(.small)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .font(.caption)
-                            }
-                            Button(outlierFirst ? "Least similar first" : "Sort least similar first") {
-                                outlierFirst.toggle()
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption)
-                            if isSelectingVideos {
-                                if outlierCount > 0 {
-                                    Button("Select Outliers") {
-                                        selectedVideoIds = Set(detail.videos.filter { $0.is_outlier == true }.map(\.id))
+                                if isSelectingVideos {
+                                    if outlierCount > 0 {
+                                        Button("Select Outliers") {
+                                            selectedVideoIds = Set(detail.videos.filter { $0.is_outlier == true }.map(\.id))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .font(.caption)
+                                        .tint(VHotpotTheme.accent)
                                     }
+                                    Button("Clear") {
+                                        selectedVideoIds.removeAll()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .font(.caption)
-                                    .tint(VHotpotTheme.accent)
+                                    .foregroundStyle(VHotpotTheme.mutedSage)
                                 }
-                                Button("Clear") {
-                                    selectedVideoIds.removeAll()
-                                }
-                                .font(.caption)
-                                .foregroundStyle(VHotpotTheme.mutedSage)
-                            }
-                            Spacer()
-                            Picker("Videos Layout", selection: $videoViewMode) {
-                                Text("Small").tag("small")
-                                Text("Medium").tag("medium")
-                                Text("Large").tag("large")
-                                Text("List").tag("list")
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 230)
-                            .tint(VHotpotTheme.accent)
-                            .onAppear {
-                                if videoViewMode == "grid" { videoViewMode = "medium" }
                             }
                         }
 
                         if !alsoLikelyWrong.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text("Also likely wrong")
                                     .font(.headline)
+                                    .foregroundStyle(VHotpotTheme.primaryText)
                                 ForEach(alsoLikelyWrong, id: \.video_id) { item in
-                                    Button("\(item.title) · \(String(format: "%.2f", item.score))") {
+                                    Button {
+                                        isSelectingVideos = true
+                                        if let detail {
+                                            let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
+                                            if outliersOnly && outlierCount > 0 {
+                                                let isOutlier = detail.videos.contains(where: { $0.id == item.video_id && $0.is_outlier == true })
+                                                if !isOutlier { outliersOnly = false }
+                                            }
+                                        }
                                         selectedVideoIds.insert(item.video_id)
+                                    } label: {
+                                        HStack {
+                                            Text(item.title)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(String(format: "%.2f", item.score))
+                                                .monospacedDigit()
+                                                .foregroundStyle(VHotpotTheme.danger)
+                                        }
+                                        .font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .font(.caption)
+                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .liquidGlassCard(cornerRadius: 14)
                         }
 
@@ -533,68 +589,53 @@ struct CompanionActressDetailView: View {
                             VStack(spacing: 8) {
                                 ForEach(visibleVideos) { v in
                                     let isSelected = selectedVideoIds.contains(v.id)
-                                    HStack(spacing: 10) {
+                                    HStack(alignment: .top, spacing: 10) {
                                         if isSelectingVideos {
                                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                                 .foregroundStyle(isSelected ? VHotpotTheme.accent : VHotpotTheme.mutedSage)
                                                 .font(.title3)
+                                                .padding(.top, 16)
                                         }
-                                        ZStack {
-                                            VHotpotTheme.cinemaWell
-                                            AuthenticatedRemoteImage(
-                                                path: v.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
-                                                contentMode: .fit,
-                                                cacheVersion: v.updated_at
-                                            )
-                                        }
-                                        .frame(width: 96, height: 56)
-                                        .overlay(alignment: .bottom) {
-                                            if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
-                                                WatchProgressBar(fraction: fraction)
-                                            }
-                                        }
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(v.title)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(VHotpotTheme.primaryText)
-                                                .lineLimit(2)
-                                            Text(v.filename)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                            if let sim = v.centroid_sim {
-                                                Text("\(v.is_outlier == true ? "Outlier" : "Match") \(String(format: "%.2f", sim))")
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(v.is_outlier == true ? Color.red : VHotpotTheme.mutedSage)
-                                            }
-                                            if let why = v.group_rule_label {
-                                                Text(why)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            if isSelectingVideos {
+                                                actressListRowHeader(v)
+                                            } else {
+                                                NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: {
+                                                    onMutated()
+                                                    Task { await loadDetail() }
+                                                })) {
+                                                    actressListRowHeader(v)
+                                                }
+                                                .buttonStyle(.plain)
                                             }
                                             if let faces = v.faces, faces.count > 1 {
-                                                HStack(spacing: 4) {
-                                                    ForEach(faces, id: \.observation_id) { face in
-                                                        Button {
-                                                            Task { await flagFace(face.observation_id, action: "not_this_person") }
-                                                        } label: {
-                                                            AuthenticatedRemoteImage(
-                                                                path: "/api/assets/\(appState.activeProfile.rawValue)/\(face.crop_asset_rel)",
-                                                                contentMode: .fill,
-                                                                alignment: .top
-                                                            )
-                                                            .frame(width: 28, height: 28)
-                                                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                ScrollView(.horizontal, showsIndicators: false) {
+                                                    HStack(spacing: 6) {
+                                                        ForEach(faces, id: \.observation_id) { face in
+                                                            let ownedByThis = face.actress_id == actressId
+                                                            Button {
+                                                                Task { await flagFace(face.observation_id, action: "not_this_person") }
+                                                            } label: {
+                                                                AuthenticatedRemoteImage(
+                                                                    path: "/api/assets/\(appState.activeProfile.rawValue)/\(face.crop_asset_rel)",
+                                                                    contentMode: .fill,
+                                                                    alignment: .top
+                                                                )
+                                                                .frame(width: 28, height: 28)
+                                                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                                .opacity(ownedByThis ? 1.0 : 0.45)
+                                                            }
+                                                            .buttonStyle(.plain)
+                                                            .disabled(!ownedByThis)
+                                                            .accessibilityLabel(ownedByThis ? "Flag face as not this person" : "Face assigned to another actress")
                                                         }
-                                                        .buttonStyle(.plain)
                                                     }
                                                 }
+                                                .padding(.leading, 106)
                                             }
                                         }
-                                        Spacer()
                                     }
+                                    .allowsHitTesting(!isSelectingVideos)
                                     .padding(10)
                                     .liquidGlassCard(cornerRadius: 14, isSelected: isSelected)
                                     .contentShape(Rectangle())
@@ -606,40 +647,24 @@ struct CompanionActressDetailView: View {
                                                     if isSelected { selectedVideoIds.remove(v.id) }
                                                     else { selectedVideoIds.insert(v.id) }
                                                 }
-                                        } else {
-                                            NavigationLink(destination: CompanionVideoDetailView(video: v, onMutated: {
-                                                onMutated()
-                                                Task { await loadDetail() }
-                                            })) {
-                                                Color.clear
-                                            }
-                                            .opacity(0.02)
                                         }
                                     }
                                     .contextMenu {
-                                        Button(role: .destructive) {
-                                            Task { await separateSingleVideo(v.id) }
-                                        } label: {
-                                            Label("Not this person", systemImage: "person.fill.xmark")
-                                        }
-                                    }
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                         Button(role: .destructive) {
                                             Task { await flagVideos([v.id], action: "not_this_person") }
                                         } label: {
                                             Label("Not this person", systemImage: "person.fill.xmark")
                                         }
                                         Button {
-                                            selectedVideoIds = [v.id]
+                                            pendingMoveVideoIds = [v.id]
                                             Task { await loadMoveTargets(v.id) }
                                         } label: {
-                                            Label("Move", systemImage: "arrow.right.circle")
+                                            Label("Move to…", systemImage: "arrow.right.circle")
                                         }
                                         Button {
-                                            selectedVideoIds = [v.id]
                                             Task { await flagVideos([v.id], action: "new_actress") }
                                         } label: {
-                                            Label("New", systemImage: "person.badge.plus")
+                                            Label("Make new actress", systemImage: "person.badge.plus")
                                         }
                                     }
                                 }
@@ -702,16 +727,20 @@ struct CompanionActressDetailView: View {
                                     }
                                     .contextMenu {
                                         Button(role: .destructive) {
-                                            Task { await separateSingleVideo(v.id) }
-                                        } label: {
-                                            Label("Not this person", systemImage: "person.fill.xmark")
-                                        }
-                                    }
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                        Button(role: .destructive) {
                                             Task { await flagVideos([v.id], action: "not_this_person") }
                                         } label: {
                                             Label("Not this person", systemImage: "person.fill.xmark")
+                                        }
+                                        Button {
+                                            pendingMoveVideoIds = [v.id]
+                                            Task { await loadMoveTargets(v.id) }
+                                        } label: {
+                                            Label("Move to…", systemImage: "arrow.right.circle")
+                                        }
+                                        Button {
+                                            Task { await flagVideos([v.id], action: "new_actress") }
+                                        } label: {
+                                            Label("Make new actress", systemImage: "person.badge.plus")
                                         }
                                     }
                                 }
@@ -725,36 +754,75 @@ struct CompanionActressDetailView: View {
                     .frame(maxWidth: .infinity, minHeight: 240)
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(LiquidGlassAmbientBackground())
-        .safeAreaInset(edge: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if !selectedVideoIds.isEmpty {
-                HStack(spacing: 12) {
-                    Text("\(selectedVideoIds.count) selected")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(VHotpotTheme.primaryText)
-                    Spacer()
-                    Button(role: .destructive) {
-                        Task { await flagVideos(Array(selectedVideoIds), action: "not_this_person") }
-                    } label: {
-                        Text(batchRemoveBusy ? "Removing…" : "Not this person")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(batchRemoveBusy)
-                    Button("Move to…") {
-                        if let first = selectedVideoIds.first {
-                            Task { await loadMoveTargets(first) }
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("\(selectedVideoIds.count) selected")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(VHotpotTheme.primaryText)
+                        Spacer()
+                        Button("Clear") {
+                            selectedVideoIds.removeAll()
                         }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VHotpotTheme.mutedSage)
+                        .disabled(batchRemoveBusy)
                     }
-                    .disabled(batchRemoveBusy)
-                    Button("Make new actress") {
-                        Task { await flagVideos(Array(selectedVideoIds), action: "new_actress") }
+                    HStack(spacing: 8) {
+                        Button(role: .destructive) {
+                            Task { await flagVideos(visibleSelectedIds(), action: "not_this_person") }
+                        } label: {
+                            Text(batchRemoveBusy ? "Removing…" : "Not this person")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(VHotpotTheme.danger)
+                        .disabled(batchRemoveBusy)
+
+                        Button {
+                            let visibleIds = visibleSelectedIds()
+                            if let first = visibleIds.first {
+                                pendingMoveVideoIds = visibleIds
+                                Task { await loadMoveTargets(first) }
+                            }
+                        } label: {
+                            Text("Move to…")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(batchRemoveBusy)
+
+                        Button {
+                            Task { await flagVideos(visibleSelectedIds(), action: "new_actress") }
+                        } label: {
+                            Text("New actress")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(batchRemoveBusy)
                     }
-                    .disabled(batchRemoveBusy)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .liquidGlassHeaderBar()
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .top) {
+                    Divider()
+                }
             }
         }
         .navigationTitle(detail?.actress.display_name ?? "Actress")
@@ -762,10 +830,14 @@ struct CompanionActressDetailView: View {
         .confirmationDialog("Move to actress", isPresented: $showMovePicker, titleVisibility: .visible) {
             ForEach(moveTargets, id: \.actress_id) { target in
                 Button("\(target.name) · \(String(format: "%.2f", target.score))") {
-                    Task { await flagVideos(Array(selectedVideoIds), action: "move", targetActressId: target.actress_id) }
+                    let ids = pendingMoveVideoIds.isEmpty ? Array(selectedVideoIds) : pendingMoveVideoIds
+                    pendingMoveVideoIds = []
+                    Task { await flagVideos(ids, action: "move", targetActressId: target.actress_id) }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingMoveVideoIds = []
+            }
         }
         }
         .task(id: "\(actressId):\(appState.activeProfile.rawValue):\(appState.sessionEpoch)") {
@@ -797,23 +869,77 @@ struct CompanionActressDetailView: View {
         }
     }
 
+    @ViewBuilder
+    private func actressListRowHeader(_ v: VideoDTO) -> some View {
+        HStack(spacing: 10) {
+            ZStack {
+                VHotpotTheme.cinemaWell
+                AuthenticatedRemoteImage(
+                    path: v.thumbnail_rel.map { "/api/assets/\(appState.activeProfile.rawValue)/\($0)" },
+                    contentMode: .fit,
+                    cacheVersion: v.updated_at
+                )
+            }
+            .frame(width: 96, height: 56)
+            .overlay(alignment: .bottom) {
+                if let fraction = resumableWatchFraction(position: v.playback_position_sec, duration: v.duration) {
+                    WatchProgressBar(fraction: fraction)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(v.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(VHotpotTheme.primaryText)
+                    .lineLimit(2)
+                Text(v.filename)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let sim = v.centroid_sim {
+                    Text("\(v.is_outlier == true ? "Outlier" : "Match") \(String(format: "%.2f", sim))")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(v.is_outlier == true ? VHotpotTheme.danger : VHotpotTheme.mutedSage)
+                }
+                if let why = v.group_rule_label {
+                    Text(why)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
     private func loadDetail() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        detailSeq += 1
+        let seq = detailSeq
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let res: ActressDetailResponse = try await client.request(
                 path: "/api/actresses/\(actressId)",
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard !Task.isCancelled, seq == detailSeq, appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             self.detail = res
+            pruneHiddenSelections()
         } catch {
+            guard !Task.isCancelled, seq == detailSeq, appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func refreshThumbnails() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["actress_id": actressId, "blocking": false])
             let _: IgnoredJSONResponse = try await client.request(
@@ -821,11 +947,13 @@ struct CompanionActressDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = "Refreshing thumbnails. Locked thumbnails stay in place. Job Status shows refreshed, locked, and failed."
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
@@ -833,6 +961,8 @@ struct CompanionActressDetailView: View {
 
     private func patchActress(_ dict: [String: Any]) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: dict)
             let res: ActressDetailResponse = try await client.request(
@@ -840,12 +970,15 @@ struct CompanionActressDetailView: View {
                 method: "PATCH",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            detailSeq += 1 // Drop any older read still on its way.
             self.detail = res
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
@@ -853,6 +986,8 @@ struct CompanionActressDetailView: View {
 
     private func toggleWatched(_ video: VideoDTO) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["watched": !video.watched])
             let _: IgnoredJSONResponse = try await client.request(
@@ -860,31 +995,37 @@ struct CompanionActressDetailView: View {
                 method: "PATCH",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             await loadDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func separateSingleVideo(_ videoId: Int) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let _: IgnoredJSONResponse = try await client.request(
                 path: "/api/actresses/\(actressId)/videos/\(videoId)/separate",
                 method: "POST",
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             selectedVideoIds.remove(videoId)
             learningMessage = "Removed 1 video from this actress. The separation is saved. Run Auto Grouping to check for a better match."
             await loadDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
@@ -892,26 +1033,58 @@ struct CompanionActressDetailView: View {
 
     private func loadMoveTargets(_ videoId: Int) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let res: MoveTargetsResponse = try await client.request(
                 path: "/api/actresses/\(actressId)/videos/\(videoId)/move-targets",
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            if res.items.isEmpty {
+                pendingMoveVideoIds = []
+                statusMessage = "No similar actress cards found to move to."
+                return
+            }
             moveTargets = res.items
             showMovePicker = true
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
+            pendingMoveVideoIds = []
             appState.handleAPIError(error)
         }
     }
 
+    private func visibleSelectedIds() -> [Int] {
+        guard let detail else { return Array(selectedVideoIds) }
+        let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
+        let visible = (outliersOnly && outlierCount > 0) ? detail.videos.filter { $0.is_outlier == true } : detail.videos
+        let visibleSet = Set(visible.map(\.id))
+        return selectedVideoIds.filter { visibleSet.contains($0) }
+    }
+
+    private func pruneHiddenSelections() {
+        selectedVideoIds = Set(visibleSelectedIds())
+    }
+
     private func flagVideos(_ videoIds: [Int], action: String, targetActressId: Int? = nil) async {
-        guard !videoIds.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let ids = videoIds.filter { id in
+            guard let detail else { return true }
+            let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
+            if outliersOnly && outlierCount > 0 {
+                return detail.videos.contains(where: { $0.id == id && $0.is_outlier == true })
+            }
+            return detail.videos.contains(where: { $0.id == id })
+        }
+        guard !ids.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         batchRemoveBusy = true
         defer { batchRemoveBusy = false }
         do {
-            var payload: [String: Any] = ["video_ids": videoIds, "action": action]
+            var payload: [String: Any] = ["video_ids": ids, "action": action]
             if let targetActressId { payload["target_actress_id"] = targetActressId }
             let body = try JSONSerialization.data(withJSONObject: payload)
             let res: FlagVideosResponse = try await client.request(
@@ -919,15 +1092,17 @@ struct CompanionActressDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             selectedVideoIds.removeAll()
             alsoLikelyWrong = res.also_likely_wrong ?? []
             learningMessage = res.label_counter_text ?? "Saved the correction. Run Auto Grouping to apply learning."
             await loadDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
@@ -935,6 +1110,8 @@ struct CompanionActressDetailView: View {
 
     private func flagFace(_ observationId: Int, action: String) async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["action": action])
             let res: FlagVideosResponse = try await client.request(
@@ -942,23 +1119,27 @@ struct CompanionActressDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             alsoLikelyWrong = res.also_likely_wrong ?? []
             learningMessage = res.label_counter_text ?? "Moved the selected face."
             await loadDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             appState.handleAPIError(error)
         }
     }
 
     private func separateSelectedVideos() async {
         guard !selectedVideoIds.isEmpty, let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         batchRemoveBusy = true
         defer { batchRemoveBusy = false }
-        let ids = Array(selectedVideoIds)
+        let ids = visibleSelectedIds()
         do {
             let body = try JSONSerialization.data(withJSONObject: ["video_ids": ids])
             let res: BatchSeparateResponse = try await client.request(
@@ -966,9 +1147,10 @@ struct CompanionActressDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             selectedVideoIds.removeAll()
             isSelectingVideos = false
             let n = res.removed_count
@@ -976,6 +1158,7 @@ struct CompanionActressDetailView: View {
             await loadDetail()
             onMutated()
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }
@@ -983,6 +1166,8 @@ struct CompanionActressDetailView: View {
 
     private func runAutoGrouping() async {
         guard let client = appState.apiClient, let tok = appState.sessionToken else { return }
+        let profile = appState.activeProfile
+        let epoch = appState.sessionEpoch
         do {
             let body = try JSONSerialization.data(withJSONObject: ["blocking": false])
             let _: IgnoredJSONResponse = try await client.request(
@@ -990,12 +1175,14 @@ struct CompanionActressDetailView: View {
                 method: "POST",
                 body: body,
                 sessionToken: tok,
-                profile: appState.activeProfile,
-                epoch: appState.sessionEpoch
+                profile: profile,
+                epoch: epoch
             )
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = "Auto Grouping started — monitor progress in Job Status."
             learningMessage = nil
         } catch {
+            guard appState.activeProfile == profile, appState.sessionEpoch == epoch else { return }
             statusMessage = error.localizedDescription
             appState.handleAPIError(error)
         }

@@ -242,7 +242,12 @@ def test_same_person_resolve_merges_groups(tmp_path: Path) -> None:
             }])
             sid = int(conn.execute("SELECT id FROM borderline_suggestions").fetchone()[0])
         client = TestClient(rt.app)
-        res = client.post(f"/api/actresses/suggested-merges/{sid}/resolve", json={"action": "same_person"})
+        unnamed = client.post(f"/api/actresses/suggested-merges/{sid}/resolve", json={"action": "same_person"})
+        assert unnamed.status_code == 400  # Two different names need an explicit choice.
+        res = client.post(
+            f"/api/actresses/suggested-merges/{sid}/resolve",
+            json={"action": "same_person", "winner_id": ids["jane"]},
+        )
         assert res.status_code == 200
         assert res.json()["merge"]["merged"] is True
         with db.read() as conn:

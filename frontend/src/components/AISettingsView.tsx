@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Cpu, Download, Folder, FolderOpen,
-  HardDrive, Info, Pause, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2,
+  HardDrive, Info, Pause, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2, X,
 } from 'lucide-react';
 import { apiRequest, assetUrl, formatBytes, pickFolderNative } from '../api/client';
 import { invalidateProfileCache } from '../api/cache';
@@ -163,6 +163,11 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const modelFolderDirtyRef = useRef<boolean>(false);
   const hydratedCompletionRef = useRef<Record<string, string>>({});
   const lastServerSnapshotRef = useRef<any | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const settingsSeqRef = useRef<number>(0);
+  const saveSeqRef = useRef<number>(0);
+  const saveInFlightRef = useRef<number>(0);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // Analysis preview & scope controls
   const [scope, setScope] = useState<'all' | 'source'>('all');
@@ -178,6 +183,24 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   }, [profile, epoch, scope, scopeSourceId, includePrev, selectedTagger, reviewMode]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+
+  // Reset scroll offset whenever switching AI Settings sub-tabs.
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: 0 });
+    } else {
+      el.scrollTop = 0;
+    }
+  }, [settingsTab]);
+
+  // Auto-dismiss transient success/info notices without hiding errors.
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const applyServerSnapshot = (res: any, preserveFolderDraft: boolean) => {
     lastServerSnapshotRef.current = res;
@@ -223,8 +246,11 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   };
 
   const hydrate = async (preserveFolderDraft = false, signal?: AbortSignal) => {
+    const seq = ++settingsSeqRef.current;
+    const saveSeqAtStart = saveSeqRef.current;
     const res = await apiRequest<any>('/api/ai/settings', signal ? { signal } : undefined);
-    if (signal?.aborted) return;
+    if (signal?.aborted || seq !== settingsSeqRef.current) return;
+    if (saveInFlightRef.current > 0 || saveSeqRef.current !== saveSeqAtStart) return;
     applyServerSnapshot(res, preserveFolderDraft);
     setInitialized(true);
 
@@ -290,28 +316,45 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
   const saveSettings = async (patch: Record<string, any>, successMsg = 'AI settings saved.') => {
     if (!initialized) return;
+    const seq = ++saveSeqRef.current;
+    const reqSession = sessionRef.current;
+    saveInFlightRef.current += 1;
     setError('');
     setNotice('');
-    try {
-      const res = await apiRequest<any>('/api/ai/settings', {
-        method: 'PUT',
-        body: JSON.stringify(patch),
-      });
-      if ('model_folder' in patch || 'reset_model_folder' in patch) {
-        modelFolderDirtyRef.current = false;
+    const run = async () => {
+      try {
+        // A save still waiting when the profile changes must not land in the other profile.
+        if (sessionRef.current !== reqSession) return;
+        const res = await apiRequest<any>('/api/ai/settings', {
+          method: 'PUT',
+          body: JSON.stringify(patch),
+        });
+        if (sessionRef.current !== reqSession) return;
+        // Keep this even when a newer save is waiting: if that one fails, this is what was stored.
+        lastServerSnapshotRef.current = res;
+        if (seq !== saveSeqRef.current) return;
+        if ('model_folder' in patch || 'reset_model_folder' in patch) {
+          modelFolderDirtyRef.current = false;
+        }
+        applyServerSnapshot(res, true);
+        setPreview(null);
+        if ('hide_male_costar_groups' in patch || 'filter_male_costars' in patch) {
+          invalidateProfileCache(profile, true);
+        }
+        setNotice(successMsg);
+      } catch (err: any) {
+        if (sessionRef.current !== reqSession || seq !== saveSeqRef.current) return;
+        if (lastServerSnapshotRef.current) {
+          applyServerSnapshot(lastServerSnapshotRef.current, true);
+        }
+        setError(err?.message || 'Failed to save AI settings');
+      } finally {
+        saveInFlightRef.current = Math.max(0, saveInFlightRef.current - 1);
       }
-      applyServerSnapshot(res, true);
-      setPreview(null);
-      if ('hide_male_costar_groups' in patch || 'filter_male_costars' in patch) {
-        invalidateProfileCache(profile, true);
-      }
-      setNotice(successMsg);
-    } catch (err: any) {
-      if (lastServerSnapshotRef.current) {
-        applyServerSnapshot(lastServerSnapshotRef.current, true);
-      }
-      setError(err?.message || 'Failed to save AI settings');
-    }
+    };
+    const next = saveChainRef.current.then(run, run);
+    saveChainRef.current = next.then(() => undefined, () => undefined);
+    await next;
   };
 
   const handleBrowseFolder = async () => {
@@ -588,19 +631,17 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   };
 
   return (
-    <div className="content-scroll">
-      <div className="ai-settings-header">
-        <div>
-          <h1>AI Settings</h1>
-          <div className="ai-settings-subtitle">
-            Local models for face scanning, actress grouping, and video auto-tagging
+    <div className="ai-settings-shell" data-testid="ai-settings-shell">
+      <div className="content-scroll" ref={scrollContainerRef}>
+        <div className="ai-settings-header">
+          <div>
+            <h1>AI Settings</h1>
+            <div className="ai-settings-subtitle">
+              Local models for face scanning, actress grouping, and video auto-tagging
+            </div>
           </div>
+          <button onClick={handleRefresh}><RefreshCw size={14} /> Refresh models</button>
         </div>
-        <button onClick={handleRefresh}><RefreshCw size={14} /> Refresh models</button>
-      </div>
-
-      {notice && <div className="panel panel-notice">{notice}</div>}
-      {error && <div className="panel panel-danger">{error}</div>}
 
       <div className="ai-status-strip" data-testid="ai-status-strip">
         <div className="ai-status-metrics">
@@ -1650,6 +1691,37 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
               );
             })}
           </div>
+        </div>
+      )}
+      </div>
+      {(notice || error) && (
+        <div className="ai-toast-region" data-testid="ai-toast-region">
+          {notice && (
+            <div className="panel panel-notice" role="status">
+              <span>{notice}</span>
+              <button
+                type="button"
+                className="btn-quiet"
+                aria-label="Dismiss message"
+                onClick={() => setNotice('')}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+          {error && (
+            <div className="panel panel-danger" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn-quiet"
+                aria-label="Dismiss message"
+                onClick={() => setError('')}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

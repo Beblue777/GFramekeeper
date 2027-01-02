@@ -256,7 +256,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
                   style={{ flex: 1 }}
                 />
                 <button type="button" onClick={() => handleBrowseReconnect(s.id)}>Browse</button>
-                <button type="button" className="btn-primary" onClick={() => handleReconnect(s, reconnectDrafts[s.id])}>
+                <button type="button" className="btn-primary" disabled={busy} onClick={() => handleReconnect(s, reconnectDrafts[s.id])}>
                   Apply &amp; Reconnect
                 </button>
               </div>
@@ -269,7 +269,7 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
         <div className="panel" style={{ marginTop: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <h3>Unreadable / Unknown Duration ({unreadable.length})</h3>
-            <button onClick={handleRetryUnreadable}>Retry probe</button>
+            <button disabled={busy} onClick={handleRetryUnreadable}>Retry probe</button>
           </div>
           {unreadable.map((u) => (
             <div key={u.id} style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '4px 0', borderBottom: '1px solid var(--border-subtle)' }}>

@@ -124,11 +124,18 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   const [titleDraft, setTitleDraft] = useState('');
   const loadSeqRef = useRef(0);
   const actressSeqRef = useRef(0);
+  const metaSeqRef = useRef(0);
+  const moveSeqRef = useRef(0);
+  const [metaBusy, setMetaBusy] = useState(false);
+  const [moveBusy, setMoveBusy] = useState(false);
   const suppressNextRefreshRef = useRef(false);
   const activeVideoIdRef = useRef(videoId);
   activeVideoIdRef.current = videoId;
   const aliveRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const loadingRef = useRef(false);
+  const mutationsRef = useRef(0);
+  const reloadAfterMutationRef = useRef(false);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -143,11 +150,28 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     onMutated();
   };
 
+  // A read that overlaps a write can return the old values, so drop it and read again afterwards.
+  const beginMutation = () => {
+    mutationsRef.current += 1;
+    if (loadingRef.current) reloadAfterMutationRef.current = true;
+    loadSeqRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadingRef.current = false;
+  };
+
+  const endMutation = () => {
+    mutationsRef.current -= 1;
+    if (mutationsRef.current > 0 || !reloadAfterMutationRef.current) return;
+    reloadAfterMutationRef.current = false;
+    if (aliveRef.current) void load();
+  };
+
   const load = async (targetId: number = activeVideoIdRef.current) => {
     loadAbortRef.current?.abort();
     const ac = new AbortController();
     loadAbortRef.current = ac;
     const seq = ++loadSeqRef.current;
+    loadingRef.current = true;
     try {
       const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${targetId}`, { signal: ac.signal });
       if (!aliveRef.current || ac.signal.aborted || seq !== loadSeqRef.current || activeVideoIdRef.current !== targetId) return;
@@ -159,6 +183,8 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
       const msg = e?.message || 'Failed to load video';
       setLoadError(msg);
       setNotice({ kind: 'error', text: msg });
+    } finally {
+      if (seq === loadSeqRef.current) loadingRef.current = false;
     }
   };
 
@@ -184,6 +210,10 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
     initialRefreshRef.current = refreshToken;
     if (suppressNextRefreshRef.current) {
       suppressNextRefreshRef.current = false;
+      return;
+    }
+    if (mutationsRef.current > 0) {
+      reloadAfterMutationRef.current = true;
       return;
     }
     void load();
@@ -252,20 +282,26 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
 
   const updateMeta = async (patch: Record<string, any>) => {
     const opVideoId = video.id;
+    const seq = ++metaSeqRef.current;
+    beginMutation();
+    setMetaBusy(true);
     try {
       const res = await apiRequest<{ video: VideoDetail }>(`/api/videos/${opVideoId}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
-      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return false;
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId || seq !== metaSeqRef.current) return false;
       setVideo((prev) => (prev && prev.id === res.video.id ? { ...prev, ...res.video } : prev));
       setNotice(null);
       notifyMutated();
       return true;
     } catch (err: any) {
-      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return false;
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId || seq !== metaSeqRef.current) return false;
       setNotice({ kind: 'error', text: err?.message || 'Failed to update video' });
       return false;
+    } finally {
+      if (seq === metaSeqRef.current) setMetaBusy(false);
+      endMutation();
     }
   };
 
@@ -488,18 +524,24 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
   const handleMoveActress = async (targetId: string) => {
     const opVideoId = video.id;
     const parsed = targetId === '' ? null : Number(targetId);
+    const seq = ++moveSeqRef.current;
+    beginMutation();
+    setMoveBusy(true);
     try {
       await apiRequest(`/api/videos/${opVideoId}/move-actress`, {
         method: 'POST',
         body: JSON.stringify({ target_actress_id: parsed, separate_from_current: true }),
       });
-      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId || seq !== moveSeqRef.current) return;
       setNotice(null);
       await load(opVideoId);
-      if (aliveRef.current && activeVideoIdRef.current === opVideoId) notifyMutated();
+      if (aliveRef.current && activeVideoIdRef.current === opVideoId && seq === moveSeqRef.current) notifyMutated();
     } catch (err: any) {
-      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId) return;
+      if (!aliveRef.current || activeVideoIdRef.current !== opVideoId || seq !== moveSeqRef.current) return;
       setNotice({ kind: 'error', text: err?.message || 'Failed to update primary actress' });
+    } finally {
+      if (seq === moveSeqRef.current) setMoveBusy(false);
+      endMutation();
     }
   };
 
@@ -582,6 +624,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
             type="button"
             className={video.watched ? 'btn-primary' : ''}
             onClick={() => void updateMeta({ watched: !video.watched })}
+            disabled={metaBusy}
             title={video.watched ? 'Mark unwatched' : 'Mark watched'}
           >
             {video.watched ? <Eye size={14} /> : <EyeOff size={14} />}
@@ -829,6 +872,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                 type="button"
                 className={video.watched ? 'btn-primary' : ''}
                 onClick={() => void updateMeta({ watched: !video.watched })}
+                disabled={metaBusy}
               >
                 {video.watched ? <Eye size={14} /> : <EyeOff size={14} />}
                 {video.watched ? 'Watched' : 'Unwatched'}
@@ -844,6 +888,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                   type="button"
                   className={video.rating === r ? 'btn-primary' : ''}
                   onClick={() => void updateMeta({ rating: video.rating === r ? null : (r as RatingValue) })}
+                  disabled={metaBusy}
                 >
                   {video.rating === r && <Check size={13} />} {r}
                 </button>
@@ -852,6 +897,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                 type="button"
                 className={video.rating === null ? 'btn-primary' : ''}
                 onClick={() => void updateMeta({ rating: null })}
+                disabled={metaBusy}
               >
                 Unrated
               </button>
@@ -975,6 +1021,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
               <select
                 value={video.primary_actress_id ?? ''}
                 onChange={(e) => void handleMoveActress(e.target.value)}
+                disabled={moveBusy}
                 style={{ width: '100%' }}
                 aria-label="Primary actress"
               >
@@ -1012,6 +1059,7 @@ export const VideoDetailView: React.FC<VideoDetailProps> = ({
                           type="button"
                           style={{ padding: '2px 7px', fontSize: 11 }}
                           onClick={() => void handleMoveActress(String(cm.actress_id))}
+                          disabled={moveBusy}
                         >
                           Make primary
                         </button>

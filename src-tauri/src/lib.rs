@@ -150,9 +150,19 @@ fn resolve_data_dir(base: PathBuf, target_name: &str, legacy_names: &[&str]) -> 
     target
 }
 
+fn absolutize_data_dir(dir: PathBuf) -> PathBuf {
+    if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&dir))
+            .unwrap_or(dir)
+    }
+}
+
 fn data_dir_path() -> Option<PathBuf> {
     let dir = if let Some(override_dir) = std::env::var_os("VHOTPOT_DATA_DIR").or_else(|| std::env::var_os("FRAMEKEEP_DATA_DIR")) {
-        PathBuf::from(override_dir)
+        absolutize_data_dir(PathBuf::from(override_dir))
     } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         resolve_data_dir(PathBuf::from(local), "vHotpot", &["GFramekeep", "Framekeep"])
     } else {
@@ -296,12 +306,20 @@ fn resolve_ipc_port_for(preferred: u16) -> (u16, bool, String) {
             if verify_ipc_secret(preferred, &saved_secret) {
                 return (preferred, true, saved_secret);
             }
-            // Existing worker rejected our saved secret — spawn our own isolated worker on a free port
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
-                let port = listener.local_addr().map(|a| a.port()).unwrap_or(preferred);
-                drop(listener);
-                return (port, false, String::new());
+            // A matching worker is already serving this catalogue. Retry the saved secret
+            // instead of starting a second writer against the same data directory.
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                let retry_secret = runtime_ipc_path()
+                    .and_then(|p| read_runtime_ipc_from_path(&p))
+                    .filter(|(p, _)| *p == preferred)
+                    .map(|(_, s)| s)
+                    .unwrap_or_default();
+                if verify_ipc_secret(preferred, &retry_secret) {
+                    return (preferred, true, retry_secret);
+                }
             }
+            return (preferred, true, saved_secret);
         }
         // Stale worker from an earlier version — ask it to shut down cleanly with its persisted secret
         send_shutdown_request(preferred, &saved_secret);
@@ -368,6 +386,11 @@ fn spawn_python_worker(
         .env_remove("VIRTUAL_ENV")
         .env("PYTHONPATH", &backend_dir)
         .env("PYTHONUTF8", "1");
+    if let Some(data_dir) = data_dir_path() {
+        cmd.env("VHOTPOT_DATA_DIR", &data_dir);
+        cmd.env("FRAMEKEEP_DATA_DIR", &data_dir);
+        cmd.arg("--data-dir").arg(&data_dir);
+    }
     if !ipc_secret.is_empty() {
         cmd.env("VHOTPOT_IPC_SECRET", ipc_secret);
     }
@@ -650,8 +673,41 @@ async fn set_sheet_viewer_zoom(
     Ok(target)
 }
 
+#[cfg(windows)]
+struct DesktopStartupLock(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for DesktopStartupLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_desktop_startup_lock() -> Option<DesktopStartupLock> {
+    use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    let name: Vec<u16> = "Local\\vHotpotDesktopStartup\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 60_000) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        Some(DesktopStartupLock(handle))
+    } else {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        None
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let startup_lock = acquire_desktop_startup_lock();
     let (ipc_port, reuse_existing, existing_secret) = resolve_ipc_port();
     let ipc_secret = if reuse_existing {
         existing_secret
@@ -669,6 +725,10 @@ pub fn run() {
             write_runtime_ipc_to_path(&ipc_path, ipc_port, &ipc_secret);
         }
     }
+    // Hold the mutex only through worker attach/spawn so a second launch can attach
+    // to the already-running catalogue instead of waiting for the first window to exit.
+    #[cfg(windows)]
+    drop(startup_lock);
     let worker_state = Arc::new(WorkerState {
         child: Mutex::new(worker_child),
         shutting_down: AtomicBool::new(false),

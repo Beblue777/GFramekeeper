@@ -131,7 +131,7 @@ struct PrivacyOverlayView: View {
             VStack(spacing: 14) {
                 vHotpotBrandEmblem(size: 68, iconName: "lock.shield.fill", useVaultGradient: true)
                 Text("vHotpot")
-                    .font(.system(size: 28, weight: .semibold))
+                    .font(VHotpotTheme.displayTitleFont)
                     .foregroundStyle(.white)
                 Text("Private Media Library")
                     .font(.footnote.weight(.medium))
@@ -147,6 +147,7 @@ struct PrivacyOverlayView: View {
                             .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
                     )
             )
+            .padding(24)
         }
         .accessibilityLabel("vHotpot privacy screen")
     }
@@ -161,61 +162,72 @@ struct AppLockOverlayView: View {
     var body: some View {
         ZStack {
             LiquidGlassAmbientBackground()
-            VStack(spacing: 18) {
-                vHotpotBrandEmblem(size: 60, iconName: "lock.shield.fill", useVaultGradient: true)
-                Text("vHotpot Locked")
-                    .font(.system(size: 25, weight: .semibold))
-                    .foregroundStyle(VHotpotTheme.primaryText)
-                Text("Enter your app passcode or use \(BiometricAuthHelper.biometryDisplayName) to continue.")
-                    .font(.footnote)
-                    .foregroundStyle(VHotpotTheme.mutedSage)
-                    .multilineTextAlignment(.center)
+            ScrollView {
+                VStack(spacing: 18) {
+                    vHotpotBrandEmblem(size: 60, iconName: "lock.shield.fill", useVaultGradient: true)
+                    Text("vHotpot Locked")
+                        .font(VHotpotTheme.detailTitleFont)
+                        .foregroundStyle(VHotpotTheme.primaryText)
+                    Text("Enter your app passcode or use \(BiometricAuthHelper.biometryDisplayName) to continue.")
+                        .font(.footnote)
+                        .foregroundStyle(VHotpotTheme.mutedSage)
+                        .multilineTextAlignment(.center)
 
-                SecureField("App passcode", text: $passcode)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(VHotpotTheme.specularRim, lineWidth: 0.9)
-                    )
-                    .frame(maxWidth: 280)
-                    .onSubmit { attemptPasscode() }
+                    SecureField("App passcode", text: $passcode)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(VHotpotTheme.specularRim, lineWidth: 0.9)
+                        )
+                        .frame(maxWidth: 280)
+                        .onSubmit { attemptPasscode() }
 
-                if let msg = lockManager.errorMessage {
-                    Text(msg)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(VHotpotTheme.danger)
-                }
-
-                HStack(spacing: 12) {
-                    Button {
-                        attemptPasscode()
-                    } label: {
-                        Text("Unlock")
-                            .fontWeight(.semibold)
-                            .frame(minWidth: 104)
+                    if let msg = lockManager.errorMessage {
+                        Text(msg)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(VHotpotTheme.danger)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(VHotpotTheme.accent)
-                    .controlSize(.large)
 
-                    if lockManager.useSystemBiometrics {
+                    VStack(spacing: 10) {
                         Button {
-                            Task { await lockManager.unlockWithSystemAuth() }
+                            attemptPasscode()
                         } label: {
-                            Label(BiometricAuthHelper.biometryDisplayName, systemImage: BiometricAuthHelper.biometrySystemImage)
+                            Text("Unlock")
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.borderedProminent)
                         .tint(VHotpotTheme.accent)
                         .controlSize(.large)
+
+                        if lockManager.useSystemBiometrics {
+                            Button {
+                                Task { await lockManager.unlockWithSystemAuth() }
+                            } label: {
+                                Label(BiometricAuthHelper.biometryDisplayName, systemImage: BiometricAuthHelper.biometrySystemImage)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(VHotpotTheme.accent)
+                            .controlSize(.large)
+                        }
                     }
+                    .frame(maxWidth: 280)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 26)
+                .frame(maxWidth: 360)
+                .liquidGlassCard(cornerRadius: 26)
+                .padding(24)
+                .frame(maxWidth: .infinity, minHeight: 360)
             }
-            .padding(28)
-            .frame(maxWidth: 360)
-            .liquidGlassCard(cornerRadius: 26)
-            .padding(24)
+            .scrollDismissesKeyboard(.interactively)
         }
         .task {
             if scenePhase == .active && lockManager.isLocked && lockManager.useSystemBiometrics && !didAutoPromptThisActive {

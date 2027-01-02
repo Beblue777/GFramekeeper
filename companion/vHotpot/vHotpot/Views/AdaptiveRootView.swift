@@ -94,7 +94,7 @@ struct AdaptiveRootView: View {
                                 HStack(spacing: 10) {
                                     vHotpotBrandEmblem(size: 36)
                                     Text("vHotpot")
-                                        .font(.system(size: 21, weight: .semibold))
+                                        .font(VHotpotTheme.sectionTitleFont)
                                         .foregroundStyle(VHotpotTheme.primaryText)
                                     Spacer()
                                 }
@@ -266,7 +266,9 @@ struct AdaptiveRootView: View {
                 } else {
                     Image(systemName: isVault ? "shield.fill" : "person.crop.circle")
                 }
-                Text(appState.activeProfile.displayName)
+                Text(isVault ? "Vault" : appState.activeProfile.displayName)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 10)
@@ -281,6 +283,7 @@ struct AdaptiveRootView: View {
             }
             .overlay(Capsule().strokeBorder(VHotpotTheme.outerStroke, lineWidth: 0.6))
         }
+        .accessibilityLabel(isVault ? "Super User Vault" : "Default Profile")
         .disabled(appState.isSwitchingProfile)
     }
 
@@ -312,6 +315,9 @@ struct AdaptiveRootView: View {
                     switchToDefaultSafely(closeMenu: fromCompactMenu)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .tint(.white)
                 .font(.caption.weight(.semibold))
                 .buttonBorderShape(.capsule)
@@ -325,6 +331,9 @@ struct AdaptiveRootView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .tint(VHotpotTheme.accent)
                 .font(.caption.weight(.semibold))
                 .buttonBorderShape(.capsule)

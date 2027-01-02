@@ -447,6 +447,27 @@ private struct CachedCatalogueSnapshot: Codable, Sendable {
     var actresses: [ActressDTO]
     var sources: [SourceFolderDTO]
     var facets: VideoFacetsDTO?
+    var snapshotFormat: Int?
+
+    init(
+        syncEpoch: String,
+        lastRev: Int,
+        lastSyncedAt: Double,
+        videos: [VideoDTO],
+        actresses: [ActressDTO],
+        sources: [SourceFolderDTO],
+        facets: VideoFacetsDTO?,
+        snapshotFormat: Int? = 2
+    ) {
+        self.syncEpoch = syncEpoch
+        self.lastRev = lastRev
+        self.lastSyncedAt = lastSyncedAt
+        self.videos = videos
+        self.actresses = actresses
+        self.sources = sources
+        self.facets = facets
+        self.snapshotFormat = snapshotFormat
+    }
 }
 
 @MainActor
@@ -460,6 +481,8 @@ final class CompanionSyncStore: ObservableObject {
     @Published private(set) var syncedActressCount: Int = 0
     @Published private(set) var dataVersion: Int = 0
     @Published private(set) var lastSyncError: String?
+    @Published private(set) var catalogueProfile: CompanionProfile = .default
+    private var needsFullActressResync = false
 
     private var activeServerKey: String = ""
     private var activeProfile: CompanionProfile = .default
@@ -488,6 +511,7 @@ final class CompanionSyncStore: ObservableObject {
         syncGeneration &+= 1
         activeServerKey = serverKey
         activeProfile = profile
+        catalogueProfile = profile
         videosById.removeAll()
         actressesById.removeAll()
         sourcesList.removeAll()
@@ -499,18 +523,18 @@ final class CompanionSyncStore: ObservableObject {
         syncedActressCount = 0
         isHydrated = false
         lastSyncError = nil
+        needsFullActressResync = false
         dataVersion &+= 1
     }
 
     func clearInMemorySuperUserState() {
-        if activeProfile == .superuser {
-            resetInMemory(for: activeServerKey, profile: .default)
-        }
+        resetInMemory(for: activeServerKey, profile: .default)
         CompanionImageCache.shared.purgeMemory(for: .superuser)
     }
 
     func hydrateFromDisk(serverKey: String, profile: CompanionProfile) async {
         resetInMemory(for: serverKey, profile: profile)
+        let generation = syncGeneration
         let url = Self.snapshotURL(serverKey: serverKey, profile: profile)
         let decoded: CachedCatalogueSnapshot? = await Task.detached(priority: .userInitiated) {
             guard let raw = try? Data(contentsOf: url), !raw.isEmpty else { return nil }
@@ -527,9 +551,10 @@ final class CompanionSyncStore: ObservableObject {
             return try? JSONDecoder().decode(CachedCatalogueSnapshot.self, from: jsonData)
         }.value
 
-        guard activeServerKey == serverKey, activeProfile == profile else { return }
+        guard activeServerKey == serverKey, activeProfile == profile, syncGeneration == generation else { return }
         if let snap = decoded {
             applySnapshot(snap)
+            needsFullActressResync = (snap.snapshotFormat ?? 0) < 2
         }
     }
 
@@ -556,7 +581,8 @@ final class CompanionSyncStore: ObservableObject {
             videos: Array(videosById.values),
             actresses: Array(actressesById.values),
             sources: sourcesList,
-            facets: cachedFacets
+            facets: cachedFacets,
+            snapshotFormat: 2
         )
         let url = Self.snapshotURL(serverKey: serverKey, profile: profile)
         Task.detached(priority: .utility) { [weak self] in
@@ -620,8 +646,9 @@ final class CompanionSyncStore: ObservableObject {
             }
         }
 
-        var curEpoch = forceFull ? "" : syncEpoch
-        var sinceRev = forceFull ? 0 : lastRev
+        let shouldForceFull = forceFull || needsFullActressResync
+        var curEpoch = shouldForceFull ? "" : syncEpoch
+        var sinceRev = shouldForceFull ? 0 : lastRev
         var cursorType = "videos"
         var cursorId = 0
         var snapshotStartRev = 0
@@ -792,7 +819,8 @@ final class CompanionSyncStore: ObservableObject {
                 lastSyncError = "Catalogue reset was interrupted."
                 return nil
             }
-            if didMutate {
+            if didMutate || shouldForceFull {
+                needsFullActressResync = false
                 persistToDisk(serverKey: serverKey, profile: profile)
             }
             return nil
@@ -955,6 +983,8 @@ final class CompanionSyncStore: ObservableObject {
                     return false
                 }
             }
+            if let minDur = Double(f.durationMin), (v.duration ?? 0) < minDur { return false }
+            if let maxDur = Double(f.durationMax), (v.duration ?? 0) > maxDur { return false }
             return true
         }
 
@@ -1038,7 +1068,7 @@ final class CompanionSyncStore: ObservableObject {
             if favoritesOnly && !a.is_favorite { return false }
             if namedFilter == "named" && !a.is_named { return false }
             if namedFilter == "unnamed" && a.is_named { return false }
-            if hideMaleCostars && !a.is_named && !a.is_favorite && a.video_count == 0 {
+            if hideMaleCostars && !a.is_named && !a.is_favorite && a.video_count == 0 && (a.reference_asset_rel ?? "").isEmpty {
                 if let fp = a.female_prob, fp <= 0.25 { return false }
             }
             if !qLower.isEmpty {

@@ -106,6 +106,10 @@ from .review_ops import (
     review_learning_stats,
     undo_review_history,
     video_face_crops,
+    record_review_history,
+    record_separation_history,
+    snapshot_identity_state,
+    snapshot_video_moves,
 )
 from .jobs import JobManager
 from .lan_server import CompanionLANServer, check_windows_firewall_rule, request_windows_firewall_allow
@@ -494,6 +498,7 @@ class VHotpotRuntime:
             pass
         self._queue_lock = threading.Lock()
         self._queue_job_id: Optional[str] = None
+        self._queue_waiters: set[str] = set()
         self.app = create_fastapi_app(self)
         self.lan_server = CompanionLANServer(self.config_store, self.app)
         self._idle_stop = threading.Event()
@@ -579,6 +584,43 @@ class VHotpotRuntime:
             except Exception:
                 pass
         return last_summary
+
+    def start_queue_drain(self, profile: str, job_type: str = "face_scan_new") -> Optional[dict[str, Any]]:
+        """Start draining the scan queue, or arrange it for when the current scan job has ended.
+
+        Call while holding ``_queue_lock``.
+        """
+        try:
+            return self.jobs.submit(
+                profile=profile, job_type=job_type, db=self.db_for(profile), blocking=False,
+                exclusive_group="face_scan",
+                fn=lambda cb, cancel: self.drain_face_scan_queue(profile, cb, cancel),
+            )
+        except RuntimeError:
+            pass
+        # The active job may be stopping, or already past its last queue check.
+        if profile not in self._queue_waiters:
+            self._queue_waiters.add(profile)
+            threading.Thread(
+                target=self._drain_after_current, args=(profile, job_type), name="fk-queue-wait", daemon=True,
+            ).start()
+        return None
+
+    def _drain_after_current(self, profile: str, job_type: str) -> None:
+        while self.jobs.has_exclusive_group_job(profile, "face_scan"):
+            if self._idle_stop.wait(0.2):
+                return
+        with self._queue_lock:
+            self._queue_waiters.discard(profile)
+            if self._idle_stop.is_set():
+                return
+            try:
+                with self.db_for(profile).read() as conn:
+                    status = queue_status(conn)
+                if not status["paused"] and status["queued_count"]:
+                    self.start_queue_drain(profile, job_type)
+            except Exception:
+                pass  # Super User was locked meanwhile; its queue waits for Resume.
 
     def db_for(self, profile: str) -> ProfileDatabase:
         keys = self.sessions.get_superuser_keys() if profile == "superuser" else None
@@ -948,6 +990,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 "cover_source": d["cover_source"],
                 "cover_locked": bool(d["cover_locked"]),
                 "video_count": int(d.get("video_count") or 0),
+                "reference_asset_rel": _norm_rel(d.get("reference_asset_rel")),
                 "aliases": aliases_by_aid.get(aid, []),
                 "female_prob": (round(float(d["female_prob"]), 4) if d.get("female_prob") is not None else None),
                 "updated_at": (float(d["updated_at"]) if d.get("updated_at") is not None else None),
@@ -1760,6 +1803,8 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                     raise HTTPException(status_code=400, detail="Choose an actress to assign")
                 if not conn.execute("SELECT id FROM actresses WHERE id = ?", (req.actress_id,)).fetchone():
                     raise HTTPException(status_code=404, detail="Actress not found")
+                before = snapshot_video_moves(conn, ids, int(req.actress_id))
+                changed = [int(v["id"]) for v in before["videos"] if int(v["id"]) in set(ids) and v["primary_actress_id"] != int(req.actress_id)]
                 for vid in ids:
                     old = conn.execute("SELECT primary_actress_id FROM videos WHERE id = ?", (vid,)).fetchone()
                     _apply_manual_video_actress_move(
@@ -1772,6 +1817,10 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                         now=now,
                     )
                     updated += 1
+                if changed:
+                    record_review_history(
+                        conn, kind="move", snapshot=before, actress_b=int(req.actress_id), video_ids=changed,
+                    )
             else:
                 raise HTTPException(status_code=400, detail="Unknown bulk action")
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": f"bulk_{action}", "count": updated})
@@ -2004,6 +2053,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 exists = conn.execute("SELECT id FROM actresses WHERE id = ?", (req.primary_actress_id,)).fetchone()
                 if not exists:
                     raise HTTPException(status_code=404, detail="Target actress not found")
+            before = snapshot_video_moves(conn, [video_id], req.primary_actress_id) if req.primary_actress_id != -1 else None
             cur = conn.execute(f"UPDATE videos SET {', '.join(sets)} WHERE id = ?", vals)
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail="Video not found")
@@ -2017,6 +2067,11 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                     filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
                     now=time.time(),
                 )
+                if before is not None and old_aid_patch != req.primary_actress_id:
+                    record_review_history(
+                        conn, kind="move", snapshot=before, actress_a=old_aid_patch,
+                        actress_b=req.primary_actress_id, video_ids=[video_id],
+                    )
             row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
             item = _serialize_video_row(conn, dict(row))
         if req.primary_actress_id != -1:
@@ -3342,6 +3397,8 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="Undo could not restore this decision after the faces changed. Reload and try again.") from exc
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "undo_review"})
         try:
             sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
@@ -3758,12 +3815,14 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         try:
             with db.tx() as conn:
+                before = snapshot_identity_state(conn, {actress_id})
                 result = separate_video_from_actress(
                     conn,
                     actress_id,
                     video_id,
                     filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
                 )
+                record_separation_history(conn, actress_id, before, result, [video_id])
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
@@ -3790,12 +3849,14 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
         db = rt.db_for(ctx.profile)
         try:
             with db.tx() as conn:
+                before = snapshot_identity_state(conn, {actress_id})
                 result = separate_videos_from_actress(
                     conn,
                     actress_id,
                     req.video_ids,
                     filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
                 )
+                record_separation_history(conn, actress_id, before, result, list(req.video_ids))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
@@ -4017,6 +4078,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             ).fetchall():
                 if r[0] is not None:
                     affected_vids.add(int(r[0]))
+            before = snapshot_identity_state(conn, {int(req.winner_id), int(req.absorbed_id)})
             try:
                 res = merge_actress_records(conn, req.winner_id, req.absorbed_id, is_manual=True)
             except KeyError as exc:
@@ -4027,6 +4089,11 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 video_ids=affected_vids if affected_vids else {0},
                 actress_ids={int(req.winner_id)},
             )
+            if res.get("merged"):
+                record_review_history(
+                    conn, kind="same", snapshot=before,
+                    actress_a=int(req.winner_id), actress_b=int(req.absorbed_id),
+                )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "actress_merge"})
         try:
             sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
@@ -4119,6 +4186,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 exists = conn.execute("SELECT id FROM actresses WHERE id = ?", (new_aid,)).fetchone()
                 if not exists:
                     raise HTTPException(status_code=404, detail="Target actress not found")
+            before = snapshot_video_moves(conn, [video_id], new_aid)
             _apply_manual_video_actress_move(
                 conn,
                 video_id=video_id,
@@ -4128,6 +4196,10 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 filter_male_costars=bool(getattr(rt.config_store.config.ai, "filter_male_costars", True)),
                 now=now,
             )
+            if old_aid != new_aid:
+                record_review_history(
+                    conn, kind="move", snapshot=before, actress_a=old_aid, actress_b=new_aid, video_ids=[video_id],
+                )
         rt.jobs.publish_event(ctx.profile, "catalogue_refresh", {"action": "move_video_actress"})
         try:
             sync_index_after_identity_change(db, rt.config_store, ctx.profile, preview_key=rt.preview_key_for(ctx.profile))
@@ -4375,14 +4447,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                     raise HTTPException(status_code=409, detail="Face Scan queue is paused. Resume it first.")
                 item = enqueue_scan(conn, scope=scope, source_id=req.source_id, priority=priority)
             if not paused_now and not req.blocking:
-                try:
-                    job = rt.jobs.submit(
-                        profile=ctx.profile, job_type="face_scan_folder" if scope == "folder" else "face_scan_new",
-                        db=db, blocking=False, exclusive_group="face_scan",
-                        fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-                    )
-                except RuntimeError:
-                    job = None
+                job = rt.start_queue_drain(ctx.profile, "face_scan_folder" if scope == "folder" else "face_scan_new")
         if not paused_now and req.blocking:
             try:
                 job = rt.jobs.submit(
@@ -4417,14 +4482,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 with db.tx() as conn:
                     status = set_queue_control(conn, action)
                 if action == "resume" and int(status.get("queued_count") or 0) > 0:
-                    try:
-                        rt.jobs.submit(
-                            profile=ctx.profile, job_type="face_scan_new", db=db, blocking=False,
-                            exclusive_group="face_scan",
-                            fn=lambda cb, cancel: rt.drain_face_scan_queue(ctx.profile, cb, cancel),
-                        )
-                    except RuntimeError:
-                        pass
+                    rt.start_queue_drain(ctx.profile)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         status["profile"] = ctx.profile
