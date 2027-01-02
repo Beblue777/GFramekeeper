@@ -38,7 +38,7 @@ export const LibraryPipelineGuide: React.FC<LibraryPipelineGuideProps> = ({
   profile, epoch, refreshToken = 0, compact = false,
 }) => {
   const [status, setStatus] = useState<LibraryPipelineStatus | null>(null);
-  const [open, setOpen] = useState(!compact);
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;

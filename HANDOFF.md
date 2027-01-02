@@ -4,6 +4,21 @@ Updated 2 January 2027. Google Antigravity and OpenAI Codex share this workspace
 
 ## Start here
 
+### Performance and ease-of-use pass, 2 January 2027
+
+**Completed** — Audited catalogue startup, AI Settings, Folders, Videos, Companion Devices, Job Status, and iOS job polling. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging.
+
+- Frontend: Actresses, AI Settings, Duplicates, Companion, and Job Status load on demand. The production Videos shell dropped from about 562 KB to 421 KB. Video cards are memoized and keyboard-focusable.
+- Backend: `GET /api/ai/settings` reuses the model-folder size for 30 seconds and clears that cache after folder changes, downloads, or uninstalls.
+- UI: Folders leads with Add folder and Scan. The pipeline guide starts collapsed. An empty library says “No videos in this library yet”; a filter miss still says “No videos match right now”. Companion Devices puts credentials and pairing first, and warns when network edits are unsaved. Job Status cancel, dismiss, clear, and queue actions no longer share one busy lock.
+- iOS: the signed-in job badge polls every 3 seconds while jobs run and every 10 seconds while idle. Job Status idle refresh waits a bit longer.
+
+**Current State** — Vitest **77/77**, frontend build passed. New cache test plus AI Settings audit tests passed. iOS simulator build succeeded. Live UI check covered Videos, Folders, Companion, Job Status, Actresses, and AI Settings.
+
+**Next Step** — On a large library, confirm Videos scrolling and selection stay responsive. Pair a companion after saving credentials. Package only when asked, as **1.0.10** / companion **1010**.
+
+**Watchouts** — Lazy tabs show a short “Loading…” fallback. Keep `VideoCard` callbacks stable enough that selection still updates `is-selected`. Standing compile and v1.25 watchouts still apply.
+
 ### iOS companion Xcode compile fixes, 2 January 2027
 
 **Completed** — The companion now compiles in Xcode 27.2 for the iOS 27.2 simulator. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging.

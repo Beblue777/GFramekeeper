@@ -54,7 +54,10 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
   const [filter, setFilter] = useState<'all' | 'completed' | 'failed'>('all');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [dismissingId, setDismissingId] = useState<string | null>(null);
+  const [queueBusy, setQueueBusy] = useState(false);
   const [queueNotice, setQueueNotice] = useState('');
 
   const activeJobs = useMemo(
@@ -77,8 +80,8 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
   const failedCount = allFinishedJobs.filter((j) => j.status === 'failed' || j.status === 'cancelled').length;
 
   const handleClearFinished = async () => {
-    if (busy) return;
-    setBusy(true);
+    if (clearing) return;
+    setClearing(true);
     setError('');
     setNotice('');
     try {
@@ -94,13 +97,13 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
     } catch (err: any) {
       setError(err?.message || 'Could not clear activity history');
     } finally {
-      setBusy(false);
+      setClearing(false);
     }
   };
 
   const handleCancel = async (jobId: string) => {
-    if (busy) return;
-    setBusy(true);
+    if (cancellingId) return;
+    setCancellingId(jobId);
     setError('');
     try {
       await apiRequest(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
@@ -108,13 +111,13 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
     } catch (err: any) {
       setError(err?.message || 'Could not cancel job');
     } finally {
-      setBusy(false);
+      setCancellingId(null);
     }
   };
 
   const handleDismiss = async (jobId: string) => {
-    if (busy) return;
-    setBusy(true);
+    if (dismissingId) return;
+    setDismissingId(jobId);
     setError('');
     try {
       await apiRequest(`/api/jobs/${jobId}`, { method: 'DELETE' });
@@ -122,7 +125,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
     } catch (err: any) {
       setError(err?.message || 'Could not dismiss activity');
     } finally {
-      setBusy(false);
+      setDismissingId(null);
     }
   };
 
@@ -217,13 +220,13 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button onClick={onRefresh} disabled={busy}>
+          <button onClick={onRefresh}>
             <RefreshCw size={14} /> Refresh
           </button>
           <button
             className="btn-danger"
             onClick={handleClearFinished}
-            disabled={busy || allFinishedJobs.length === 0}
+            disabled={clearing || allFinishedJobs.length === 0}
             data-testid="jobs-clear-btn"
           >
             <Trash2 size={14} /> Clear finished ({allFinishedJobs.length})
@@ -234,8 +237,8 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
       <div data-testid="face-scan-queue-controls" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
         {(() => {
           const handleQueueAction = async (endpoint: string, fallbackNotice: string, resolveNotice?: (res: any) => string) => {
-            if (busy) return;
-            setBusy(true);
+            if (queueBusy) return;
+            setQueueBusy(true);
             setError('');
             setNotice('');
             try {
@@ -245,14 +248,14 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
             } catch (err: any) {
               setError(err?.message || 'Face Scan queue action failed');
             } finally {
-              setBusy(false);
+              setQueueBusy(false);
             }
           };
           return (
             <>
               <button
                 data-testid="face-scan-queue-pause"
-                disabled={busy}
+                disabled={queueBusy}
                 onClick={() => void handleQueueAction(
                   '/api/faces/scan-queue/pause',
                   'Face Scan queue pause requested.',
@@ -263,14 +266,14 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
               </button>
               <button
                 data-testid="face-scan-queue-resume"
-                disabled={busy}
+                disabled={queueBusy}
                 onClick={() => void handleQueueAction('/api/faces/scan-queue/resume', 'Face Scan queue resumed.')}
               >
                 Resume Face Scan queue
               </button>
               <button
                 data-testid="face-scan-queue-cancel"
-                disabled={busy}
+                disabled={queueBusy}
                 onClick={() => void handleQueueAction('/api/faces/scan-queue/cancel', 'Face Scan queue cancelled.')}
               >
                 Cancel Face Scan queue
@@ -307,7 +310,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
                 </div>
                 <button
                   className="btn-danger"
-                  disabled={busy}
+                  disabled={cancellingId === j.id}
                   onClick={() => void handleCancel(j.id)}
                 >
                   Cancel
@@ -365,7 +368,7 @@ export const JobStatusView: React.FC<JobStatusViewProps> = ({ profile, jobs, onR
                 className="btn-quiet"
                 title="Dismiss activity"
                 aria-label="Dismiss activity"
-                disabled={busy}
+                disabled={dismissingId === j.id}
                 onClick={() => handleDismiss(j.id)}
                 style={{ padding: 4 }}
               >

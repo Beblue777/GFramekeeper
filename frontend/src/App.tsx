@@ -1,13 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
-  Activity, CheckSquare, PanelRight, Star, Bookmark, BookmarkPlus, Copy, Eye, EyeOff, Film, Folder, Grid, Grid2x2, Grid3x3, Image,
+  Activity, CheckSquare, Bookmark, BookmarkPlus, Copy, Film, Folder, Grid, Grid2x2, Grid3x3, Image,
   Layers, LayoutGrid, List, Lock, Maximize2, Monitor, Moon, Play, Search, Shield, SlidersHorizontal,
   Smartphone, Sparkles, Sun, Tag, Users, X,
 } from 'lucide-react';
 import {
-  apiRequest, assetUrl, closeAllSheetWindowsNative, formatDuration, getApiBase,
-  openSheetViewerNative, setClientSession, setMinimizeToTrayNative, sheetImageUrl, stillImageUrl, withIpcToken,
+  apiRequest, closeAllSheetWindowsNative, getApiBase,
+  openSheetViewerNative, setClientSession, setMinimizeToTrayNative, stillImageUrl, withIpcToken,
 } from './api/client';
 import { clearAllClientCaches, fetchCachedPage, getCachedPage, invalidateProfileCache, type CataloguePage } from './api/cache';
 import {
@@ -27,17 +27,13 @@ import {
 } from './types';
 import { SheetViewerWindow } from './components/SheetViewerWindow';
 import { CatalogueStatus, type PageState } from './components/CatalogueStatus';
-import { JobStatusView } from './components/JobStatusView';
 import { VideoDetailView } from './components/VideoDetailView';
 import { flushActivePlayback, VideoPlayerModal } from './components/VideoPlayerModal';
-import { WatchProgressBar } from './components/WatchProgressBar';
-import { VideoHoverThumb, clearScrubCache } from './components/VideoHoverThumb';
+import { clearScrubCache } from './components/VideoHoverThumb';
 import { VideoQuickDrawer } from './components/VideoQuickDrawer';
-import { ActressesView } from './components/ActressesView';
-import { AISettingsView } from './components/AISettingsView';
-import { DuplicatesView } from './components/DuplicatesView';
-import { CompanionView } from './components/CompanionView';
+import { VideoCard } from './components/VideoCard';
 import { FoldersView } from './components/FoldersView';
+
 import {
   DeleteConfirmModal, LegacyMigrationModal, ProfileSwitchModal, SaveCollectionModal, type DeleteTarget,
 } from './components/Modals';
@@ -47,6 +43,12 @@ import { PaneStage } from './components/PaneStage';
 import { ProgressFill } from './components/ProgressFill';
 import { SegmentedGlass } from './components/SegmentedGlass';
 import { EASE_OUT, MOTION } from './motion';
+
+const ActressesView = lazy(() => import('./components/ActressesView').then((m) => ({ default: m.ActressesView })));
+const AISettingsView = lazy(() => import('./components/AISettingsView').then((m) => ({ default: m.AISettingsView })));
+const DuplicatesView = lazy(() => import('./components/DuplicatesView').then((m) => ({ default: m.DuplicatesView })));
+const CompanionView = lazy(() => import('./components/CompanionView').then((m) => ({ default: m.CompanionView })));
+const JobStatusView = lazy(() => import('./components/JobStatusView').then((m) => ({ default: m.JobStatusView })));
 
 type NavTab = 'videos' | 'folders' | 'actresses' | 'duplicates' | 'ai' | 'companion' | 'jobs';
 
@@ -1634,11 +1636,13 @@ export const App: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      <h2 style={{ marginBottom: 8 }}>No videos match right now</h2>
+                      <h2 style={{ marginBottom: 8 }}>
+                        {activeFilterChips.length > 0 ? 'No videos match right now' : 'No videos in this library yet'}
+                      </h2>
                       <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
                         {activeFilterChips.length > 0
                           ? 'Try clearing or adjusting your active search and filters.'
-                          : <>Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>. Face Scan and Auto Grouping come after videos appear. Adjust search and filters if the library is already ingested.</>}
+                          : <>Add a local folder under <strong>Folders</strong> and run <strong>Scan for new or changed videos</strong>. Face Scan and Auto Grouping come after videos appear.</>}
                       </p>
                       <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
                         {activeFilterChips.length > 0 && (
@@ -1667,116 +1671,42 @@ export const App: React.FC = () => {
                       data-testid="videos-collection-container"
                     >
                       {section.items.map((v) => (
-                        <article
+                        <VideoCard
                           key={v.id}
-                          className={`${videoViewMode === 'list' ? 'video-list-row' : 'video-card'}${selectedIds.includes(v.id) ? ' is-selected' : ''}${focusedVideoId === v.id ? ' is-focused' : ''}`}
-                          data-testid={`video-card-${v.id}`}
-                          onMouseEnter={() => { hoveredVideoIdRef.current = v.id; }}
-                          onMouseLeave={() => { if (hoveredVideoIdRef.current === v.id) hoveredVideoIdRef.current = null; }}
-                        >
-                          {/* Main Face Thumbnail FIRST + separately clickable Screenshot Sheet / Still BESIDE it in 1 card */}
-                          <div className={v.has_sheet || v.has_still ? 'video-card-media' : 'video-card-media is-single'}>
-                            <label className="video-select-check" onClick={(e) => e.stopPropagation()}>
-                              <input
-                                type="checkbox"
-                                className="checkbox-native"
-                                checked={selectedIds.includes(v.id)}
-                                aria-label={`Select ${v.title}`}
-                                onChange={(e) => {
-                                  const pageIds = groupedSections.flatMap((s) => s.items.map((item) => item.id));
-                                  if (e.nativeEvent instanceof MouseEvent && (e.nativeEvent as MouseEvent).shiftKey && lastSelectedId != null) {
-                                    const a = pageIds.indexOf(lastSelectedId);
-                                    const b = pageIds.indexOf(v.id);
-                                    if (a >= 0 && b >= 0) {
-                                      const [lo, hi] = a < b ? [a, b] : [b, a];
-                                      const range = pageIds.slice(lo, hi + 1);
-                                      const checked = e.target.checked;
-                                      setSelectedIds((prev) => checked
-                                        ? Array.from(new Set([...prev, ...range]))
-                                        : prev.filter((id) => !range.includes(id)));
-                                      setLastSelectedId(v.id);
-                                      return;
-                                    }
-                                  }
-                                  setSelectedIds((prev) => prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]);
-                                  setLastSelectedId(v.id);
-                                }}
-                              />
-                            </label>
-                            <div className="video-card-thumb-wrap">
-                              <VideoHoverThumb video={v} profile={profile} onOpen={() => handleOpenVideo(v.id)} />
-                              <span className="media-chip">{formatDuration(v.duration)}</span>
-                              {v.watched && <span className="media-chip-watched">Watched</span>}
-                              <WatchProgressBar video={v} />
-                            </div>
-
-                            {(v.has_sheet || v.has_still) && <button
-                              className="video-card-still-btn"
-                              onClick={() => handleOpenSheetForVideo(v)}
-                              title={v.has_sheet ? 'Open screenshot sheet' : 'Open accompanying screenshot'}
-                            >
-                              {v.has_sheet ? (
-                                <img
-                                  src={v.sheet_preview_rel ? assetUrl(profile, v.sheet_preview_rel, v.updated_at) : sheetImageUrl(v.id, true, false, v.updated_at)}
-                                  alt="Screenshot sheet preview"
-                                  className="is-sheet-preview"
-                                  loading="lazy"
-                                  decoding="async"
-                                />
-                              ) : (
-                                <img src={stillImageUrl(v.id, v.updated_at)} alt="Accompanying screenshot" loading="lazy" decoding="async" />
-                              )}
-                              <span className="media-chip" style={{ fontSize: 10 }}>
-                                {v.has_sheet ? 'Sheet' : 'Still'}
-                              </span>
-                            </button>}
-                          </div>
-
-                          <div className="video-card-body">
-                            <button type="button" className="video-card-title" title={v.title} onClick={() => handleOpenVideo(v.id)}>
-                              {v.title}
-                            </button>
-                            {v.title !== v.filename && <div className="video-card-filename" title={v.path}>{v.filename}</div>}
-                            <div className="video-card-meta">
-                              <span className="badge">{v.res_bucket.toUpperCase()}</span>
-                              <span className="badge">{v.ext.toUpperCase()}</span>
-                              {v.primary_actress_name && (
-                                <button
-                                  className="badge"
-                                  style={{ cursor: 'pointer' }}
-                                  onClick={() => v.primary_actress_id && handleOpenActressFromVideo(v.primary_actress_id)}
-                                >
-                                  {v.primary_actress_name}
-                                </button>
-                              )}
-                            </div>
-                            <div className="video-card-actions" data-testid={`video-hover-actions-${v.id}`}>
-                              <button className="video-play"
-                                title={v.playback_position_sec && v.playback_position_sec >= 5 ? `Resume at ${formatDuration(v.playback_position_sec)}` : 'Play video'}
-                                onClick={() => setPlayingVideo(v)}>
-                                <Play size={13} fill="currentColor" />
-                                {(v.playback_position_sec ?? 0) >= 5 ? 'Resume' : 'Play'}
-                              </button>
-                              <label className="video-rating" title={v.rating || 'Rate video (1–4)'}>
-                                <Star size={15} fill={v.rating ? 'currentColor' : 'none'} />
-                                {v.rating && <span>{v.rating}</span>}
-                                <select aria-label={`Rate ${v.title}`} value={v.rating ?? ''}
-                                  onChange={(e) => void updateVideo(v.id, { rating: RATING_OPTIONS.find((r) => r === e.target.value) ?? null })}>
-                                  <option value="">Unrated</option>
-                                  {RATING_OPTIONS.map((rating) => <option key={rating} value={rating}>{rating}</option>)}
-                                </select>
-                              </label>
-                              <button className="btn-quiet" title={v.watched ? 'Mark unwatched' : 'Mark watched'}
-                                aria-label={v.watched ? 'Mark unwatched' : 'Mark watched'}
-                                onClick={() => void updateVideo(v.id, { watched: !v.watched })}>
-                                {v.watched ? <Eye size={16} /> : <EyeOff size={16} />}
-                              </button>
-                              <button className="btn-quiet" aria-label="Quick view" title="Quick view (Enter)" onClick={() => setDrawerVideoId(v.id)}>
-                                <PanelRight size={16} />
-                              </button>
-                            </div>
-                          </div>
-                        </article>
+                          video={v}
+                          profile={profile}
+                          viewMode={videoViewMode}
+                          selected={selectedIds.includes(v.id)}
+                          focused={focusedVideoId === v.id}
+                          onHover={(id) => { hoveredVideoIdRef.current = id; }}
+                          onOpen={handleOpenVideo}
+                          onOpenSheet={handleOpenSheetForVideo}
+                          onOpenActress={handleOpenActressFromVideo}
+                          onPlay={setPlayingVideo}
+                          onQuickView={setDrawerVideoId}
+                          onToggleSelect={(video, checked, shiftKey) => {
+                            const pageIds = groupedSections.flatMap((s) => s.items.map((item) => item.id));
+                            if (shiftKey && lastSelectedId != null) {
+                              const a = pageIds.indexOf(lastSelectedId);
+                              const b = pageIds.indexOf(video.id);
+                              if (a >= 0 && b >= 0) {
+                                const [lo, hi] = a < b ? [a, b] : [b, a];
+                                const range = pageIds.slice(lo, hi + 1);
+                                setSelectedIds((prev) => checked
+                                  ? Array.from(new Set([...prev, ...range]))
+                                  : prev.filter((id) => !range.includes(id)));
+                                setLastSelectedId(video.id);
+                                return;
+                              }
+                            }
+                            setSelectedIds((prev) => checked
+                              ? (prev.includes(video.id) ? prev : [...prev, video.id])
+                              : prev.filter((id) => id !== video.id));
+                            setLastSelectedId(video.id);
+                          }}
+                          onRate={(id, rating) => void updateVideo(id, { rating: RATING_OPTIONS.find((r) => r === rating) ?? null })}
+                          onToggleWatched={(video) => void updateVideo(video.id, { watched: !video.watched })}
+                        />
                       ))}
                     </div>
                   </div>
@@ -1905,67 +1835,71 @@ export const App: React.FC = () => {
               </div>
             )}
           </>
-        ) : tab === 'folders' ? (
-          <FoldersView
-            key={`${profile}:${epoch}`}
-            profile={profile}
-            epoch={epoch}
-            refreshToken={refreshToken}
-            sources={sources}
-            onSourcesChanged={() => {
-              invalidateProfileCache(profile, true);
-              setRefreshToken((t) => t + 1);
-            }}
-            onRequestDelete={setDeleteTarget}
-          />
-        ) : tab === 'actresses' ? (
-          <ActressesView
-            key={`${profile}:${epoch}`}
-            profile={profile}
-            epoch={epoch}
-            sources={sources}
-            refreshToken={refreshToken}
-            page={actressPage}
-            pageSize={actressPageSize}
-            favoritesOnly={actressFavOnly}
-            searchQuery={actressSearch}
-            onPageChange={setActressPage}
-            onPageSizeChange={setActressPageSize}
-            onFavoritesOnlyChange={setActressFavOnly}
-            onSearchQueryChange={setActressSearch}
-            selectedActressId={selectedActressId}
-            onSelectActress={handleOpenActressFromGallery}
-            onOpenVideo={handleOpenVideo}
-            onOpenSheetInline={(videoId, title) => setInlineSheet({ videoId, title })}
-            scrollContainerRef={contentScrollRef}
-            pendingScrollYRef={pendingScrollYRef}
-          />
-        ) : tab === 'duplicates' ? (
-          <DuplicatesView
-            key={`${profile}:${epoch}`}
-            profile={profile}
-            epoch={epoch}
-            refreshToken={refreshToken}
-            onOpenVideo={handleOpenVideo}
-            onRequestDelete={setDeleteTarget}
-          />
-        ) : tab === 'ai' ? (
-          <AISettingsView
-            key={`${profile}:${epoch}`}
-            profile={profile}
-            epoch={epoch}
-            sources={sources}
-            downloadUpdates={downloadUpdates}
-          />
-        ) : tab === 'companion' ? (
-          <CompanionView />
         ) : (
-          <JobStatusView
-            key={`${profile}:${epoch}`}
-            profile={profile}
-            jobs={jobs}
-            onRefresh={() => loadSideMetadata()}
-          />
+          <Suspense fallback={<div className="panel" style={{ color: 'var(--text-muted)' }}>Loading…</div>}>
+            {tab === 'folders' ? (
+              <FoldersView
+                key={`${profile}:${epoch}`}
+                profile={profile}
+                epoch={epoch}
+                refreshToken={refreshToken}
+                sources={sources}
+                onSourcesChanged={() => {
+                  invalidateProfileCache(profile, true);
+                  setRefreshToken((t) => t + 1);
+                }}
+                onRequestDelete={setDeleteTarget}
+              />
+            ) : tab === 'actresses' ? (
+              <ActressesView
+                key={`${profile}:${epoch}`}
+                profile={profile}
+                epoch={epoch}
+                sources={sources}
+                refreshToken={refreshToken}
+                page={actressPage}
+                pageSize={actressPageSize}
+                favoritesOnly={actressFavOnly}
+                searchQuery={actressSearch}
+                onPageChange={setActressPage}
+                onPageSizeChange={setActressPageSize}
+                onFavoritesOnlyChange={setActressFavOnly}
+                onSearchQueryChange={setActressSearch}
+                selectedActressId={selectedActressId}
+                onSelectActress={handleOpenActressFromGallery}
+                onOpenVideo={handleOpenVideo}
+                onOpenSheetInline={(videoId, title) => setInlineSheet({ videoId, title })}
+                scrollContainerRef={contentScrollRef}
+                pendingScrollYRef={pendingScrollYRef}
+              />
+            ) : tab === 'duplicates' ? (
+              <DuplicatesView
+                key={`${profile}:${epoch}`}
+                profile={profile}
+                epoch={epoch}
+                refreshToken={refreshToken}
+                onOpenVideo={handleOpenVideo}
+                onRequestDelete={setDeleteTarget}
+              />
+            ) : tab === 'ai' ? (
+              <AISettingsView
+                key={`${profile}:${epoch}`}
+                profile={profile}
+                epoch={epoch}
+                sources={sources}
+                downloadUpdates={downloadUpdates}
+              />
+            ) : tab === 'companion' ? (
+              <CompanionView />
+            ) : (
+              <JobStatusView
+                key={`${profile}:${epoch}`}
+                profile={profile}
+                jobs={jobs}
+                onRefresh={() => loadSideMetadata()}
+              />
+            )}
+          </Suspense>
         )}
         </PaneStage>
       </main>

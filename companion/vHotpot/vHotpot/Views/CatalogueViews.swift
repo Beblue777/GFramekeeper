@@ -5150,7 +5150,7 @@ struct CompanionJobsView: View {
                 if Task.isCancelled { break }
                 // Keep checking slowly while idle so jobs started on the PC still appear.
                 idleTicks += 1
-                if idleTicks >= 5 || jobs.contains(where: { $0.status == "running" || $0.status == "queued" }) {
+                if idleTicks >= 6 || jobs.contains(where: { $0.status == "running" || $0.status == "queued" }) {
                     idleTicks = 0
                     await loadJobs()
                 }

@@ -230,6 +230,87 @@ export const CompanionView: React.FC = () => {
         </div>
       )}
 
+      {/* Companion Login Credentials */}
+      <div className="panel">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+          <h3>1. Companion Login Credentials</h3>
+          {remote.credentials_configured && <span className="badge badge-green">Configured</span>}
+        </div>
+        {!remote.credentials_configured && (
+          <div className="panel panel-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
+            Set a companion username and password before pairing and signing in from your iPhone or iPad.
+          </div>
+        )}
+        <form onSubmit={handleSaveCreds} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input type="text" placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} required style={{ flex: '1 1 180px' }} />
+          <div className="password-field-wrap" style={{ flex: '1 1 220px' }}>
+            <input
+              type={showPassword ? 'text' : 'password'}
+              placeholder={remote.credentials_configured ? 'New password (min 6 chars)' : 'Set password (min 6 chars)'}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={6}
+            />
+            <button
+              type="button"
+              className="password-eye-btn"
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? 'Hide companion password' : 'Show companion password'}
+            >
+              {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+          </div>
+          <button type="submit" className="btn-primary">Save credentials</button>
+        </form>
+      </div>
+
+      {/* Pair Another Device */}
+      <div className="panel">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+          <h3>2. Pair iPhone / iPad</h3>
+          <button className="btn-primary" disabled={pairingBusy} onClick={handleStartPairing}>
+            <QrCode size={14} /> Pair another device
+          </button>
+        </div>
+
+        {!remote.credentials_configured && (
+          <div className="panel panel-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
+            Tip: Save a Companion username &amp; password above first so your iPhone/iPad pre-fills your username right after scanning.
+          </div>
+        )}
+
+        {pairing && (
+          <div className="glass-well" style={{ display: 'grid', gridTemplateColumns: '198px 1fr', gap: 16, alignItems: 'center', padding: 14 }}>
+            <div className="qr-glass-frame">
+              <img src={pairing.qr_data_url} alt="Companion Pairing QR Code" style={{ width: 170, height: 170, borderRadius: 8, display: 'block' }} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                Scan with vHotpot Companion or paste this pairing link:
+                {pairingRemainingSec > 0 ? (
+                  <span className="badge badge-green" style={{ marginLeft: 8 }}>
+                    Expires in <AnimatedNumber value={Math.floor(pairingRemainingSec / 60)} />:
+                    <AnimatedNumber value={pairingRemainingSec % 60} format={{ minimumIntegerDigits: 2 }} />
+                  </span>
+                ) : (
+                  <span className="badge badge-danger" style={{ marginLeft: 8 }}>Expired — generate a new code</span>
+                )}
+              </div>
+              <textarea readOnly rows={3} value={pairing.pairing_link} style={{ width: '100%', fontSize: 11.5 }} />
+              <div style={{ marginTop: 8 }}>
+                <CopyButton
+                  value={pairing.pairing_link}
+                  idleLabel="Copy pairing link"
+                  copiedLabel="Copied!"
+                  onError={(message) => setError(message || 'Could not copy pairing link. Select and copy it manually.')}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Remote Listener Toggle & Adapter/Port */}
       <div className="panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
@@ -367,7 +448,13 @@ export const CompanionView: React.FC = () => {
           )}
         </div>
 
+        {(bindHost !== (remote.bind_host || '0.0.0.0') || port !== (remote.port || 8443) || bonjourName !== (remote.bonjour_name || 'vHotpot PC')) && (
+          <div className="panel panel-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
+            Network changes are not saved yet. Apply them before pairing a device.
+          </div>
+        )}
         <button
+          className="btn-primary"
           disabled={settingsBusy}
           onClick={() => updateSettings({ bind_host: bindHost, port, bonjour_name: bonjourName })}
         >
@@ -385,87 +472,6 @@ export const CompanionView: React.FC = () => {
                 https://{ip}:{remote.active_port}
               </code>
             ))}
-          </div>
-        )}
-      </div>
-
-      {/* Companion Login Credentials */}
-      <div className="panel">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
-          <h3>Companion Login Credentials</h3>
-          {remote.credentials_configured && <span className="badge badge-green">Configured</span>}
-        </div>
-        {!remote.credentials_configured && (
-          <div className="panel panel-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
-            Set a companion username and password before pairing and signing in from your iPhone or iPad.
-          </div>
-        )}
-        <form onSubmit={handleSaveCreds} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <input type="text" placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} required style={{ flex: '1 1 180px' }} />
-          <div className="password-field-wrap" style={{ flex: '1 1 220px' }}>
-            <input
-              type={showPassword ? 'text' : 'password'}
-              placeholder={remote.credentials_configured ? 'New password (min 6 chars)' : 'Set password (min 6 chars)'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              minLength={6}
-            />
-            <button
-              type="button"
-              className="password-eye-btn"
-              onClick={() => setShowPassword((v) => !v)}
-              aria-label={showPassword ? 'Hide companion password' : 'Show companion password'}
-            >
-              {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-          </div>
-          <button type="submit" className="btn-primary">Save credentials</button>
-        </form>
-      </div>
-
-      {/* Pair Another Device */}
-      <div className="panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-          <h3>Pair iPhone / iPad</h3>
-          <button className="btn-primary" disabled={pairingBusy} onClick={handleStartPairing}>
-            <QrCode size={14} /> Pair another device
-          </button>
-        </div>
-
-        {!remote.credentials_configured && (
-          <div className="panel panel-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
-            Tip: Save a Companion username &amp; password above first so your iPhone/iPad pre-fills your username right after scanning.
-          </div>
-        )}
-
-        {pairing && (
-          <div className="glass-well" style={{ display: 'grid', gridTemplateColumns: '198px 1fr', gap: 16, alignItems: 'center', padding: 14 }}>
-            <div className="qr-glass-frame">
-              <img src={pairing.qr_data_url} alt="Companion Pairing QR Code" style={{ width: 170, height: 170, borderRadius: 8, display: 'block' }} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                Scan with vHotpot Companion or paste this pairing link:
-                {pairingRemainingSec > 0 ? (
-                  <span className="badge badge-green" style={{ marginLeft: 8 }}>
-                    Expires in <AnimatedNumber value={Math.floor(pairingRemainingSec / 60)} />:
-                    <AnimatedNumber value={pairingRemainingSec % 60} format={{ minimumIntegerDigits: 2 }} />
-                  </span>
-                ) : (
-                  <span className="badge badge-danger" style={{ marginLeft: 8 }}>Expired — generate a new code</span>
-                )}
-              </div>
-              <textarea readOnly rows={3} value={pairing.pairing_link} style={{ width: '100%', fontSize: 11.5 }} />
-              <div style={{ marginTop: 8 }}>
-                <CopyButton
-                  value={pairing.pairing_link}
-                  idleLabel="Copy pairing link"
-                  copiedLabel="Copied!"
-                  onError={(message) => setError(message || 'Could not copy pairing link. Select and copy it manually.')}
-                />
-              </div>
-            </div>
           </div>
         )}
       </div>

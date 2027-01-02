@@ -222,6 +222,8 @@ struct AdaptiveRootView: View {
                     if appState.activeJobCount != newCount {
                         appState.activeJobCount = newCount
                     }
+                    try? await Task.sleep(for: .seconds(newCount > 0 ? 3 : 10))
+                    continue
                 } catch CompanionAPIError.deviceRevoked {
                     appState.handleAPIError(CompanionAPIError.deviceRevoked)
                     return
@@ -232,7 +234,7 @@ struct AdaptiveRootView: View {
                     // Transient LAN hiccup; retry on next poll tick
                 }
             }
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: .seconds(appState.activeJobCount > 0 ? 3 : 10))
         }
     }
 
