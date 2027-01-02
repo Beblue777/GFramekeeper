@@ -469,7 +469,7 @@ struct VideoPlayerSheetView: View {
                         if st == .readyToPlay && resumeSec > 1.0 && !self.didSeekResume {
                             self.didSeekResume = true
                             let target = CMTime(seconds: resumeSec, preferredTimescale: 600)
-                            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .seconds(2)) { _ in
+                            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)) { _ in
                                 Task { @MainActor in
                                     guard generation == self.playbackGeneration else { return }
                                     self.resumeApplied = true

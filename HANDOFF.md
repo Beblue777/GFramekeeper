@@ -4,6 +4,20 @@ Updated 2 January 2027. Google Antigravity and OpenAI Codex share this workspace
 
 ## Start here
 
+### iOS companion Xcode compile fixes, 2 January 2027
+
+**Completed** — The companion now compiles in Xcode 27.2 for the iOS 27.2 simulator. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging.
+
+- `VideoPlayerView.swift`: resume seek uses `CMTime` for `toleranceAfter` instead of calling `.seconds(2)` on `CMTime`.
+- `ActressAndMediaViews.swift`: the Also likely wrong tap handler uses the already-unwrapped `detail` from the parent `if let`.
+- `CatalogueViews.swift`: the App Lock biometrics toggle binds through `AppLockManager` without requiring `AppState.lockManager` to be a `var`.
+
+**Current State** — `xcodebuild` Debug simulator clean build **SUCCEEDED**. The built `vHotpot.app` launched on iPhone 27.2 and showed the pairing screen. Vitest **77/77**. Swift compile errors from the previous tree are gone.
+
+**Next Step** — On a paired simulator or device, check resume seek, Also likely wrong selection, and the App Lock biometrics toggle. Package only when asked, as **1.0.10** / companion **1010**.
+
+**Watchouts** — `AppState.lockManager` stays a `let`; keep using an explicit `Binding` for nested published properties. Standing v1.25 watchouts still apply.
+
 ### Late audit follow-up (v1.25), 2 January 2027
 
 **Completed** — Four read-only audits finished after round 3. Their findings were checked against the v1.24 tree and fixed in one pass. Schema stays **18**, no new `.swift` files, `project.pbxproj` untouched, no packaging, live app not touched.
