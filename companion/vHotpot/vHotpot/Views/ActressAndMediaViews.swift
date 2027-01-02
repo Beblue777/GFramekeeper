@@ -557,12 +557,10 @@ struct CompanionActressDetailView: View {
                                 ForEach(alsoLikelyWrong, id: \.video_id) { item in
                                     Button {
                                         isSelectingVideos = true
-                                        if let detail {
-                                            let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
-                                            if outliersOnly && outlierCount > 0 {
-                                                let isOutlier = detail.videos.contains(where: { $0.id == item.video_id && $0.is_outlier == true })
-                                                if !isOutlier { outliersOnly = false }
-                                            }
+                                        let outlierCount = detail.videos.filter { $0.is_outlier == true }.count
+                                        if outliersOnly && outlierCount > 0 {
+                                            let isOutlier = detail.videos.contains(where: { $0.id == item.video_id && $0.is_outlier == true })
+                                            if !isOutlier { outliersOnly = false }
                                         }
                                         selectedVideoIds.insert(item.video_id)
                                     } label: {

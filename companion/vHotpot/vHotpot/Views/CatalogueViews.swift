@@ -5342,7 +5342,10 @@ struct CompanionSecuritySettingsView: View {
             }
 
             Section("App Lock (Independent of PC Login & Super User)") {
-                Toggle("Use Face ID / Touch ID / Device Passcode", isOn: $appState.lockManager.useSystemBiometrics)
+                Toggle("Use Face ID / Touch ID / Device Passcode", isOn: Binding(
+                    get: { appState.lockManager.useSystemBiometrics },
+                    set: { appState.lockManager.useSystemBiometrics = $0 }
+                ))
                 if appState.lockManager.isEnabled {
                     Button("Disable App Lock", role: .destructive) {
                         appState.lockManager.disable()
