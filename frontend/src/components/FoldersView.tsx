@@ -146,25 +146,6 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
         </div>
       </div>
 
-      <LibraryPipelineGuide profile={profile} epoch={epoch} refreshToken={refreshToken} />
-
-      <div className="folder-scan-cards">
-        <div className="panel folder-scan-card">
-          <h3>Everyday update</h3>
-          <p>Use this after adding, renaming, or replacing files. It ingests new or changed videos only. It does not retag old files, detect faces, or regroup actresses.</p>
-          <button className="btn-primary" disabled={busy} onClick={() => handleScan('incremental')}>
-            <RefreshCw size={14} /> Scan for new or changed videos
-          </button>
-        </div>
-        <div className="panel folder-scan-card">
-          <h3>Full Scan and Analyze</h3>
-          <p>Use this to rebuild every video, refresh unlocked previews, recheck duplicates, and re-run visual tagging. It still does not run Face Scan. After this, scan faces if actress groups need updating.</p>
-          <button disabled={busy} onClick={() => handleScan('full')}>
-            <RotateCcw size={14} /> Full Scan and Analyze
-          </button>
-        </div>
-      </div>
-
       {notice && <div className="panel panel-notice">{notice}</div>}
       {error && <div className="panel panel-danger">{error}</div>}
 
@@ -181,6 +162,23 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
           <button type="button" onClick={handleBrowse}>Browse</button>
           <button type="submit" className="btn-primary" disabled={busy}><FolderPlus size={14} /> Add folder</button>
         </form>
+      </div>
+
+      <div className="folder-scan-cards">
+        <div className="panel folder-scan-card">
+          <h3>Everyday update</h3>
+          <p>Use this after adding, renaming, or replacing files. It ingests new or changed videos only. It does not retag old files, detect faces, or regroup actresses.</p>
+          <button className="btn-primary" disabled={busy} onClick={() => handleScan('incremental')}>
+            <RefreshCw size={14} /> Scan for new or changed videos
+          </button>
+        </div>
+        <div className="panel folder-scan-card">
+          <h3>Full Scan and Analyze</h3>
+          <p>Use this to rebuild every video, refresh unlocked previews, recheck duplicates, and re-run visual tagging. It still does not run Face Scan. After this, scan faces if actress groups need updating.</p>
+          <button disabled={busy} onClick={() => handleScan('full')}>
+            <RotateCcw size={14} /> Full Scan and Analyze
+          </button>
+        </div>
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -264,6 +262,8 @@ export const FoldersView: React.FC<FoldersViewProps> = ({
           </div>
         ))}
       </div>
+
+      <LibraryPipelineGuide profile={profile} epoch={epoch} refreshToken={refreshToken} />
 
       {unreadable.length > 0 && (
         <div className="panel" style={{ marginTop: 16 }}>

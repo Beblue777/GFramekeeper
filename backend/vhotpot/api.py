@@ -114,7 +114,12 @@ from .review_ops import (
 from .jobs import JobManager
 from .lan_server import CompanionLANServer, check_windows_firewall_rule, request_windows_firewall_allow
 from .media import check_source_root_availability
-from .models_registry import ModelRegistry, compute_installed_models_bytes, detect_hardware
+from .models_registry import (
+    ModelRegistry,
+    compute_installed_models_bytes_cached,
+    detect_hardware,
+    invalidate_installed_models_bytes_cache,
+)
 from .online_lookup import (
     API_KEY_SECRET_NAME,
     get_lookup_status,
@@ -4658,7 +4663,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             "secondary_face_model": sec_face_info,
             "face_ensemble_stack": face_stack,
             "vision_runtime_available": vision_rt_ok,
-            "installed_models_bytes": compute_installed_models_bytes(model_dir),
+            "installed_models_bytes": compute_installed_models_bytes_cached(model_dir),
             "default_model_folder": str(rt.config_store.default_model_dir),
             "hardware": hardware,
             "packs": packs,
@@ -4739,6 +4744,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                 rt.face_engine.invalidate_cache()
             if hasattr(rt.analyzer, "invalidate_cache"):
                 rt.analyzer.invalidate_cache()
+            invalidate_installed_models_bytes_cache()
             unload_fn = getattr(getattr(rt.vision_reviewer, "backend", None), "unload", None)
             if callable(unload_fn):
                 try:
@@ -4815,6 +4821,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                         rt.face_engine.invalidate_cache()
                     if hasattr(rt.analyzer, "invalidate_cache"):
                         rt.analyzer.invalidate_cache()
+                    invalidate_installed_models_bytes_cache()
                 rt.jobs.publish_event(prof, "download_update", s)
             return _on_dl_update
 
@@ -4852,6 +4859,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
                     rt.face_engine.invalidate_cache()
                 if hasattr(rt.analyzer, "invalidate_cache"):
                     rt.analyzer.invalidate_cache()
+                invalidate_installed_models_bytes_cache()
             rt.jobs.publish_event(ctx.profile, "download_update", s)
         try:
             st = rt.downloads.start_download(
@@ -4914,6 +4922,7 @@ def create_fastapi_app(rt: VHotpotRuntime) -> FastAPI:
             rt.face_engine.invalidate_cache()
         if hasattr(rt.analyzer, "invalidate_cache"):
             rt.analyzer.invalidate_cache()
+        invalidate_installed_models_bytes_cache()
         if pack_id == "multi-model-vision":
             unload_fn = getattr(getattr(rt.vision_reviewer, "backend", None), "unload", None)
             if callable(unload_fn):

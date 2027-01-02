@@ -558,6 +558,11 @@ def _safe_disk_free_mb(model_dir: Path) -> int:
         return 0
 
 
+_MODEL_BYTES_TTL_SEC = 30.0
+_model_bytes_lock = threading.Lock()
+_model_bytes_cache: dict[str, tuple[float, int]] = {}
+
+
 def compute_installed_models_bytes(model_dir: Path) -> int:
     """Return total bytes stored inside the custom/local model directory (excluding staging/backup)."""
     total = 0
@@ -574,6 +579,25 @@ def compute_installed_models_bytes(model_dir: Path) -> int:
     except OSError:
         return 0
     return total
+
+
+def compute_installed_models_bytes_cached(model_dir: Path) -> int:
+    """Reuse a recent model-folder size so AI Settings opens without walking the tree every time."""
+    key = str(model_dir.resolve()) if model_dir.exists() else str(model_dir)
+    now = time.monotonic()
+    with _model_bytes_lock:
+        hit = _model_bytes_cache.get(key)
+        if hit is not None and (now - hit[0]) < _MODEL_BYTES_TTL_SEC:
+            return hit[1]
+    total = compute_installed_models_bytes(model_dir)
+    with _model_bytes_lock:
+        _model_bytes_cache[key] = (time.monotonic(), total)
+    return total
+
+
+def invalidate_installed_models_bytes_cache() -> None:
+    with _model_bytes_lock:
+        _model_bytes_cache.clear()
 
 
 def detect_hardware(model_dir: Path) -> dict[str, Any]:

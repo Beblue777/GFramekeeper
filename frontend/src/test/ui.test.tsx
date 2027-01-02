@@ -177,7 +177,7 @@ describe('Framekeep Catalogue UI guarantees', () => {
     });
 
     render(<App />);
-    await screen.findByText('No videos match right now');
+    await screen.findByText('No videos in this library yet');
     fireEvent.click(screen.getByText('Actresses'));
     await screen.findByText('Cached name');
     fireEvent.click(screen.getByText('Videos'));
